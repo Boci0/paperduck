@@ -5,9 +5,9 @@
   <img src="docs/images/spin.png" width="144" alt="Paperduck quacking">
 </p>
 
-A small origami rubber duck that lives on your Windows desktop, ready for rubber duck debugging. It carries a
-pocket full of developer and file tools behind a click, a hold or a drag, and can open an AI chat with the model
-and key you bring.
+A small origami rubber duck that lives on your Windows desktop. It opens an opt-in AI chat with PC, browser,
+and phone-bridge tools behind a click, a hold, a drag, or a hotkey, alongside quick snips, macros,
+errands, and a git project HUD.
 
 Windows 10 / 11, PyQt6 (the installed app bundles its own Python). No telemetry, no asset files: the duck
 is drawn and animated in code.
@@ -54,7 +54,7 @@ desktop icon. The `.exe` is not code-signed, so antivirus tools may be wary of i
 ### Updating
 
 Right-click the pet, then **Settings > Check for Updates**. It downloads the newest GitHub release
-(about 36 MB for the standalone build, which ships its whole runtime), swaps in the new version and restarts. Updates are signed: the app only installs a release whose
+(about 39 MB for the standalone build, which ships its whole runtime), swaps in the new version and restarts. Updates are signed: the app only installs a release whose
 signature matches the Paperduck release key built into it (toast `BAD SIG` or `UNSIGNED` otherwise),
 so a hijacked GitHub account or an intercepted download cannot push code to you. An installed copy
 also checks quietly once per launch and shows a toast when a release is out. Re-running `install.ps1` updates too (and refreshes dependencies).
@@ -73,23 +73,24 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Paperduck\app\uninst
 
 ## AI chat (opt-in)
 
-Hold the pet and pick **Ask AI**, use **AI Assist > Open AI Chat**, or press `Ctrl+Shift+Alt+A`. The
-first time it opens on Setup: pick a provider (DeepSeek, OpenAI, OpenRouter, Google Gemini, Claude, or any
-OpenAI-compatible URL), a model and your API key. The key lives in Windows Credential Manager, never
-in the settings file. Nothing is sent until you press Enter, and nothing runs in the background.
+Hold the pet and pick **Ask AI**, use **AI Assist > Open AI Chat**, or press `Ctrl+Shift+Alt+A` (or `Ctrl+Shift+Alt+Q`
+for the 1-line Quick Command Bar). The first time it opens on Setup: pick a provider (DeepSeek, OpenAI,
+OpenRouter, Google Gemini, Claude, or any OpenAI-compatible URL), a model and your API key. The key lives
+in Windows Credential Manager, never in the settings file. Nothing is sent until you press Enter, and
+nothing runs in the background unless you schedule an errand.
 
-Attach with `+`, drag-and-drop or paste: text files up to 4 MB go as text, images are read with
-local OCR and only that text is sent, never the pixels.
+Attach with `+`, paste, or drag-and-drop files or browser images straight onto the pet or chat: text
+files and Office/PDF documents are read as text, and images are read with local OCR or vision when
+supported.
 
-While answering, the model can search the web (through DeepSeek's own search when you have a DeepSeek key,
-else an optional Brave Search key) and use your PC: read and search files anywhere (relative paths start
-in your **Project Folder**, or your home folder when none is set), read your clipboard or the screen, click
-and type, and run pet actions, your macros or links. Anything that changes something asks you first in the
-chat: every file edit shows its diff, every command shows the exact command line, and a `.env` or key file
-is read only after you allow that file. It opens and reads web links freely; once it has read your files,
-clipboard or screen, a link it made up itself shows you the full address first, so your data cannot leave
-inside a URL without you seeing it. The reach is the same for every model; how well it uses it depends
-on the model. The header shows the real model behind an alias, e.g. `DeepSeek-V4.1-Flash` for `deepseek-flash`.
+While answering, the model can search the web, fetch pages, inspect or control a loopback Chrome/Edge
+CDP tab (`127.0.0.1`), recall structured FTS5 memory, and use your PC: read and search files anywhere
+(relative paths start in your **Project Folder**, or your home folder when none is set), read your
+clipboard or the screen, click and type, and run pet actions, macros, or errands. Anything that changes
+something asks you first in the chat (approve or deny with `Ctrl+Shift+Alt+Y` / `N`, or `Alt+Y` / `N`
+while the chat is focused): every file edit shows its diff, every command shows the exact command line,
+and a `.env` or key file is read only after you allow that file. Once it has read your files, clipboard
+or screen, a link it made up itself shows you the full address first before it can be fetched or opened.
 
 <p align="center">
   <img src="docs/images/moods.png" width="720" alt="Idle, music, focus, quack, sleep and cheer poses">
@@ -98,25 +99,17 @@ on the model. The header shows the real model behind an alias, e.g. `DeepSeek-V4
 
 ## What else it does
 
-- **Click** cycles the HUD: CPU / RAM / Disk, Pomodoro, File Forge, Clip Vault, Project (git), Hints.
-- **Double-click** snips a screen region to the clipboard.
-- **Hold** opens a tool wheel: OCR, clipboard history, search, focus timer, mute, Ask AI, web shortcuts.
+- **Click** cycles the HUD: AI Assist, Project (git status), and Errands.
+- **Double-click** snips a screen region to the clipboard (or runs your chosen macro).
+- **Hold** opens a tool wheel: OCR, Ask AI, Quick Bar, Mute, and web shortcuts.
   Drag onto a slice and release to run it; release over the center or off the ring to close it.
-  **Settings > Customize Wheel** adds extra tools (Snip, Color, JSON, UUID, VS Code, Terminal)
-  or your own website and app slices, up to 10.
-- **Smart hints** (offline, no network): copy a JWT, an epoch timestamp or one-line JSON and the pet
-  offers to decode or format it; ten minutes in a code editor suggests a focus session. Click to run,
-  right-click to mute that hint. Turn off under **Hints > Smart Suggestions**.
-- **Watch mode** (opt-in, uses AI, **Hints > Watch Mode**): copy an error, a foreign text, a long article
-  or an odd-looking link, or sit on an error window, and the pet offers to explain, translate, summarize or
-  check it. When you click, it can act too: for a copied error it opens the file and proposes the fix as a
-  diff you approve. Capped at 40 calls a day; `Alt+`` asks about the front window any time.
-- **Drag files onto it** to convert or compress: WebP / PNG / JPG / ICO / BMP, CSV / TSV / JSON,
-  ZIP / TAR.XZ / TAR.GZ / GZIP, extract, SHA-256. Drag an image out of a browser to save a clean copy.
-  The output folder opens behind your current window (unless it is already open).
-- **Right-click** for everything else: ports inspector, dev transforms (JWT, URL, timestamps, case,
-  UUID), recent files, Pomodoro, settings.
-- **Hotkeys:** `Ctrl+Shift+Alt+S` snip image, `T` snip text (OCR), `C` pick a color, `A` AI chat.
+  **Settings > Customize...** lets you edit wheel slices, menu pins/visibility, hotkeys, and macros.
+- **Drag files or browser images onto the pet** to attach them straight to AI Chat (browser images are
+  decoded in memory and saved as a clean PNG with metadata stripped).
+- **Hide Pet to Tray** hides the duck while keeping AI Chat, Quick Bar, Errands, and Phone Control active;
+  **Phone Control** lets you pair a phone over Tailscale or your local network with a QR code.
+- **Hotkeys:** `Ctrl+Shift+Alt+S` snip image, `T` snip text (OCR), `C` pick a color, `A` AI chat,
+  `Q` Quick Bar, `Y` approve action, `N` deny action.
 
 ## Development
 
