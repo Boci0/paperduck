@@ -13,7 +13,7 @@ from src.ui.theme import ACCENT_HEX, DANGER_HEX, TEXT_DIM_HEX, TEXT_HEX, ui_font
 
 # Chips insert these; steps with an argument get a starter the user then edits
 _CHIP_TEXT = {"text": "text:Explain this", "open": "open:https://www.youtube.com/results?search_query={text}",
-              "tool": "tool:pomodoro:toggle"}
+              "tool": "tool:project:refresh"}
 
 
 class MacroEditor(QDialog):

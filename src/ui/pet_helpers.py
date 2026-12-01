@@ -73,16 +73,50 @@ def yield_topmost(own: set[int], u32: object | None = None) -> bool:
 
 
 _SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+QUNS_BUSY = 2
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
+FULLSCREEN_MARGIN_PX = 8
+
+
+def query_user_notification_state() -> int:
+    """Return Windows SHQueryUserNotificationState value, or 0 off Windows or on failure."""
+    import sys
+
+    if sys.platform != "win32":
+        return 0
+    try:
+        state = ctypes.c_int(0)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        return int(state.value) if hr == 0 else 0
+    except (OSError, AttributeError):
+        return 0
 
 
 def fullscreen_in_front(own: set[int], pet_hwnd: int) -> bool:
-    """True while someone else's window fills the pet's whole monitor and has focus (a borderless game, a video,
-    a slideshow). Those are rarely topmost, so yield_topmost misses them and the pet popped over them every tick."""
+    """True while someone else's fullscreen/presentation app covers the pet's monitor and has focus."""
     fg = computer.foreground_window()
-    if not fg or fg in own or computer.window_class(fg) in _SHELL_CLASSES:  # the desktop is monitor-sized too
+    if fg and (fg in own or computer.window_class(fg) in _SHELL_CLASSES):  # the desktop is monitor-sized too
         return False
-    front, pet = computer.window_on_monitor(fg), computer.window_on_monitor(pet_hwnd)
-    return front is not None and pet is not None and front[0] == pet[0] and front[1] == (0, 0, *front[2])
+    front = computer.window_on_monitor(fg) if fg else None
+    pet = computer.window_on_monitor(pet_hwnd)
+    if query_user_notification_state() in (QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE):
+        if front is None or pet is None or front[0] == pet[0]:
+            return True
+    if not fg or front is None or pet is None or front[0] != pet[0]:
+        return False
+    l, t, r, b = front[1]
+    mw, mh = front[2]
+    if (l, t, r, b) == (0, 0, mw, mh):
+        return True
+    if (
+        l <= FULLSCREEN_MARGIN_PX
+        and t <= FULLSCREEN_MARGIN_PX
+        and r >= mw - FULLSCREEN_MARGIN_PX
+        and b >= mh - FULLSCREEN_MARGIN_PX
+    ):
+        return not computer.is_maximized_with_caption(fg)
+    return False
 
 
 # What the duck acts out while the chat model runs a tool (body language); anything else reads as thinking

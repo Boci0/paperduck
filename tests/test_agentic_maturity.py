@@ -172,13 +172,13 @@ def test_menu_wheel_macros_and_customize_dialog(monkeypatch: pytest.MonkeyPatch)
 
     _app = QApplication.instance() or QApplication([])
 
-    # Wheel extras include Quick, Watch, Phone
+    # Wheel extras include Color, Phone, VS Code, Terminal
     extra_ids = {o.callback_id for o in EXTRA_SLICES}
-    assert {"snip:quick", "snip:watch", "remote:toggle"} <= extra_ids
+    assert {"snip:color", "remote:toggle", "project:code"} <= extra_ids
     wl = WheelLayout()
     base = [ToolWheelOption("OCR", "copy text", "#41A6F6", "snip:text")]
-    assert wl.toggle("snip:quick", base) == "SHOWN"
-    assert "snip:quick" in {o.callback_id for o in wl.visible(base)}
+    assert wl.toggle("snip:color", base) == "SHOWN"
+    assert "snip:color" in {o.callback_id for o in wl.visible(base)}
 
     # Macros support ambient and quick steps
     steps = macros.parse_recipe("ambient > text:Fix > quick")
@@ -188,11 +188,11 @@ def test_menu_wheel_macros_and_customize_dialog(monkeypatch: pytest.MonkeyPatch)
     # MenuLayout persistence + PetContextMenu pins / More Tools / Customize...
     ml = MenuLayout()
     ml.set_pinned("snip:quick", True)
-    ml.set_hidden("Ports", True)
+    ml.set_hidden("Project", True)
     ml.set_hidden("Screenshot", True)
     ml2 = MenuLayout()
     ml2.load_dict(ml.to_dict())
-    assert ml2.is_pinned("snip:quick") and ml2.is_hidden("Ports") and ml2.is_hidden("Screenshot")
+    assert ml2.is_pinned("snip:quick") and ml2.is_hidden("Project") and ml2.is_hidden("Screenshot")
 
     sm = PetStateMachine()
     menu = PetContextMenu(

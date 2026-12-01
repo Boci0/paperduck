@@ -148,9 +148,13 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     MAX_H = 560  # tallest card: header, a full thread or Setup, chips and a 5-line draft (picks its side)
 
     def __init__(self, plugin: AiAssistPlugin, on_attach_screen: Callable[[], None] | None = None,
-                 tool_host: ToolHost | None = None, remote_only: bool = False) -> None:
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint)
+                 tool_host: ToolHost | None = None, remote_only: bool = False,
+                 always_on_top: bool = True) -> None:
+        self._always_on_top = bool(always_on_top)
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        super().__init__(None, flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._remote_only = remote_only
         self._sheets = AgentSheets(self)  # sub-agents' sheets, stacked behind this card
@@ -218,6 +222,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._tasks: list[tuple[str, str]] = []
         self._sid: str | None = None  # this chat's saved session, made on its first answer
         self._created = 0.0
+        self._distilled_len = 0
         self._procs_timer = QTimer(self)  # runs only while a background command does
         self._procs_timer.setInterval(1000)
         self._procs_timer.timeout.connect(self._refresh_procs)
@@ -323,15 +328,6 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._chip_row.setContentsMargins(2, 2, 2, 0)
         self._chip_row.setSpacing(6)
         self._chip_box.hide()
-        # Quick actions for an ask-about-this card (Watch): one click, or Enter on an empty draft, runs the first
-        self._action_box = QWidget()
-        self._action_row = QHBoxLayout(self._action_box)
-        self._action_row.setContentsMargins(2, 2, 2, 0)
-        self._action_row.setSpacing(6)
-        self._action_box.hide()
-        self._actions: list[tuple[str, Callable[[], None]]] = []
-        self._context = ""  # app note sent once, ahead of the next typed message
-        layout.addWidget(self._action_box)
         layout.addWidget(self._chip_box)
         field = _Frosted(raised=True)
         bar = QHBoxLayout(field)
@@ -355,41 +351,6 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def _ready(self) -> bool:
         return bool(self._plugin.model) and self._plugin.has_key()
-
-    def set_ask(self, context: str, actions: list[tuple[str, Callable[[], None]]]) -> None:
-        """Ask-about-this: `context` rides along with the next typed message; each action is a button, and Enter
-        on an empty draft runs the first. Both go away once one is used or a message is sent."""
-        self._context = context
-        self._actions = list(actions)
-        while self._action_row.count():
-            item = self._action_row.takeAt(0)
-            if item is not None and item.widget() is not None:
-                item.widget().deleteLater()
-        for i, (label, _run) in enumerate(self._actions):
-            btn = QPushButton(label + ("  ⏎" if i == 0 else ""))
-            btn.setStyleSheet(_ALLOW_CSS if i == 0 else _BUTTON_CSS)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, n=i: self._run_action(n))
-            self._action_row.addWidget(btn)
-        self._action_row.addStretch(1)
-        self._action_box.setVisible(bool(self._actions))
-        self._relayout()
-        self._draft.setFocus()
-
-    def clear_ask(self) -> None:
-        """Drop the ask-about-this state: context, buttons and the attached window shot."""
-        self._context = ""
-        self._actions = []
-        self._action_box.hide()
-        self._clear_attachments()
-        QTimer.singleShot(0, self._relayout)
-
-    def _run_action(self, n: int) -> None:
-        if self._job is not None or n >= len(self._actions):
-            return
-        _label, run = self._actions[n]
-        self.clear_ask()
-        run()
 
     def _take_steer(self, cancel: threading.Event) -> list[str]:
         """Worker thread: what the user typed since the last tool result. A stopped answer's worker takes no branch
@@ -482,9 +443,6 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if self._job is not None and not self._testing:
             self._steer(text)
             return
-        if not text and self._actions and self._job is None:
-            self._run_action(0)  # Enter on an empty draft: the best-fit action
-            return
         usable = [a for a in self._attachments if a.text or a.image_url or a.path]
         if (not text and not usable) or self._job is not None:
             return
@@ -497,9 +455,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         with self._branch_lock:
             branch, self._branch_q = self._branch_q, []
         heard = [n.note().strip() for n in branch]  # background context first, then the user's own words
-        content = "\n\n".join([*heard, text, *(a.as_prompt() for a in usable), self._context]).strip()[:MAX_INPUT_CHARS]
-        self._context, self._actions = "", []
-        self._action_box.hide()
+        content = "\n\n".join([*heard, text, *(a.as_prompt() for a in usable)]).strip()[:MAX_INPUT_CHARS]
         self._draft.clear()
         self._add_bubble("user", text, attachments=usable)
         self._clear_attachments()
@@ -713,18 +669,6 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             gen = self._chat_gen
             QTimer.singleShot(0, lambda: self._chat_gen == gen and self._job is None
                               and self._ask("\n\n".join(left)[:MAX_INPUT_CHARS], said=words))
-
-    def add_watch_answer(self, label: str, reply: AiReply) -> bool:
-        """A Watch mode answer the pet fetched itself, shown as a normal exchange so the user can follow up.
-        Its tools note (read_screen / read_clipboard) arms the fetch guard for the rest of this chat.
-        False while an answer is still coming (the history would interleave)."""
-        if self._job is not None:
-            return False
-        self._history.append({"role": "user", "content": label, "said": label})  # the lens the user clicked
-        self._add_bubble("user", label)
-        self._asked = (reply.model or self._plugin.model, "off")
-        self._accept_reply(reply)
-        return True
 
     def ensure_sid(self) -> str:
         """This chat's session id, made now if it has none yet (an errand set in a first answer runs here)."""
@@ -1260,6 +1204,20 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         fn(choice)
         return True
 
+    def resolve_next_approval(self, allow: bool) -> tuple[bool, str]:
+        """Resolve the oldest pending non-login approval card via keyboard shortcut."""
+        for entry in list(self._remote_approvals):
+            if entry.get("kind") == "login":
+                continue
+            aid = entry.get("id", "")
+            if aid not in self._approval_answers:
+                continue
+            choices = list(entry.get("choices") or ())
+            choice = None if not allow else ("once" if "once" in choices else (choices[0] if choices else "once"))
+            if self.resolve_approval(aid, choice):
+                return True, str(entry.get("what") or "action")
+        return False, ""
+
     @staticmethod
     def _parse_remote_attachments(content: str) -> list[str]:
         found: list[str] = []
@@ -1521,8 +1479,26 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self.remote_changed.emit()
         return True
 
+    def _distill_if_needed(self) -> None:
+        if len(self._history) < 4 or len(self._history) <= self._distilled_len:
+            return
+        self._distilled_len = len(self._history)
+        try:
+            from src.tools.ai_tools import memory_path
+            from src.tools.memory_store import distill_session
+
+            proj = ""
+            if self._tool_host is not None and hasattr(self._tool_host, "_project"):
+                p = self._tool_host._project()
+                proj = str(p) if p is not None else ""
+            distill_session(memory_path(), self._history, project=proj)
+        except Exception:
+            pass
+
     def new_chat(self) -> None:
         """Fresh start: drops a pending reply, the thread, the draft and any attachments."""
+        self._distill_if_needed()
+        self._distilled_len = 0
         self._chat_gen += 1
         self._scroll_target = None
         self.stop()
@@ -1629,6 +1605,23 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self.raise_()
         self.activateWindow()
         self._draft.setFocus()
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._always_on_top == enabled:
+            return
+        self._always_on_top = enabled
+        was_visible = self.isVisible()
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if was_visible and not self._remote_only:
+            from src.ui.ai_tool_host import show_quietly
+
+            show_quietly(self)
+        self._sheets.set_always_on_top(self._always_on_top)
 
     def warm_up(self) -> None:
         """While hidden: style every widget, create the native window and run the first layout pass. A cold
@@ -1770,4 +1763,12 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if event is not None and event.key() == Qt.Key.Key_Escape:
             self.hide()
             return
+        if (event is not None and (event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                and event.key() in (Qt.Key.Key_Y, Qt.Key.Key_N)):
+            focus = self.focusWidget()
+            if not isinstance(focus, QLineEdit):
+                ok, _what = self.resolve_next_approval(event.key() == Qt.Key.Key_Y)
+                if ok:
+                    event.accept()
+                    return
         super().keyPressEvent(event)

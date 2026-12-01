@@ -22,7 +22,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QImage, QImageReader
 
-from src.tools.file_forge import _unique_output_path
+from src.tools.metadata import unique_output_path as _unique_output_path
 from src.tools.qt_relay import emit_later, ensure_relay
 
 MAX_WEB_IMAGE_BYTES: int = 20 * 1024 * 1024

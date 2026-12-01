@@ -328,10 +328,6 @@ def test_encode_png_and_remote_controller_roundtrip(monkeypatch: pytest.MonkeyPa
     scaled = QImage.fromData(png, "PNG")
     assert scaled.width() == 320 and scaled.height() == 180
 
-    from src.tools.system_monitor import SystemMonitorPlugin
-
-    # The live CPU/RAM alert would turn the pet HUNGRY whenever this machine is busy (as under the full suite)
-    monkeypatch.setattr(SystemMonitorPlugin, "desired_state", lambda self: None)
     sm = PetStateMachine(PetStats())
     win = PetWindow(state_machine=sm, animation_controller=AnimationController(size=32), auto_wander=False)
     ctrl = RemoteController(win, manage_tailscale=False, port=0)
@@ -1249,7 +1245,7 @@ def test_persistent_revocation_expiry_socket_timeout_and_privacy_hardening(monke
     from PyQt6.QtCore import QTimer
     from PyQt6.QtGui import QColor, QGuiApplication, QImage
     from PyQt6.QtWidgets import QApplication
-    from src.tools.clip_vault import clipboard_is_private
+    from src.tools.desktop_probes import clipboard_is_private
     from src.tools.phone_bridge import COOKIE_MAX_AGE_S, REQUEST_TIMEOUT_S, _BridgeHandler
     from src.ui import pet_remote
     from src.ui.pet_remote import RemoteController, _PairingDialog, copy_private_text

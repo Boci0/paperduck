@@ -111,20 +111,15 @@ def find_injection(text: str) -> str:
 
 # Allowlisted pet actions -> what they do (the model sees this list)
 PET_ACTIONS: dict[str, str] = {
-    "pomodoro:toggle": "start or pause the focus timer",
-    "pomodoro:break": "start a short break",
-    "pomodoro:reset": "reset the focus timer",
-    "hints:toggle": "turn smart suggestions on or off",
     "pet:mute": "mute or unmute the system volume",
     "project:code": "open the Project Folder in VS Code",
     "project:terminal": "open a terminal in the Project Folder",
     "project:explorer": "open the Project Folder in Explorer",
     "project:refresh": "refresh the Project Folder's git status",
-    "sysmon:refresh": "refresh CPU and RAM readings",
 }
 # Tools whose output is the user's own data; after one runs, fetch_page may only open links already in the chat
 LOCAL_DATA_TOOLS = {"list_files", "read_file", "find_files", "search_text", "batch_read", "query_files", "read_clipboard", "read_screen", "screen_map", "peek_region", "sample_colors", "layout_check", "preview_document", "view_image", "mouse_click", "mouse_hover", "mouse_drag", "mouse_path", "computer_batch", "pet_status",
-                    "run_command", "run_powershell", "run_python", "read_background", "list_windows", "wait_for_ui", "file_outline", "search_sessions"}
+                    "run_command", "run_powershell", "run_python", "read_background", "list_windows", "wait_for_ui", "file_outline", "search_sessions", "browser_tabs", "browser_read"}
 
 
 def _fn(name: str, description: str, props: dict[str, Any] | None = None, required: tuple[str, ...] = ()) -> dict:
@@ -315,7 +310,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         ("when", "instruction")),
     _fn("cancel_errand", "Cancel a waiting errand by its id (pet_status lists them).", {"id": {"type": "string"}},
         ("id",)),
-    _fn("pet_status", "The pet's tool readouts: CPU/RAM, focus timer, Project Folder and git status, clipboard vault."),
+    _fn("pet_status", "The pet's tool readouts: AI status, Project Folder and git status, and waiting errands."),
     _fn("pet_action", "Run one Paperduck action.",
         {"action": {"type": "string", "enum": list(PET_ACTIONS),
                     "description": "; ".join(f"{k}: {v}" for k, v in PET_ACTIONS.items())}}, ("action",)),
@@ -453,14 +448,18 @@ TOOL_SPECS: list[dict[str, Any]] = [
          "goal": {"type": "string", "description": "Optional workflow goal summary"}}),
     _fn("remember", "Save one short lasting note to your memory, which every later chat sees: a correction, a "
         "preference, or a fact about the user's setup (e.g. 'Tests run with .venv\\Scripts\\python -m pytest'). "
-        "Optional scope tags like [project:name], [app:exe], or [topic:tag] keep prompts lean. "
+        "Optional fact_type and scope keep prompts lean. "
         "Not for one-off details. The user allows or declines it.",
-        {"note": {"type": "string", "description": f"One sentence, under {MAX_NOTE_CHARS} characters"}},
+        {"note": {"type": "string", "description": f"One sentence, under {MAX_NOTE_CHARS} characters"},
+         "fact_type": {"type": "string", "enum": ["preference", "project", "workflow", "environment", "correction", "general"]},
+         "scope": {"type": "string", "description": "Optional scope like project:name, app:exe, or topic:tag"}},
         ("note",)),
-    _fn("search_memory", "Search all saved memory notes (including scoped project/app notes) by keyword.",
-        {"query": {"type": "string"}}, ("query",)),
-    _fn("forget", "Remove a note from your memory that is wrong or stale. The user allows or declines it.",
-        {"note": {"type": "string", "description": "Text from the note to remove"}}, ("note",)),
+    _fn("search_memory", "Search all saved memory notes (including scoped project/app notes) by keyword with FTS5.",
+        {"query": {"type": "string"},
+         "fact_type": {"type": "string", "enum": ["preference", "project", "workflow", "environment", "correction", "general"]},
+         "scope": {"type": "string"}}, ("query",)),
+    _fn("forget", "Remove a note from your memory by #id or unique text fragment. The user allows or declines it.",
+        {"note": {"type": "string", "description": "Note #id or text fragment to remove"}}, ("note",)),
     _fn("calculate", "Exact arithmetic. Use it for every number you report or rely on (sums, counts, percentages, "
         "unit conversions, WCAG contrast) instead of working it out in your head. Operators + - * / // % **, "
         "parentheses, and min max abs round sqrt log pow sum, plus contrast('#rrggbb', '#rrggbb') for the WCAG "
@@ -482,12 +481,27 @@ TOOL_SPECS: list[dict[str, Any]] = [
          "agg_field": {"type": "string"},
          "sort_by": {"type": "string"}, "desc": {"type": "boolean"},
          "limit": {"type": "integer"}}),
+    _fn("browser_tabs", "List open page tabs in an existing Chrome/Edge browser started with --remote-debugging-port on 127.0.0.1.",
+        {"port": {"type": "integer", "description": "Optional loopback CDP port (default auto-detects 9222, 9223, 9229, 9333)"}}),
+    _fn("browser_read", "Read the title, URL, visible text, and interactive elements of an attached browser tab via CDP.",
+        {"tab_id": {"type": "string", "description": "Optional tab id from browser_tabs (default first page tab)"},
+         "port": {"type": "integer"}}),
+    _fn("browser_navigate", "Navigate an attached browser tab to an http(s) URL via CDP (asks user).",
+        {"url": {"type": "string"}, "tab_id": {"type": "string"}, "port": {"type": "integer"}}, ("url",)),
+    _fn("browser_click", "Click a button or link inside an attached browser tab by CSS selector or visible text via CDP (asks user).",
+        {"selector": {"type": "string"}, "text": {"type": "string"}, "tab_id": {"type": "string"}, "port": {"type": "integer"}}),
+    _fn("browser_type", "Type text into a non-password input in an attached browser tab via CDP (asks user).",
+        {"selector": {"type": "string"}, "text": {"type": "string"},
+         "clear": {"type": "boolean"}, "submit": {"type": "boolean"},
+         "tab_id": {"type": "string"}, "port": {"type": "integer"}}, ("selector", "text")),
+    _fn("browser_eval", "Evaluate a JavaScript expression in an attached browser tab via CDP (asks user).",
+        {"expression": {"type": "string"}, "tab_id": {"type": "string"}, "port": {"type": "integer"}}, ("expression",)),
     _fn("search_tools", "Discover and activate deferred built-in tool groups (screen_inspect, computer_control, "
-        "canvas_design, design_docs, background_errands, desktop_pet, meta_skills) or configured MCP servers by "
+        "canvas_design, design_docs, background_errands, desktop_pet, meta_skills, browser_cdp) or configured MCP servers by "
         "keyword, group, or server name.",
         {"query": {"type": "string"},
          "group": {"type": "string", "enum": ["screen_inspect", "computer_control", "canvas_design", "design_docs",
-                                             "background_errands", "desktop_pet", "meta_skills"]},
+                                             "background_errands", "desktop_pet", "meta_skills", "browser_cdp"]},
          "server": {"type": "string", "description": "Optional MCP server name to activate"}}),
 ]
 CORE_TOOL_NAMES = frozenset({
@@ -513,6 +527,9 @@ TOOL_GROUPS: dict[str, frozenset[str]] = {
         "find_mcp_servers", "add_mcp_server", "add_skill", "update_skill", "crystallize_skill", "remember",
         "search_memory", "forget",
     }),
+    "browser_cdp": frozenset({
+        "browser_tabs", "browser_read", "browser_navigate", "browser_click", "browser_type", "browser_eval",
+    }),
 }
 _GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "computer": ("screen_inspect", "computer_control"),
@@ -521,7 +538,7 @@ _TOOL_GROUP_MAP = {name: grp for grp, names in TOOL_GROUPS.items() for name in n
 # the user allows each call in the chat (or all of them for a chat)
 COMPUTER_TOOLS = {"mouse_click", "mouse_hover", "mouse_drag", "mouse_path", "type_text", "paste_text", "press_key", "scroll", "focus_window", "ui_action"}  # computer_batch runs these as its steps
 SCREEN_TOOLS = COMPUTER_TOOLS | {"screen_map", "peek_region", "sample_colors", "computer_batch", "layout_check", "wait_for_ui"}  # an answer using these gets screen_thinking
-APPROVED_TOOLS = COMPUTER_TOOLS | {"computer_batch", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command", "run_powershell", "run_python", "start_background", "send_background_input", "add_mcp_server", "add_skill", "update_skill", "crystallize_skill", "remember", "forget", "set_errand"}
+APPROVED_TOOLS = COMPUTER_TOOLS | {"computer_batch", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command", "run_powershell", "run_python", "start_background", "send_background_input", "add_mcp_server", "add_skill", "update_skill", "crystallize_skill", "remember", "forget", "set_errand", "browser_navigate", "browser_click", "browser_type", "browser_eval"}
 FILE_TOOLS = {"list_files", "read_file", "find_files", "search_text"}
 
 
@@ -2765,42 +2782,31 @@ CORE_MEMORY_CHARS = 2400
 
 def memory_prompt(path: Path, scope_hint: str = "") -> str:
     """The system prompt's memory block, or "" when there are no notes."""
-    notes = read_memory(path)
-    if not notes:
+    from src.tools.memory_store import MemoryStore, memory_db_path
+
+    if not path.exists() and not memory_db_path(path).exists():
         return ""
-    hint = (scope_hint or "").lower()
-    core: list[str] = []
-    scoped: list[str] = []
-    omitted = 0
-    for n in notes:
-        m = _SCOPED_TAG.match(n)
-        if not m:
-            core.append(n)
-        elif not hint or m.group(2).strip().lower() in hint:
-            scoped.append(n)
-        else:
-            omitted += 1
-    selected = [*core, *scoped]
-    if not selected and omitted:
-        return f"Your memory has {omitted} scoped note(s); call search_memory to query them."
-    cap = CORE_MEMORY_CHARS if omitted else MAX_MEMORY_CHARS
-    rows = "\n".join(f"- {n}" for n in selected)[:cap]
-    extra = f"\n({omitted} off-topic scoped notes omitted; use search_memory if needed)" if omitted else ""
-    return ("Your memory: notes you saved in earlier chats with remember, each allowed by the user. Follow them "
-            f"unless the user says otherwise now, and forget a note that turns out wrong or stale:\n{rows}{extra}")
+    return MemoryStore(path).prompt_block(scope_hint, max_chars=CORE_MEMORY_CHARS)
 
 
-def search_memory(path: Path, query: Any) -> str:
+def search_memory(path: Path, query: Any, *, fact_type: str = "", scope: str = "") -> str:
     if not isinstance(query, str) or not query.strip():
         return "error: give a search query"
-    notes = read_memory(path)
-    if not notes:
+    from src.tools.memory_store import MemoryStore, memory_db_path
+
+    if not path.exists() and not memory_db_path(path).exists():
         return "no memory notes saved"
-    terms = [t for t in re.findall(r"[a-z0-9_.-]+", query.lower()) if len(t) > 1]
-    if not terms:
-        return "\n".join(f"- {n}" for n in notes[:30])
-    hits = [n for n in notes if any(t in n.lower() for t in terms)]
-    return "\n".join(f"- {n}" for n in hits[:30]) if hits else "no matching memory notes"
+    store = MemoryStore(path)
+    if not store.all_facts():
+        return "no memory notes saved"
+    hits = store.search(query, fact_type=fact_type, scope=scope, limit=30)
+    if not hits:
+        return "no matching memory notes"
+    lines = []
+    for f in hits:
+        tags = f"[{f.fact_type}]" + (f"[{f.scope}]" if f.scope else "")
+        lines.append(f"- [#{f.id}]{tags} {f.content}")
+    return "\n".join(lines)
 
 
 def plan_memory(path: Path, name: str, text: Any) -> tuple[str, str]:
@@ -2836,6 +2842,10 @@ def write_memory(path: Path, text: str) -> str:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        from src.tools.memory_store import MemoryStore, memory_db_path
+
+        if memory_db_path(path).exists():
+            MemoryStore(path)
     except OSError as exc:
         return f"error: could not save memory ({exc.strerror or 'write failed'})"
     return f"memory saved ({len(read_memory(path))} notes); later chats will see it"
@@ -2938,8 +2948,9 @@ _GROUP_HINTS: dict[str, tuple[str, ...]] = {
     "canvas_design": ("canva", "layout check", "sample color", "eyedropper", "contrast ratio", "canvas", "poster", "flyer", "slide layout"),
     "design_docs": ("pdf", "docx", "word doc", "pptx", "powerpoint", "xlsx", "excel", "cheat sheet", "handout", "one-page", "metadata", "save file"),
     "background_errands": ("background process", "in the background", "errand", "remind me", "daemon", "when it finishes", "when port"),
-    "desktop_pet": ("clipboard", "macro", "past chat", "previous chat", "pomodoro", "focus timer"),
+    "desktop_pet": ("clipboard", "macro", "past chat", "previous chat"),
     "meta_skills": ("mcp server", "add skill", "update skill", "remember that", "forget that", "my memory", "saved memory"),
+    "browser_cdp": ("browser tab", "cdp", "remote debugging", "active tab", "attached browser", "chrome tab", "edge tab"),
 }
 
 

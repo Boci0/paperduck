@@ -46,8 +46,10 @@ class AgentSheet(QWidget):
     compact tool log, then the report. The strip alone says running, done or failed when the sheet is at the back."""
 
     def __init__(self, stack: AgentSheets, n: int, effort: str, task: str) -> None:
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint)
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        if getattr(stack.card, "_always_on_top", True):
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        super().__init__(None, flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)  # appearing must not steal the draft's focus
         self.setWindowTitle(f"Paperduck agent {n}")
@@ -300,6 +302,18 @@ class AgentSheets:
     def hide_all(self) -> None:
         for sheet in self.sheets:
             sheet.hide()
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        if enabled:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        for sheet in self.sheets:
+            was_visible = sheet.isVisible()
+            sheet.setWindowFlags(flags)
+            sheet.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            sheet.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            if was_visible:
+                sheet.show()
 
     def _tick(self) -> None:
         running = [s for s in self.sheets if s.status == "running"]

@@ -126,7 +126,7 @@ class _Clipboard:
 
 def test_qt_named_exclusion_formats_mark_the_clipboard_private() -> None:
     """Qt on Windows names registered formats application/x-qt-windows-mime;value="..." (checked live)."""
-    from src.tools.clip_vault import clipboard_is_private
+    from src.tools.desktop_probes import clipboard_is_private
 
     assert clipboard_is_private(_Mime({QT_EXCLUDE: b"\0"}))
     assert clipboard_is_private(_Mime({QT_HISTORY: b"\0\0\0\0"}))
@@ -134,18 +134,6 @@ def test_qt_named_exclusion_formats_mark_the_clipboard_private() -> None:
     assert not clipboard_is_private(_Mime({QT_HISTORY: b"\1\0\0\0"}))
     assert not clipboard_is_private(_Mime({}))
     assert not clipboard_is_private(None)
-
-
-def test_clip_vault_skips_a_password_manager_copy() -> None:
-    from src.tools.clip_vault import ClipVaultPlugin
-
-    vault = ClipVaultPlugin()
-    vault._attached_clipboard = _Clipboard(_Mime({QT_EXCLUDE: b"\0"}))
-    vault._on_qt_clipboard_changed(notify=False)
-    assert list(vault._ring) == []
-    vault._attached_clipboard = _Clipboard(_Mime({}, "plain text"))
-    vault._on_qt_clipboard_changed(notify=False)
-    assert [e.text for e in vault._ring] == ["plain text"]
 
 
 def test_read_clipboard_tool_refuses_a_password_manager_copy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,7 +148,7 @@ def test_read_clipboard_tool_refuses_a_password_manager_copy(monkeypatch: pytest
 
 
 def test_password_manager_windows_are_private_titles() -> None:
-    from src.tools.watch import is_private_title
+    from src.tools.desktop_probes import is_private_title
 
     for title in ("Passwords.kdbx - KeePassXC", "Bitwarden", "Dashlane", "Enpass", "NordPass", "RoboForm"):
         assert is_private_title(title), title
@@ -178,32 +166,6 @@ def test_mcp_install_approval_shows_env_values_except_secrets() -> None:
     assert "ghp_abc123" not in note and "sk-1" not in note and "pw" not in note.replace("PASSWORD", "")
     assert "GITHUB_TOKEN" in note and "API_KEY" in note
     assert env_summary({}) == ""
-
-
-# --- File Forge keeps the Mark of the Web ------------------------------------------------------------------------------
-
-def test_extracting_a_downloaded_zip_keeps_the_mark_of_the_web(tmp_path: Path) -> None:
-    from src.tools.file_forge import extract_archive_safe
-
-    archive = tmp_path / "download.zip"
-    with zipfile.ZipFile(archive, "w") as zf:
-        zf.writestr("setup.exe", b"MZ")
-        zf.writestr("docs/readme.txt", b"hi")
-    mark = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/download.zip\r\n"
-    try:
-        Path(f"{archive}:Zone.Identifier").write_text(mark, encoding="ascii")
-    except OSError:
-        pytest.skip("no NTFS alternate data streams here")
-    result = extract_archive_safe(archive)
-    assert result.ok, result
-    out = result.output_paths[0]
-    for name in ("setup.exe", "docs/readme.txt"):
-        assert "ZoneId=3" in Path(f"{out / name}:Zone.Identifier").read_text(encoding="ascii"), name
-    plain = tmp_path / "local.zip"  # an archive made on this PC carries no mark, and its files get none
-    with zipfile.ZipFile(plain, "w") as zf:
-        zf.writestr("a.txt", b"x")
-    out = extract_archive_safe(plain).output_paths[0]
-    assert not Path(f"{out / 'a.txt'}:Zone.Identifier").exists()
 
 
 # --- updater: the tag names a cache file ---------------------------------------------------------------------------

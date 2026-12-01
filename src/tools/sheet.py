@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from src.tools.ai_tools import file_stamp, wait_for_new_file
-from src.tools.file_forge import scrub_metadata
+from src.tools.metadata import scrub_metadata
 
 MAX_SECTIONS = 24
 MAX_POINTS = 40  # per section

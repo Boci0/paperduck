@@ -31,7 +31,13 @@ from src.graphics.duck import render_icon
 from src.tools import computer
 from src.tools.ai_assist import THINKING_LEVELS, AiAssistPlugin, valid_model
 from src.tools.ai_tools import OFFICE_EXTS, _office_text, _pdf_text, scratch_dir
-from src.tools.hints import PRIVATE_APPS, foreground_app, foreground_has_password_field, foreground_title
+from src.tools.desktop_probes import (
+    PRIVATE_APPS,
+    foreground_app,
+    foreground_has_password_field,
+    foreground_title,
+    is_private_title,
+)
 from src.tools.phone_bridge import (
     DEFAULT_PORT,
     BridgeHandlers,
@@ -40,7 +46,6 @@ from src.tools.phone_bridge import (
     sanitize_attachment_name,
 )
 from src.tools.qr import qr_matrix
-from src.tools.watch import is_private_title
 from src.tools.web_drop import sniff_image_format
 from src.ui.ai_chat import AiChat
 from src.ui.ai_tool_host import AiToolHost, _ours, show_quietly

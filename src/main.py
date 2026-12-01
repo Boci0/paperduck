@@ -75,11 +75,6 @@ class PaperduckApp:
                 plugin.load_dict(plugin_data)
         self.state_machine.select_tool(saved.active_tool)
 
-        clip_vault = self.state_machine.clip_vault_plugin
-        if clip_vault is not None:
-            clip_vault.set_on_change(self.state_machine.notify_plugin_activity)
-            clip_vault.attach_qt_clipboard(self._app.clipboard())
-
         self.animation_controller = AnimationController(size=32)
         self.window = PetWindow(
             state_machine=self.state_machine,
@@ -135,6 +130,8 @@ class PaperduckApp:
             tray.activated.connect(self._on_tray_activated)
             tray.show()
             self.tray_icon = tray
+        if saved.hidden_to_tray and self.tray_icon is not None:
+            self.window.set_hidden_to_tray(True)
 
         # System-wide snip hotkeys share the desktop-integration switch with the tray, so
         # headless tests never grab real key combos
@@ -167,6 +164,8 @@ class PaperduckApp:
             self.sim_timer.setInterval(desired)
 
     def show(self) -> None:
+        if self.window.hidden_to_tray:
+            return
         self.window.show()
         self.window.raise_()
 
@@ -184,6 +183,8 @@ class PaperduckApp:
             QSystemTrayIcon.ActivationReason.Trigger,
             QSystemTrayIcon.ActivationReason.DoubleClick,
         ):
+            if self.window.hidden_to_tray:
+                self.window.set_hidden_to_tray(False)
             self.window.showNormal()
             self.window.raise_()
             self.window.activateWindow()
@@ -220,6 +221,7 @@ class PaperduckApp:
             position=(pos.x(), pos.y()),
             always_on_top=self.window.always_on_top,
             auto_wander=self.window.auto_wander,
+            hidden_to_tray=self.window.hidden_to_tray,
             active_tool=self.state_machine.active_tool_id,
             tools_data=tools_payload,
         )

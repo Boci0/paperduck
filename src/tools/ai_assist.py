@@ -1957,7 +1957,7 @@ def tools_block(tools: list[tuple[str, str]], per_tool: int) -> str:
 
 # Tools whose output comes from outside the PC (web pages, search results, sub-agent reports) and so may carry
 # instructions the user never wrote; MCP tools count too. web_fetch is Claude's own server tool.
-OUTSIDE_TOOLS = frozenset({"web_search", "fetch_page", "web_fetch", "wait_agents"})
+OUTSIDE_TOOLS = frozenset({"web_search", "fetch_page", "web_fetch", "wait_agents", "browser_read", "browser_eval", "browser_navigate"})
 _BRANCH_HEAD = BRANCH_NOTE.split("{source}")[0].strip()
 
 
@@ -2064,7 +2064,7 @@ def _run_tool_raw(name: str, arguments: Any, host: ToolHost | None = None, seen:
         return f"error: the arguments for {name} must be a JSON object, e.g. {_example_args(name, host)}"
     if (blocked := getattr(host, "blocked", None)) is not None and (refused := blocked(name)):
         return refused
-    if name == "open_link" and seen is not None and (refused := _new_link(name, str(args.get("url", "")).strip(), host, seen)):
+    if name in ("open_link", "browser_navigate") and seen is not None and (refused := _new_link(name, str(args.get("url", "")).strip(), host, seen)):
         return refused
     # A sub-agent's task and an MCP tool (a browser, an HTTP client) can carry a link out just as fetch_page can
     if seen is not None and (name == "spawn_agent" or MCP_SEP in name):

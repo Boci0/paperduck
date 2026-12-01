@@ -73,9 +73,8 @@ QMenu::right-arrow {{
 }}
 """
 
-# Plugin submenus grouped apart from the desk tools: the AI ones get their own block, the timer one joins the timer
-AI_SUBMENUS = frozenset({"Hints", "AI Assist", "Errands"})
-TIMER_SUBMENUS = frozenset({"Pomodoro Length"})
+# Plugin submenus grouped apart from the desk tools: the AI ones get their own block
+AI_SUBMENUS = frozenset({"AI Assist", "Errands"})
 
 QUICK_TOOL_ITEMS: tuple[tuple[str, str], ...] = (
     (f"Snip Region -> Copy Image	{HOTKEY_LABEL}+S", "snip:image"),
@@ -140,8 +139,8 @@ class PetContextMenu(QMenu):
         state_machine: PetStateMachine,
         always_on_top: bool,
         auto_wander: bool,
-        on_feed: Callable[[], object],
-        on_play: Callable[[], object],
+        on_feed: Callable[[], object] | None = None,
+        on_play: Callable[[], object] | None = None,
         on_toggle_sleep: Callable[[], object],
         on_reset_position: Callable[[], object],
         on_toggle_on_top: Callable[[bool], object],
@@ -160,24 +159,28 @@ class PetContextMenu(QMenu):
         pet_scales: dict[int, str] | None = None,
         theme: str = "system",
         phone_bridge_on: bool | None = None,
+        hidden_to_tray: bool = False,
+        on_toggle_hidden: Callable[[bool], object] | None = None,
         menu_layout: MenuLayout | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         style_menu(self)
 
-        stats = state_machine.stats
         state = state_machine.state
         state_text, state_color = _STATE_LABELS.get(state, (state.value.title(), TEXT_HEX))
+        project = state_machine.registry.get_plugin("project")
+        repo = getattr(project, "repo", None)
+        repo_line = (
+            f'<div style="font-size:8.5pt; color:{TEXT_DIM_HEX};">Project: {Path(repo).name}</div>'
+            if repo else ""
+        )
 
-        # Header card: name + status dot on line one, live telemetry on line two
+        # Header card: name + status dot on line one, optional project folder on line two
         header = QLabel(
             f'<div style="font-size:10.5pt; font-weight:600; color:{TEXT_HEX};">Paperduck'
             f'&nbsp;&nbsp;<span style="color:{state_color}; font-size:9pt;">&#9679; {state_text}</span></div>'
-            f'<div style="font-size:8.5pt; color:{TEXT_DIM_HEX};">'
-            f"CPU {int(round(stats.cpu_usage))}%&nbsp;&nbsp;&middot;&nbsp;&nbsp;"
-            f"RAM {int(round(stats.ram_usage))}%&nbsp;&nbsp;&middot;&nbsp;&nbsp;"
-            f"Disk {int(round(stats.disk_usage))}%</div>"
+            f'{repo_line}'
         )
         header.setStyleSheet(f'background: transparent; padding: 6px 12px 4px 12px; font-family: "{FONT_FAMILY}";')
         self.header_action = QWidgetAction(self)
@@ -185,6 +188,17 @@ class PetContextMenu(QMenu):
         self.header_action.setEnabled(False)
         self.addAction(self.header_action)
         self.addSeparator()
+
+        self.plugin_actions: dict[str, QAction] = {}
+        self.plugin_submenus: dict[str, QMenu] = {}
+
+        self.hide_pet_action: QAction | None = None
+        if hidden_to_tray and on_toggle_hidden is not None:
+            self.hide_pet_action = QAction("Show Pet", self)
+            self.hide_pet_action.triggered.connect(lambda _checked=False: on_toggle_hidden(False))
+            self.addAction(self.hide_pet_action)
+            self.plugin_actions["pet:toggle_hidden"] = self.hide_pet_action
+            self.addSeparator()
 
         def connect(act: QAction, cid: str) -> None:
             if on_tool_action is not None:
@@ -207,9 +221,6 @@ class PetContextMenu(QMenu):
                 more_menu().addMenu(menu)
             else:
                 self.addMenu(menu)
-
-        self.plugin_actions: dict[str, QAction] = {}
-        self.plugin_submenus: dict[str, QMenu] = {}
 
         if layout.pinned:
             added_pin = False
@@ -289,11 +300,8 @@ class PetContextMenu(QMenu):
         add_section_menu("Recent Files", self.recent_menu)
 
         top_level_items = []
-        timer_subs: list[QMenu] = []
         groups_started: set[str] = set()
         for item in state_machine.get_active_menu_items():
-            if item.callback_id in {"sysmon:refresh", "pomodoro:toggle"}:
-                continue
             if not item.submenu:
                 top_level_items.append(item)
                 continue
@@ -301,10 +309,8 @@ class PetContextMenu(QMenu):
             if sub is None:
                 # "&&" renders a literal "&" instead of a mnemonic underline
                 sub = style_menu(QMenu(item.submenu.replace("&", "&&"), self))
-                group = "timer" if item.submenu in TIMER_SUBMENUS else "ai" if item.submenu in AI_SUBMENUS else "tools"
-                if group == "timer":
-                    timer_subs.append(sub)
-                elif layout.is_hidden(item.submenu):
+                group = "ai" if item.submenu in AI_SUBMENUS else "tools"
+                if layout.is_hidden(item.submenu):
                     more_menu().addMenu(sub)
                 else:
                     if group not in groups_started:
@@ -340,33 +346,15 @@ class PetContextMenu(QMenu):
             self.plugin_submenus["Phone Control"] = phone_menu
             add_section_menu("Phone Control", phone_menu)
 
-        # Focus timer group
-        pomo = state_machine.pomodoro_plugin
-        pomo_label = (
-            "Pause Pomodoro Timer"
-            if (pomo is not None and pomo.running)
-            else f"Start / Resume Pomodoro ({pomo.work_minutes if pomo is not None else 25}m)"
-        )
-        pomo_hidden = layout.is_hidden("Pomodoro")
-        pomo_target = style_menu(QMenu("Pomodoro", more_menu())) if pomo_hidden else self
-        if not pomo_hidden:
-            self.addSeparator()
-        self.play_action = QAction(pomo_label, pomo_target)
-        self.play_action.triggered.connect(lambda _checked=False: on_play())
-        pomo_target.addAction(self.play_action)
         for item in top_level_items:
-            p_act = QAction(item.label, pomo_target)
+            p_act = QAction(item.label, self)
             p_act.setEnabled(item.enabled)
             if item.checkable:
                 p_act.setCheckable(True)
                 p_act.setChecked(item.checked)
             connect(p_act, item.callback_id)
-            pomo_target.addAction(p_act)
+            self.addAction(p_act)
             self.plugin_actions[item.callback_id] = p_act
-        for sub in timer_subs:
-            pomo_target.addMenu(sub)
-        if pomo_hidden:
-            more_menu().addMenu(pomo_target)
 
         if more_menu_holder:
             self.addSeparator()
@@ -397,9 +385,6 @@ class PetContextMenu(QMenu):
             self.hud_menu.addAction(self.pet_action)
         else:
             self.pet_action = None
-        self.feed_action = QAction("Refresh System Metrics", self.hud_menu)
-        self.feed_action.triggered.connect(lambda _checked=False: on_feed())
-        self.hud_menu.addAction(self.feed_action)
         self.addMenu(self.hud_menu)
 
         if on_tool_action is not None:
@@ -499,6 +484,12 @@ class PetContextMenu(QMenu):
             log_action.triggered.connect(lambda _checked=False: on_tool_action("log:copy"))
             self.settings_menu.addAction(log_action)
         self.addMenu(self.settings_menu)
+
+        if not hidden_to_tray and on_toggle_hidden is not None:
+            self.hide_pet_action = QAction("Hide Pet to Tray", self)
+            self.hide_pet_action.triggered.connect(lambda _checked=False: on_toggle_hidden(True))
+            self.addAction(self.hide_pet_action)
+            self.plugin_actions["pet:toggle_hidden"] = self.hide_pet_action
 
         sleep_label = (
             "Exit Do Not Disturb"

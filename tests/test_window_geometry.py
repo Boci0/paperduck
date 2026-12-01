@@ -143,7 +143,7 @@ class TestPetWindowAndContextMenu:
         anim = AnimationController(size=32)
         win = PetWindow(state_machine=sm, animation_controller=anim, auto_wander=False)
         try:
-            assert sm.active_tool_id == "sysmon"
+            assert sm.active_tool_id == "ai"
             local_pt = win.sprite_center_point()
             global_pt = win.mapToGlobal(local_pt)
 
@@ -168,9 +168,9 @@ class TestPetWindowAndContextMenu:
 
             # Single click is deferred so it cannot pair with a double-click
             assert win._click_timer.isActive()
-            assert sm.active_tool_id == "sysmon"
+            assert sm.active_tool_id == "ai"
             win._click_timer.timeout.emit()
-            assert sm.active_tool_id == "pomodoro"
+            assert sm.active_tool_id == "project"
 
             snips: list[str] = []
             win.trigger_snip = snips.append  # type: ignore[method-assign]
@@ -200,8 +200,6 @@ class TestPetWindowAndContextMenu:
             state_machine=sm,
             always_on_top=True,
             auto_wander=True,
-            on_feed=sm.refresh_metrics,
-            on_play=sm.toggle_pomodoro,
             on_toggle_sleep=lambda: sm.wake() if sm.state == PetState.SLEEPING else sm.rest(),
             on_reset_position=lambda: reset_called.append(True),
             on_toggle_on_top=lambda _val: None,
@@ -216,14 +214,9 @@ class TestPetWindowAndContextMenu:
                     yield from all_actions(a.menu())
 
         action_texts = [a.text() for a in all_actions(menu) if not a.isSeparator()]
-        assert any("Refresh System Metrics" in t for t in action_texts)
-        assert any("Pomodoro" in t for t in action_texts)
         assert any("Do Not Disturb" in t for t in action_texts)
         assert any("Reset Position" in t for t in action_texts)
         assert any("Quit" in t for t in action_texts)
-
-        menu.play_action.trigger()
-        assert sm.state == PetState.PLAYING
 
         menu.sleep_action.trigger()
         assert sm.state == PetState.SLEEPING
@@ -447,7 +440,7 @@ def test_tool_wheel_slices_and_web_search_dispatch(qapp: QApplication, monkeypat
     win = PetWindow(state_machine=sm, animation_controller=AnimationController(size=32), auto_wander=False)
     try:
         labels = [o.label for o in win.tool_wheel_options()]
-        assert labels[:4] == ["OCR", "Clips", "Search", "Focus"]
+        assert labels[:5] == ["Ask AI", "Quick", "OCR", "Snip", "Search"]
         assert labels[-4:] == ["YouTube", "Gemini", "GitHub", "Snap Ask"]  # macros fill free room last
         assert len(labels) <= 10 and "Ask AI" in labels
 
@@ -457,10 +450,6 @@ def test_tool_wheel_slices_and_web_search_dispatch(qapp: QApplication, monkeypat
         assert opened[0] == "https://www.youtube.com"
         assert opened[1].startswith("https://www.google.com/search?q=TypeError")
         assert google_search_url("a b&c") == "https://www.google.com/search?q=a+b%26c"
-
-        sm.registry.get_plugin("clipvault")._ring.clear()
-        win.trigger_tool_action("pet:clips")
-        assert win._toast_text == "NO CLIPS"
     finally:
         win.shutdown()
         win.close()
@@ -500,26 +489,22 @@ def test_topmost_yields_to_held_buttons_and_foreign_topmost_windows() -> None:
 
 
 def test_away_naps_and_wakes_with_a_yawn(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
-    import src.tools.system_monitor as system_monitor
-    import src.ui.pet_watch as pw
+    import src.ui.pet_ai as pa
 
-    # real CPU or RAM over 90% (a busy suite) would make it hungry from the first sample, taken while it is built
-    monkeypatch.setattr(system_monitor, "get_system_metrics", lambda: system_monitor.SystemMetrics(5.0, 40.0, 50.0))
     sm = PetStateMachine(PetStats())
     win = PetWindow(state_machine=sm, animation_controller=AnimationController(size=32), auto_wander=False)
     try:
-        monkeypatch.setattr(sm, "refresh_metrics", lambda: False)
-        monkeypatch.setattr(pw, "idle_seconds", lambda: win.AWAY_AFTER_S + 1)
-        monkeypatch.setattr(pw, "display_kept_on", lambda: True)  # a video is playing
+        monkeypatch.setattr(pa, "idle_seconds", lambda: win.AWAY_AFTER_S + 1)
+        monkeypatch.setattr(pa, "display_kept_on", lambda: True)  # a video is playing
         win._check_away()
         assert win._anim.base_state == "idle"
 
-        monkeypatch.setattr(pw, "display_kept_on", lambda: False)
+        monkeypatch.setattr(pa, "display_kept_on", lambda: False)
         win._check_away()
         assert win._anim.base_state == "sleep"
         assert sm.state == PetState.IDLE  # a nap is visual only, never DND
 
-        monkeypatch.setattr(pw, "idle_seconds", lambda: 0.5)
+        monkeypatch.setattr(pa, "idle_seconds", lambda: 0.5)
         win._check_away()
         assert win._anim.base_state == "idle"
         assert win._anim.active_clip_name == "yawn"

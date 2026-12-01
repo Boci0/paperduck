@@ -30,20 +30,18 @@ from PyQt6.QtWidgets import QApplication, QInputDialog, QToolTip, QWidget
 from src.engine.models import PetState, PetStats
 from src.engine.pet_state import PetStateMachine
 from src.graphics.animation_controller import AnimationController
-from src.tools.file_forge import ForgeMode, get_wheel_options_for_paths
-from src.tools.ai_assist import AiJob, AiReply
+from src.tools.ai_assist import AiJob
 from src.tools.ambient import AmbientRing
+from src.tools.desktop_probes import Suggestion
 from src.tools.macros import MacroBook
-from src.tools.hints import Suggestion
 from src.tools import computer
 from src.ui.ai_chat import AiChat
 from src.ui.ai_tool_host import show_quietly
 from src.ui.pet_remote import RemoteController
 from src.ui.screen_glow import ScreenGlow
 from src.storage.recent_files import RecentFiles
-from src.tools.web_drop import WebImageJob, web_image_stem
+from src.tools.web_drop import WebImageJob
 from src.ui.context_menu import PetContextMenu
-from src.ui.drop_wheel import RadialDropWheel
 from src.ui.macro_runner import MacroRunner
 from src.ui.menu_layout import MenuLayout
 from src.ui import perch
@@ -58,10 +56,9 @@ from src.ui.pet_helpers import ScreenRect, yield_topmost, _SHELL_CLASSES, fullsc
 from src.ui.pet_ai import AiMixin
 from src.ui.pet_paint import PaintMixin
 from src.ui.pet_tools import ToolsMixin
-from src.ui.pet_watch import WatchMixin
 
 
-class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
+class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
     """Borderless translucent desktop widget rendering Paperduck and hover HUD."""
 
     WINDOW_WIDTH: int = 176
@@ -75,7 +72,7 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
     # First-run tips on the hint card: (title, how-to line), one at a time, TIP_GAP_S apart
     TIPS: tuple[tuple[str, str], ...] = (
         ("Hold me for tools", "Press, wait, slide, release"),
-        ("Drop files on me", "Convert, zip or extract them"),
+        ("Drop files on me", "Attach files or images to AI chat"),
         ("Right-click for more", "Settings, macros, AI chat"),
     )
     TIP_FIRST_S: float = 8.0
@@ -97,6 +94,7 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         animation_controller: AnimationController | None = None,
         always_on_top: bool = True,
         auto_wander: bool = True,
+        hidden_to_tray: bool = False,
         on_quit_requested: Callable[[], None] | None = None,
         on_notification: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
@@ -109,6 +107,7 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._anim = animation_controller or AnimationController(size=32)
         self._always_on_top = always_on_top
         self._auto_wander = auto_wander
+        self._hidden_to_tray = bool(hidden_to_tray)
         self._on_quit_requested = on_quit_requested
         self._on_notification = on_notification
 
@@ -148,7 +147,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._perch_timer.timeout.connect(self._on_perch_tick)
         self._perch_clock = QElapsedTimer()
         self._is_shutting_down: bool = False
-        self._drop_wheel: RadialDropWheel | None = None
         self._snip_session: SnipSession | None = None
         # Single click waits out the double-click interval so a double-click snips without also cycling tools
         self._click_timer = QTimer(self)
@@ -184,8 +182,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._drag_paths: list[str] = []
         self._web_jobs: list[WebImageJob] = []
         self._update_jobs: list[UpdateJob] = []
-        # Clean PNG from a web drop, deleted once File Forge converts it to the chosen format
-        self._web_intermediate: Path | None = None
         self.recent = RecentFiles()
         self.wheel = WheelLayout()  # Settings > Customize Wheel, persisted as tools.wheel
         self.menu_layout = MenuLayout()  # Customize... -> Menu, persisted as tools.menu
@@ -235,12 +231,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._hint_timer.setInterval(3000)
         self._hint_timer.timeout.connect(self._poll_hint)
         self._hint_timer.start()
-        # Watch mode: one lens answer at a time, for the hint on the card
-        self._watch_job: AiJob | None = None
-        self._watch_reply: AiReply | None = None
-        self._watch_open = False  # the user clicked: open the chat when the answer lands
-        self._folder_job: AiJob | None = None
-        self._tidy_asks = 0  # a fresh approval key per plan, so "Allow" never carries over to the next one
 
     def _configure_window(self) -> None:
         self.setWindowTitle("Paperduck")
@@ -277,25 +267,57 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
     def auto_wander(self) -> bool:
         return self._auto_wander
 
+    @property
+    def hidden_to_tray(self) -> bool:
+        return self._hidden_to_tray
+
+    def set_hidden_to_tray(self, hidden: bool) -> None:
+        hidden = bool(hidden)
+        if self._hidden_to_tray == hidden:
+            if hidden and self.isVisible():
+                self.hide()
+            return
+        self._hidden_to_tray = hidden
+        if hidden:
+            if self._tool_wheel is not None and self._tool_wheel.isVisible():
+                self._tool_wheel.dismiss()
+            self._perch = self._fall_to = None
+            self._walk_steps_remaining = 0
+            self._anim_timer.stop()
+            self._ambient_timer.stop()
+            self._overlay_timer.stop()
+            self._perch_timer.stop()
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self._ambient_timer.start()
+            self._sync_animation_to_pet_state(self._state_machine.state)
+            self._schedule_next_anim_tick()
+            self.update()
+
     def _open_wheels(self) -> list:
-        return [w for w in (self._tool_wheel, self._drop_wheel) if w is not None and w.isVisible()]
+        return [w for w in (self._tool_wheel,) if w is not None and w.isVisible()]
 
     def _reassert_topmost(self) -> None:
-        if sys.platform != "win32" or not self._always_on_top or not self.isVisible():
+        chat = self._ai_chat
+        chat_visible = chat is not None and chat.isVisible()
+        if sys.platform != "win32" or not self._always_on_top or (not self.isVisible() and not chat_visible):
             return
         if (QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None
                 or QToolTip.isVisible()):  # raising would cover it
             return
         wheels = self._open_wheels()
-        own = {int(w.winId()) for w in (self, *wheels, self._ai_chat) if w is not None and w.isVisible()}
+        own = {int(w.winId()) for w in (self, *wheels, chat) if w is not None and w.isVisible()}
         set_pos = ctypes.windll.user32.SetWindowPos
         set_pos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                             ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-        if fullscreen_in_front(own, int(self.winId())):
+        anchor_hwnd = int(self.winId()) if self.isVisible() else int(chat.winId())
+        if fullscreen_in_front(own, anchor_hwnd):
             # Skipping the re-raise is not enough: a topmost pet stays above a normal fullscreen window. Placing it
             # right after that window drops its topmost bit, so it sits behind until the fullscreen app goes.
             fg = computer.foreground_window()
-            for w in (self, self._ai_chat):
+            for w in (self, chat):
                 if w is not None and w.isVisible() and computer.is_topmost(int(w.winId())):
                     set_pos(int(w.winId()), fg, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
             return
@@ -303,15 +325,15 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
             return
         # HWND_TOPMOST, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE: re-raise without stealing focus
         raised = False
-        pet = int(self.winId())
-        if not wheels and (not computer.is_topmost(pet) or computer.under_foreign_topmost(pet)):  # else no churn
-            set_pos(int(self.winId()), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
-            raised = True
+        if self.isVisible():
+            pet = int(self.winId())
+            if not wheels and (not computer.is_topmost(pet) or computer.under_foreign_topmost(pet)):  # else no churn
+                set_pos(pet, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                raised = True
         for wheel in wheels:
             wheel.restack_topmost()  # wheels stay above the pet but below an in-flight drag image
-        chat = self._ai_chat
-        if chat is not None and chat.isVisible() and (raised or not computer.is_topmost(int(chat.winId()))
-                                                      or computer.under_foreign_topmost(int(chat.winId()))):
+        if chat_visible and (raised or not computer.is_topmost(int(chat.winId()))
+                             or computer.under_foreign_topmost(int(chat.winId()))):
             set_pos(int(chat.winId()), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # the pet never covers its chat
 
     def set_always_on_top(self, enabled: bool) -> None:
@@ -319,7 +341,11 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
             return
         self._always_on_top = bool(enabled)
         self._apply_window_flags(re_show=True)
-        for wheel in (self._drop_wheel, self._tool_wheel):
+        if self._ai_chat is not None:
+            self._ai_chat.set_always_on_top(self._always_on_top)
+        if self._quick_bar is not None:
+            self._quick_bar.set_always_on_top(self._always_on_top)
+        for wheel in (self._tool_wheel,):
             if wheel is not None:
                 was_open = wheel.isVisible()
                 wheel._always_on_top = self._always_on_top
@@ -449,7 +475,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         self.remote.notify_change()
 
     def _handle_stats_change(self, _stats: PetStats) -> None:
-        self._collect_forge_outputs()
         clip = self._base_clip(self._state_machine.state)
         if self._walk_steps_remaining == 0 and self._anim.base_state != clip:
             self._anim.set_state(clip)  # a song started or stopped
@@ -914,40 +939,17 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
     def _local_drop_files(mime) -> list[str]:
         if mime is None or not mime.hasUrls():
             return []
-        # Raw strings, no exists(): per-file Path/stat work stalls big drops, and File Forge
-        # converts and filters missing paths on its worker thread. Non-file URLs give "".
         return [f for u in mime.urls() if (f := u.toLocalFile())]
 
     def dragEnterEvent(self, event: QDragEnterEvent | None) -> None:
         if event is None:
             return
-        if self._drop_wheel is not None and self._drop_wheel.isVisible():
-            # Cursor slid back off the wheel mid-drag: keep its paths and open animation as they are
-            event.acceptProposedAction()
-            return
         mime = event.mimeData()
         paths = self._drag_paths = self._local_drop_files(mime)
         self._pending_web_source = None if paths else self._web_drop_source(mime)
         if paths or self._pending_web_source is not None:
-            forge = self._state_machine.forge_plugin
-            if forge is not None and forge.busy:
-                self._pending_web_source = None
-                self._show_toast("BUSY!", QColor("#EF7D57"))
-                event.ignore()
-                return
             self._hovered = True
             self._walk_steps_remaining = 0
-            if paths:
-                self._spawn_drop_wheel(paths, event.position().toPoint())
-            else:
-                source = self._pending_web_source
-                stem = web_image_stem(source) if isinstance(source, str) else "web_image"
-                # Re-encoding slices only: archiving would pass the downloaded image through untouched
-                options = [
-                    o for o in get_wheel_options_for_paths([Path("web.png")])
-                    if o.mode not in (ForgeMode.ZIP, ForgeMode.TAR_XZ)
-                ]
-                self._spawn_drop_wheel([Path(f"{stem}.png")], event.position().toPoint(), options)
             event.acceptProposedAction()
             return
         event.ignore()
@@ -956,10 +958,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         if event is None:
             return
         if self._pending_web_source is not None or self._drag_paths:
-            if self._drop_wheel is not None and self._drop_wheel.isVisible():
-                self._drop_wheel.update_hover_from_global(
-                    self.mapToGlobal(event.position().toPoint())
-                )
             event.acceptProposedAction()
             return
         event.ignore()
@@ -973,21 +971,21 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
     def dropEvent(self, event: QDropEvent | None) -> None:
         if event is None:
             return
-        # Same drag as the enter: reuse its paths instead of re-reading thousands of URLs
         paths, self._drag_paths = self._drag_paths or self._local_drop_files(event.mimeData()), []
-        if self._drop_wheel is not None and self._drop_wheel.isVisible():
-            chosen = self._drop_wheel.update_hover_from_global(
-                self.mapToGlobal(event.position().toPoint())
-            )
-            self._drop_wheel.dismiss()
-            if chosen is not None and (paths or self._pending_web_source is not None):
-                self._dispatch_drop(paths, chosen.mode)
-            else:
-                self._on_wheel_cancelled()
+        source, self._pending_web_source = self._pending_web_source, None
+        self._hovered = False
+        if source is not None:
+            self._start_web_fetch(source)
             event.acceptProposedAction()
             return
-        if paths or self._pending_web_source is not None:
-            self._dispatch_drop(paths, None)
+        if paths:
+            chat = self.ensure_ai_chat()
+            if chat is not None:
+                for p in paths:
+                    chat.attach_path(Path(p))
+            self._anim.play_oneshot("eating")
+            self._schedule_next_anim_tick()
+            self._show_toast("ATTACHED", QColor("#38B764"))
             event.acceptProposedAction()
             return
         event.ignore()
@@ -997,8 +995,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
             state_machine=self._state_machine,
             always_on_top=self._always_on_top,
             auto_wander=self._auto_wander,
-            on_feed=self.trigger_feed,
-            on_play=self.trigger_play,
             on_pet=self.trigger_pet,
             on_select_tool=self.trigger_select_tool,
             on_tool_action=self.trigger_tool_action,
@@ -1018,6 +1014,8 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
             pet_scales=self.PET_SCALES,
             theme=saved_theme(),
             phone_bridge_on=self.remote.running,
+            hidden_to_tray=self._hidden_to_tray,
+            on_toggle_hidden=self.set_hidden_to_tray,
             menu_layout=self.menu_layout,
             parent=self,
         )
@@ -1057,6 +1055,7 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._quick_bar.deleteLater()
             self._quick_bar = None
         if self._ai_chat is not None:
+            self._ai_chat._distill_if_needed()
             self._ai_chat.stop()
             if (agents := getattr(self._ai_chat._tool_host, "agents", None)) is not None:
                 agents.stop_all()
@@ -1069,11 +1068,6 @@ class PetWindow(WatchMixin, ToolsMixin, AiMixin, PaintMixin, QWidget):
         if self._snip_session is not None:
             self._snip_session.close()
             self._snip_session = None
-        if self._drop_wheel is not None:
-            self._drop_wheel.dismiss()
-            self._drop_wheel.close()
-            self._drop_wheel.deleteLater()
-            self._drop_wheel = None
         self._hold_timer.stop()
         if self._tool_wheel is not None:
             self._tool_wheel.dismiss()

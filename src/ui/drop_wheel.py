@@ -8,6 +8,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt6.QtGui import (
@@ -27,7 +28,6 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 from src.graphics.duck import Pose, render_pose
-from src.tools.file_forge import ForgeWheelOption
 from src.ui.sfx import TickSounds
 from src.ui.theme import (
     ACCENT_HEX,
@@ -101,7 +101,7 @@ class RadialDropWheel(QWidget):
     def __init__(
         self,
         *,
-        on_option_dropped: Callable[[list[Path | str], ForgeWheelOption], None],
+        on_option_dropped: Callable[[list[Path | str], Any], None],
         on_cancelled: Callable[[], None] | None = None,
         always_on_top: bool = True,
         enable_watchdog: bool | None = None,
@@ -118,7 +118,7 @@ class RadialDropWheel(QWidget):
 
         # Kept as the caller gave them (often raw strings): building thousands of Paths stalls summon
         self._paths: list[Path | str] = []
-        self._options: list[ForgeWheelOption] = []
+        self._options: list[Any] = []
         self._hovered_index: int = -1
         self._ticks = TickSounds(self)
 
@@ -160,14 +160,14 @@ class RadialDropWheel(QWidget):
         self.setPalette(pal)
 
     @property
-    def options(self) -> tuple[ForgeWheelOption, ...]:
+    def options(self) -> tuple[Any, ...]:
         return tuple(self._options)
 
     @property
     def hovered_index(self) -> int:
         return self._hovered_index
 
-    def selected_option(self) -> ForgeWheelOption | None:
+    def selected_option(self) -> Any | None:
         if 0 <= self._hovered_index < len(self._options):
             return self._options[self._hovered_index]
         return None
@@ -185,7 +185,7 @@ class RadialDropWheel(QWidget):
     def open_for_paths(
         self,
         paths: Sequence[Path | str],
-        options: Sequence[ForgeWheelOption],
+        options: Sequence[Any],
         *,
         window_top_left: QPoint,
         initial_global_cursor: QPoint | None = None,
@@ -301,7 +301,7 @@ class RadialDropWheel(QWidget):
             self._ticks.play(new_idx)
         self.update()
 
-    def update_hover_from_global(self, global_pos: QPoint) -> ForgeWheelOption | None:
+    def update_hover_from_global(self, global_pos: QPoint) -> Any | None:
         local = self.mapFromGlobal(global_pos)
         new_idx = self.hit_test_option_index(QPointF(local))
         self._set_hovered(new_idx)

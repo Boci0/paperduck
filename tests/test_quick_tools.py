@@ -106,8 +106,7 @@ def test_submenu_titles_render_literal_ampersand(qapp: QApplication, tmp_path: P
     try:
         menu = controller.window.build_context_menu()
         titles = [sub.title() for sub in menu.plugin_submenus.values()] + [menu.quick_menu.title()]
-        # "&&" is how Qt shows a literal "&"; a lone "&" would be swallowed as a mnemonic
-        assert "Clip Vault && Quick Transforms" in titles
+        assert "AI Assist" in titles
         assert all("&" not in t.replace("&&", "") for t in titles)
         menu.deleteLater()
     finally:

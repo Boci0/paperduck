@@ -55,7 +55,7 @@ from src.tools.ai_tools import (FILE_TOOLS, MEMORY_HEADER, TOOL_SPECS, Backgroun
                                 load_skill, memory_path, plan_edit, plan_edits, plan_memory, powershell_error_note,
                                 powershell_file, resolve, run_command, run_file_tool, scratch_dir, skills_dir,
                                 task_list, write_memory)
-from src.tools.file_forge import scrub_metadata  # noqa: E402
+from src.tools.metadata import scrub_metadata  # noqa: E402
 
 TASK_TIMEOUT_S = 900
 # What a headless run can offer: no screen, clipboard, dialogs, pet, macros, errands or MCP

@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from src.tools import warm_ps
-from src.tools.ports import process_name
+from src.tools.desktop_probes import process_name
 
 # Chromium browsers expose the page URL on the focused box's Document element; Firefox's UIA does not
 CHROMIUM_BROWSERS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"})

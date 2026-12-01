@@ -13,8 +13,7 @@ from dataclasses import dataclass
 
 from src.tools import login_vault
 from src.tools.ai_sessions import _clean as _clean_secrets
-from src.tools.hints import PRIVATE_APPS
-from src.tools.watch import _ERROR_TEXT, _URL, _looks_like_code, is_private_title
+from src.tools.desktop_probes import PRIVATE_APPS, _ERROR_TEXT, _URL, _looks_like_code, is_private_title
 
 MAX_EVENTS = 40
 TTL_S = 1800.0

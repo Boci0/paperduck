@@ -10,14 +10,11 @@ from pathlib import Path
 
 from PyQt6.QtCore import QDateTime, QPoint, QProcess, QStandardPaths, QTimer, QUrl
 from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QImage
-from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMenu
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog
 
 from src.engine.models import PetState
-from src.tools.file_forge import ForgeMode, ForgeWheelOption, get_wheel_options_for_paths
 from src.ui.ai_tool_host import show_quietly
 from src.tools.web_drop import WebImageJob, html_image_src, is_web_image_source, strip_metadata
-from src.ui.context_menu import style_menu
-from src.ui.drop_wheel import RadialDropWheel
 from src.ui.quick_tools import OcrJob, SnipSession, open_folder_in_background
 from src.ui.tool_wheel import WEB_SHORTCUTS, ToolWheel, ToolWheelOption
 from src.updater import APP_DIR, FROZEN, FROZEN_EXE, RELEASES_URL, UpdateJob, is_installed
@@ -32,25 +29,6 @@ class ToolsMixin:
     # ------------------------------------------------------------------
     # Interactive Multi-Tool Actions
     # ------------------------------------------------------------------
-
-    def trigger_feed(self) -> None:
-        if self._state_machine.refresh_metrics():
-            self._anim.play_oneshot("eating")
-            self._schedule_next_anim_tick()
-            cpu = int(round(self._state_machine.stats.cpu_usage))
-            self._show_toast(f"CPU {cpu}%", QColor("#38B764"))
-            self._pin_hud(36)
-
-    def trigger_play(self) -> None:
-        running = self._state_machine.toggle_pomodoro()
-        if running:
-            self._anim.set_state("focus", force=True)
-            self._schedule_next_anim_tick()
-            self._show_toast("FOCUS!", QColor("#FFCD75"))
-        else:
-            self._sync_animation_to_pet_state(self._state_machine.state)
-            self._schedule_next_anim_tick()
-            self._show_toast("PAUSED", QColor("#8A9AF2"))
 
     def trigger_pet(self) -> None:
         if self._state_machine.state == PetState.SLEEPING:
@@ -67,49 +45,6 @@ class ToolsMixin:
         if self._state_machine.select_tool(tool_id):
             self._show_toast(tool_id.upper()[:6], QColor("#73EFF7"))
             self._pin_hud(36)
-
-    def trigger_drop_files(
-        self,
-        paths: Sequence[Path | str],
-        *,
-        mode: ForgeMode | None = None,
-    ) -> bool:
-        """Feed local files or folders into FileForge with eating animation."""
-        if self._state_machine.submit_files(paths, mode=mode):
-            self._anim.play_oneshot("eating")
-            self._schedule_next_anim_tick()
-            self._show_toast("FORGING..", QColor("#FFCD75"))
-            return True
-        forge = self._state_machine.forge_plugin
-        if forge is not None and forge.busy:
-            self._show_toast("BUSY!", QColor("#EF7D57"))
-        return False
-
-    @property
-    def drop_wheel(self) -> RadialDropWheel | None:
-        return self._drop_wheel
-
-    def _on_wheel_option_dropped(
-        self,
-        paths: list[Path | str],
-        option: ForgeWheelOption,
-    ) -> None:
-        self._hovered = False
-        self._drag_paths = []
-        self._dispatch_drop(paths, option.mode)
-
-    def _on_wheel_cancelled(self) -> None:
-        self._hovered = False
-        self._drag_paths = []
-        self._pending_web_source = None
-        self._show_toast("SKIPPED", QColor("#8A9AF2"))
-
-    def _dispatch_drop(self, paths: Sequence[Path | str], mode: ForgeMode | None) -> None:
-        source, self._pending_web_source = self._pending_web_source, None
-        if source is not None:
-            self._start_web_fetch(source, mode or ForgeMode.PNG)
-        elif paths:
-            self.trigger_drop_files(paths, mode=mode)
 
     @staticmethod
     def _web_drop_source(mime) -> str | QImage | None:
@@ -202,16 +137,16 @@ class ToolsMixin:
         else:
             QProcess.startDetached(sys.executable, ["-m", "src.main"], str(APP_DIR))
 
-    def _start_web_fetch(self, source: str | QImage, mode: ForgeMode) -> None:
+    def _start_web_fetch(self, source: str | QImage) -> None:
         job = WebImageJob()
-        job.finished.connect(lambda path, err, j=job, m=mode: self._on_web_fetch_done(j, path, err, m))
+        job.finished.connect(lambda path, err, j=job: self._on_web_fetch_done(j, path, err))
         self._web_jobs.append(job)
         job.start(source, self._web_drop_dir())
         self._anim.play_oneshot("eating")
         self._schedule_next_anim_tick()
         self._show_toast("FETCHING", QColor("#FFCD75"))
 
-    def _on_web_fetch_done(self, job: WebImageJob, path: object, error: str, mode: ForgeMode) -> None:
+    def _on_web_fetch_done(self, job: WebImageJob, path: object, error: str) -> None:
         if job in self._web_jobs:
             self._web_jobs.remove(job)
         job.deleteLater()
@@ -221,35 +156,11 @@ class ToolsMixin:
             toast = {"not an image": "NOT IMAGE", "too large": "TOO BIG"}.get(error, "WEB ERR")
             self._show_toast(toast, QColor("#EF7D57"))
             return
-        if mode == ForgeMode.PNG:
-            self.recent.add(path)
-            self._show_toast("SAVED PNG", QColor("#38B764"))
-            self._show_drop_folder(path.parent)
-            return
-        if self.trigger_drop_files([path], mode=mode):
-            self._web_intermediate = path
-        else:
-            self.recent.add(path)  # forge busy: keep the clean PNG as the result
-
-    def _collect_forge_outputs(self) -> None:
-        forge = self._state_machine.forge_plugin
-        outputs = forge.pop_finished_outputs() if forge is not None else None
-        if outputs is None:
-            return
-        for out in reversed(outputs):
-            self.recent.add(out)
-        if outputs:
-            self._show_drop_folder(outputs[0].parent)
-        intermediate, self._web_intermediate = self._web_intermediate, None
-        if intermediate is None:
-            return
-        if outputs and intermediate not in outputs:
-            try:
-                intermediate.unlink(missing_ok=True)
-            except OSError:
-                self.recent.add(intermediate)
-        else:
-            self.recent.add(intermediate)  # conversion failed: the clean PNG is still useful
+        self.recent.add(path)
+        chat = self.ensure_ai_chat()
+        if chat is not None:
+            chat.attach_path(path)
+        self._show_toast("ATTACHED", QColor("#38B764"))
 
     def reveal_recent(self, index: int) -> None:
         entries = self.recent.entries()
@@ -281,37 +192,6 @@ class ToolsMixin:
         pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
         return Path(pictures) / "Paperduck" if pictures else Path.home() / ".paperduck" / "snips"
 
-    def _spawn_drop_wheel(
-        self,
-        paths: Sequence[Path | str],
-        local_cursor: QPoint,
-        options: Sequence[ForgeWheelOption] | None = None,
-    ) -> None:
-        if self._drop_wheel is None:
-            self._drop_wheel = RadialDropWheel(
-                on_option_dropped=self._on_wheel_option_dropped,
-                on_cancelled=self._on_wheel_cancelled,
-                always_on_top=self._always_on_top,
-            )
-        if options is None:
-            options = get_wheel_options_for_paths(paths)
-        sprite_global = self.mapToGlobal(self.sprite_center_point())
-        ideal_x = sprite_global.x() - int(RadialDropWheel.CENTER_X)
-        ideal_y = sprite_global.y() - int(RadialDropWheel.CENTER_Y)
-        wx, wy = clamp_position_to_screens(
-            ideal_x,
-            ideal_y,
-            RadialDropWheel.WHEEL_WIDTH,
-            RadialDropWheel.WHEEL_HEIGHT,
-            self.available_screen_rects(),
-        )
-        self._drop_wheel.open_for_paths(
-            paths,
-            options,
-            window_top_left=QPoint(wx, wy),
-            initial_global_cursor=self.mapToGlobal(local_cursor),
-        )
-
     @property
     def tool_wheel(self) -> ToolWheel | None:
         return self._tool_wheel
@@ -339,19 +219,17 @@ class ToolsMixin:
             self._wheel_toast("REMOVED" if self.wheel.remove_custom(int(key.removeprefix("remove:"))) else "GONE")
 
     def all_tool_wheel_options(self) -> list[ToolWheelOption]:
-        """Slices clockwise from 12 o'clock: everyday quick tools, then web shortcuts."""
+        """Slices clockwise from 12 o'clock: everyday AI and quick tools, then web shortcuts."""
         self.wheel.macros = [m.name for m in self.macros.macros]  # every wheel lookup passes through here
-        pomo = self._state_machine.pomodoro_plugin
-        focus_sub = "pause" if pomo is not None and pomo.running else f"{pomo.work_minutes if pomo else 25}m"
         options = [
+            ToolWheelOption("Ask AI", "chat", "#B48EF2", "ai:chat"),
+            ToolWheelOption("Quick", "prompt", "#F2BE3A", "snip:quick"),
             ToolWheelOption("OCR", "copy text", "#41A6F6", "snip:text"),
-            ToolWheelOption("Clips", "history", "#73EFF7", "pet:clips"),
+            ToolWheelOption("Snip", "region", "#73EFF7", "snip:image"),
             ToolWheelOption("Search", "clipboard", "#38B764", "pet:search"),
-            ToolWheelOption("Focus", focus_sub, "#FFCD75", "pomodoro:toggle"),
         ]
         if sys.platform == "win32":
             options.append(ToolWheelOption("Mute", "speakers", "#8A9AF2", "pet:mute"))
-        options.append(ToolWheelOption("Ask AI", "chat", "#B48EF2", "ai:chat"))
         options.extend(
             ToolWheelOption(label, "open", color, f"web:{url}") for label, url, color in WEB_SHORTCUTS
         )
@@ -396,56 +274,7 @@ class ToolsMixin:
         self.open_tool_wheel(QCursor.pos())
 
     def _on_tool_wheel_selected(self, option: ToolWheelOption) -> None:
-        if option.callback_id == "pomodoro:toggle":
-            self.trigger_play()
-        else:
-            self.trigger_tool_action(option.callback_id)
-
-    def _open_clip_history(self, global_pos: QPoint) -> None:
-        vault = self._state_machine.registry.get_plugin("clipvault")
-        entries = list(getattr(vault, "entries", ()))
-        pins = list(getattr(vault, "pins", ()))
-        if not entries and not pins:
-            self._show_toast("NO CLIPS", QColor("#EF7D57"))
-            return
-        menu = style_menu(QMenu(self))
-        for idx, entry in enumerate(entries):
-            act = menu.addAction(entry.preview.replace("&", "&&"))
-            act.triggered.connect(lambda _c=False, i=idx: self.trigger_tool_action(f"clipvault:restore:{i}"))
-        if pins:
-            menu.addSeparator()
-            for idx, entry in enumerate(pins):
-                act = menu.addAction(f"Pinned: {entry.preview}".replace("&", "&&"))
-                act.triggered.connect(lambda _c=False, i=idx: self.trigger_tool_action(f"clipvault:pinned:{i}"))
-        menu.exec(global_pos)
-        menu.deleteLater()
-
-    def _clipboard_local_paths(self) -> list[Path]:
-        app = QApplication.instance()
-        if app is None:
-            return []
-        cb = app.clipboard()
-        if cb is None:
-            return []
-        mime = cb.mimeData()
-        if mime is not None and mime.hasUrls():
-            urls = [
-                Path(u.toLocalFile())
-                for u in mime.urls()
-                if u.isLocalFile() and u.toLocalFile()
-            ]
-            valid = [p for p in urls if p.exists()]
-            if valid:
-                return valid
-        raw_txt = (cb.text() or "").strip().strip('"')
-        if raw_txt and len(raw_txt) <= 1024:
-            try:
-                candidate = Path(raw_txt)
-                if candidate.exists():
-                    return [candidate]
-            except OSError:
-                pass
-        return []
+        self.trigger_tool_action(option.callback_id)
 
     # ------------------------------------------------------------------
     # Screen Snip / OCR / Color Pick
@@ -458,8 +287,15 @@ class ToolsMixin:
         if mode == "quick":
             self.open_quick_bar()
             return
-        if mode == "watch":  # Alt+` or Ctrl+Shift+Alt+W: Watch lens on the screen now
-            self.watch_now()
+        if mode in ("approve", "deny"):
+            allow = mode == "approve"
+            chats = [c for c in (self._ai_chat, getattr(getattr(self, "remote", None), "_chat", None)) if c is not None]
+            for chat in chats:
+                ok, _what = chat.resolve_next_approval(allow)
+                if ok:
+                    self._show_toast("ALLOWED" if allow else "DENIED", QColor("#38B764" if allow else "#8A9AF2"))
+                    return
+            self._show_toast("NO PROMPT", QColor("#8A9AF2"))
             return
         if self._snip_session is not None or getattr(self, "_snip_pending", False):
             return
@@ -480,12 +316,14 @@ class ToolsMixin:
 
     def _on_snip_result(self, mode: str, result: object | None) -> None:
         self._snip_session = None
-        show_quietly(self)
+        if not getattr(self, "_hidden_to_tray", False):
+            show_quietly(self)
         if mode == "ask":  # the chat's "Screen region" attachment
             if self._ai_chat is not None:
                 if isinstance(result, QImage):
                     self._ai_chat.attach_image(result, "Screen region")
-                self._ai_chat.open_near(self._sprite_global_rect())
+                anchor = None if getattr(self, "_hidden_to_tray", False) else self._sprite_global_rect()
+                self._ai_chat.open_near(anchor)
             return
         if result is None:
             self._show_toast("CANCEL", QColor("#8A9AF2"))

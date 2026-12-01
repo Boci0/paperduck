@@ -141,7 +141,7 @@ def test_tool_host_runs_pet_tools_on_the_qt_thread(repo: Path) -> None:
     def worker() -> None:
         results["copy"] = host.run("copy_text", {"text": "from the model"})
         results["clip"] = host.run("read_clipboard", {})
-        results["action"] = host.run("pet_action", {"action": "pomodoro:toggle"})
+        results["action"] = host.run("pet_action", {"action": "project:refresh"})
         results["denied"] = host.run("pet_action", {"action": "ai:forget"})
         results["macro"] = host.run("run_macro", {"name": "Grab"})
         results["asky"] = host.run("run_macro", {"name": "Snap Ask"})
@@ -153,7 +153,7 @@ def test_tool_host_runs_pet_tools_on_the_qt_thread(repo: Path) -> None:
     while thread.is_alive():
         app.processEvents()
     assert results["copy"] == "copied to the clipboard" and results["clip"] == "from the model"
-    assert results["action"].startswith("done") and triggered == ["pomodoro:toggle"]
+    assert results["action"].startswith("done") and triggered == ["project:refresh"]
     assert "not an allowed" in results["denied"] and started == ["Grab"] and "AI chat itself" in results["asky"]
     assert "https" in results["link"] and results["files"] == "src/app.py"
 

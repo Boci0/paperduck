@@ -39,12 +39,11 @@ from src.tools.ai_tools import (CORE_TOOL_NAMES, TOOL_GROUPS, calculate, check_l
                                 PDF_WAIT_S, changed_media, file_stamp, media_stamps, syntax_check_edits, tool_group_of, wait_for_new_file, run_command, command_timeout, powershell_file, powershell_error_note, run_file_tool, save_args,
                                 skill_text, skills_dir, task_list, write_memory, write_skill)
 from src.tools.errands import describe as describe_errand
-from src.tools.clip_vault import clipboard_is_private
+from src.tools.desktop_probes import MESSAGE_APPS, READERS, clipboard_is_private
 from src.tools.doc_preview import preview_document
-from src.tools.file_forge import scrub_metadata
 from src.tools.macros import parse_recipe
 from src.tools.mcp_client import SEP, McpHub, add_server, env_summary, find_servers, safe_name
-from src.tools.watch import MESSAGE_APPS, READERS
+from src.tools.metadata import scrub_metadata
 from src.tools.web_drop import decode_image_bytes, load_image_file
 from src.ui.quick_tools import ocr_image_file
 
@@ -56,7 +55,7 @@ APPROVE_TIMEOUT_S = 300.0  # the user reads the MCP confirm, a diff or a command
 # Apps whose window on screen shows content from outside the PC: a screen read with one visible arms the guard too
 OUTSIDE_APPS = READERS | MESSAGE_APPS
 OUTSIDE_GUARDED = frozenset({"run_command", "start_background", "computer", "edit_file", "edit_outside", "edit_scratch", "memory", "add_skill",
-                             "update_skill", "add_mcp_server"})
+                             "update_skill", "add_mcp_server", "browser_cdp"})
 # Auto mode approves these at once (edits inside the Project Folder, memory notes) unless they look destructive or the
 # chat holds outside content; every other approval goes to the reviewer (`review_action`) first.
 AUTO_INSTANT = frozenset({"edit_file", "memory"})
@@ -997,7 +996,7 @@ class AiToolHost(QObject):
 
     def can_parallel(self, name: str, args: dict[str, Any]) -> bool:
         """Opt-in per-call parallel safety for `_run_calls`."""
-        if name in ("load_skill", "file_outline", "search_sessions", "search_memory", "list_windows"):
+        if name in ("load_skill", "file_outline", "search_sessions", "search_memory", "list_windows", "browser_tabs"):
             return True
         if name == "read_file":
             try:
@@ -1272,6 +1271,47 @@ class AiToolHost(QObject):
             from src.tools.ai_sessions import search_sessions
 
             return search_sessions(args.get("query"), args.get("limit", 8))
+        if name in ("browser_tabs", "browser_read", "browser_navigate", "browser_click", "browser_type", "browser_eval"):
+            from src.tools import browser_cdp
+
+            port = args.get("port") if isinstance(args.get("port"), int) and not isinstance(args.get("port"), bool) else None
+            tab_id = str(args.get("tab_id") or "")
+            try:
+                if name == "browser_tabs":
+                    return browser_cdp.format_tabs(port=port)
+                if name == "browser_read":
+                    self.outside = True
+                    return browser_cdp.read_tab(tab_id=tab_id, port=port)
+                if name == "browser_navigate":
+                    url = str(args.get("url") or "").strip()
+                    if not url.startswith(("https://", "http://")):
+                        return "error: only http:// or https:// URLs are allowed"
+                    if not self._allowed("browser_cdp", f"Navigate the attached browser tab to:\n\n{url[:1000]}", "browser control"):
+                        return "error: the user declined this browser action"
+                    self.outside = True
+                    return browser_cdp.navigate_tab(url, tab_id=tab_id, port=port)
+                if name == "browser_click":
+                    sel = str(args.get("selector") or "")
+                    txt = str(args.get("text") or "")
+                    desc = sel or txt
+                    if not self._allowed("browser_cdp", f"Click in the attached browser tab:\n\n{desc[:400]}", "browser control"):
+                        return "error: the user declined this browser action"
+                    self.outside = True
+                    return browser_cdp.click_in_tab(selector=sel, text=txt, tab_id=tab_id, port=port)
+                if name == "browser_type":
+                    sel = str(args.get("selector") or "")
+                    txt = str(args.get("text") or "")
+                    if not self._allowed("browser_cdp", f"Type into {sel!r} in the attached browser tab:\n\n{txt[:400]}", "browser control"):
+                        return "error: the user declined this browser action"
+                    self.outside = True
+                    return browser_cdp.type_in_tab(sel, txt, clear=bool(args.get("clear")), submit=bool(args.get("submit")), tab_id=tab_id, port=port)
+                expr = str(args.get("expression") or "")
+                if not self._allowed("browser_cdp", f"Run JavaScript in the attached browser tab:\n\n{expr[:1000]}", "browser control"):
+                    return "error: the user declined this browser action"
+                self.outside = True
+                return browser_cdp.eval_in_tab(expr, tab_id=tab_id, port=port)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return f"error: {exc}"
         if name == "list_windows":
             wins = computer.list_windows()
             if not wins:
@@ -1337,22 +1377,50 @@ class AiToolHost(QObject):
                 return f"error: could not save the skill ({exc.strerror or 'write failed'})"
             return f'updated skill "{path.parent.name}"'
         if name == "search_memory":
-            return search_memory(memory_path(), args.get("query"))
+            return search_memory(
+                memory_path(),
+                args.get("query"),
+                fact_type=args.get("fact_type") or "",
+                scope=args.get("scope") or "",
+            )
         if name in ("remember", "forget"):
-            try:
-                _text, note = plan_memory(memory_path(), name, args.get("note"))
-            except ValueError as exc:
-                return f"error: {exc}"
+            from src.tools.memory_store import MemoryStore
+
+            mpath = memory_path()
+            store = MemoryStore(mpath)
+            raw_note = args.get("note")
+            ftype = args.get("fact_type") if isinstance(args.get("fact_type"), str) else "general"
+            scope = args.get("scope") if isinstance(args.get("scope"), str) else ""
+            if name == "remember":
+                clean = " ".join(raw_note.split()) if isinstance(raw_note, str) else ""
+                if not clean:
+                    return "error: give the note's text"
+                if any(clean.casefold() == f.content.casefold() for f in store.all_facts()):
+                    return "error: that is already in memory"
+                preview = clean
+            else:
+                try:
+                    _t, preview = plan_memory(mpath, "forget", raw_note)
+                except ValueError:
+                    q = " ".join(raw_note.split()) if isinstance(raw_note, str) else ""
+                    if q.startswith("#") and q[1:].isdigit():
+                        hit = next((f for f in store.all_facts() if f.id == int(q[1:])), None)
+                        if hit is None:
+                            return "error: no note contains that text"
+                        preview = hit.content
+                    else:
+                        return "error: give a unique note fragment or #id to forget"
             verb = "remember this in every later chat" if name == "remember" else "forget this note"
-            if not self._allowed("memory", f"The model wants to {verb}:\n\n{note}", "memory changes"):
+            if not self._allowed("memory", f"The model wants to {verb}:\n\n{preview}", "memory changes"):
                 return "error: the user declined this memory change"
             try:
-                text, again = plan_memory(memory_path(), name, args.get("note"))  # the file may have changed meanwhile
+                if name == "remember":
+                    fact = store.add_fact(raw_note, fact_type=ftype, scope=scope, source="user")
+                    return f"memory saved ({len(store.all_facts())} notes); later chats will see it (#{fact.id})"
+                gone = store.forget_fact(raw_note)
+                return f"memory saved ({len(store.all_facts())} notes); removed #{gone.id}"
             except ValueError as exc:
                 return f"error: {exc}"
-            if again != note:
-                return "error: memory changed while the user was deciding; try again"
-            return write_memory(memory_path(), text)
         if name == "make_sheet":
             return self._make_sheet(args)
         if name == "read_screen":
@@ -2518,6 +2586,7 @@ class AiToolHost(QObject):
     def allow_link(self, name: str, url: str) -> bool:
         """A link the model built after reading local data: the user checks the full URL for their data."""
         verb = {"open_link": "open this link in your browser", "fetch_page": "fetch this page",
+                "browser_navigate": "navigate the attached browser tab to this link",
                 "spawn_agent": "give a sub-agent this link"}.get(name, f"pass this link to the MCP tool {name}")
         return self._allowed("link", f"The model wants to {verb} after reading your files, clipboard or screen. "
                              f"Check the address does not carry your data:\n\n{url[:2000]}", "links",

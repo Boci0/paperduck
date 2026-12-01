@@ -147,29 +147,11 @@ def test_login_vault_empty_password_does_not_match() -> None:
     assert not any(h == 999999 for h, _n, _d, _t in login_vault._typed)
 
 
-def test_clip_vault_surrogate_b64_and_sha256() -> None:
-    from src.tools.clip_vault import ClipVaultPlugin
-
-    bad = "abc\ud800def"
-    vault = ClipVaultPlugin(read_text=lambda: bad, write_text=lambda _t: None)
-    ok_b64, _toast, _col = vault.execute_action("clipvault:b64_toggle")
-    assert ok_b64
-    ok_sha, _toast2, _col2 = vault.execute_action("clipvault:sha256")
-    assert ok_sha
-
-
-def test_file_forge_pre_1980_zip_and_truncated_pdf(tmp_path: Path) -> None:
-    from src.tools import file_forge
-
-    old_file = tmp_path / "old.txt"
-    old_file.write_text("hello", encoding="utf-8")
-    # 1970-01-02 timestamp
-    os.utime(old_file, (86400, 86400))
-    res = file_forge.compress_to_zip([old_file], output_path=tmp_path / "out.zip")
-    assert res.ok
+def test_metadata_truncated_pdf() -> None:
+    from src.tools import metadata
 
     bad_pdf = b"%PDF-1.4\n1 0 obj\n<< /Author (Alice) >>\n/Info 1 0 R\n"
-    assert file_forge._scrub_pdf(bad_pdf) is None
+    assert metadata._scrub_pdf(bad_pdf) is None
 
 
 def test_ambient_ignores_private_apps_and_slices_clipboard() -> None:

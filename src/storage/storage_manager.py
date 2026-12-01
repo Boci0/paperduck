@@ -125,7 +125,8 @@ class PetSaveData:
     position: tuple[int, int] | None = None
     always_on_top: bool = True
     auto_wander: bool = True
-    active_tool: str = "sysmon"
+    hidden_to_tray: bool = False
+    active_tool: str = "ai"
     tools_data: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -201,17 +202,20 @@ class StorageManager:
         position = _parse_position(window_raw)
         always_on_top = True
         auto_wander = True
+        hidden_to_tray = False
         if isinstance(window_raw, dict):
             if isinstance(window_raw.get("always_on_top"), bool):
                 always_on_top = window_raw["always_on_top"]
             if isinstance(window_raw.get("auto_wander"), bool):
                 auto_wander = window_raw["auto_wander"]
+            if isinstance(window_raw.get("hidden_to_tray"), bool):
+                hidden_to_tray = window_raw["hidden_to_tray"]
 
         raw_active_tool = payload.get("active_tool")
         active_tool = (
             raw_active_tool
             if isinstance(raw_active_tool, str) and raw_active_tool.strip()
-            else "sysmon"
+            else "ai"
         )
 
         raw_tools = payload.get("tools")
@@ -227,6 +231,7 @@ class StorageManager:
             position=position,
             always_on_top=always_on_top,
             auto_wander=auto_wander,
+            hidden_to_tray=hidden_to_tray,
             active_tool=active_tool,
             tools_data=tools_data,
         )
@@ -239,13 +244,15 @@ class StorageManager:
         position: tuple[int, int] | None = None,
         always_on_top: bool = True,
         auto_wander: bool = True,
-        active_tool: str = "sysmon",
+        hidden_to_tray: bool = False,
+        active_tool: str = "ai",
         tools_data: dict[str, dict[str, Any]] | None = None,
     ) -> bool:
         """Atomically serialize state to disk using temp-file + os.replace."""
         window_payload: dict[str, Any] = {
             "always_on_top": bool(always_on_top),
             "auto_wander": bool(auto_wander),
+            "hidden_to_tray": bool(hidden_to_tray),
         }
         if position is not None:
             window_payload["x"] = int(position[0])
@@ -256,7 +263,7 @@ class StorageManager:
             "state": state.value if isinstance(state, PetState) else str(state),
             "stats": stats.to_dict(),
             "window": window_payload,
-            "active_tool": str(active_tool) if active_tool else "sysmon",
+            "active_tool": str(active_tool) if active_tool else "ai",
             "tools": tools_data if isinstance(tools_data, dict) else {},
         }
 

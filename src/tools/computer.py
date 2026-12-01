@@ -12,8 +12,7 @@ from collections.abc import Callable
 from ctypes import wintypes
 from typing import Any
 
-from src.tools.ports import process_name
-from src.tools.watch import is_private_title
+from src.tools.desktop_probes import is_private_title, process_name
 
 MAX_TYPE_CHARS = 2000
 MAX_SCROLL = 20
@@ -677,6 +676,21 @@ def is_topmost(hwnd: int) -> bool:
     user32 = _user32()
     user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     return bool(user32.GetWindowLongW(hwnd, -20) & 0x8)  # WS_EX_TOPMOST
+
+
+def is_maximized_with_caption(hwnd: int) -> bool:
+    """True when `hwnd` is zoomed and carries WS_CAPTION (a maximized app window, not a borderless fullscreen)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = _user32()
+        user32.IsZoomed.argtypes = [wintypes.HWND]
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        return bool(user32.IsZoomed(wintypes.HWND(hwnd))) and (
+            (user32.GetWindowLongW(wintypes.HWND(hwnd), -16) & 0x00C00000) == 0x00C00000
+        )
+    except (OSError, ctypes.ArgumentError, AttributeError):
+        return False
 
 
 def under_foreign_topmost(hwnd: int) -> bool:

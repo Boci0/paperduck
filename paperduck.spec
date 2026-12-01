@@ -13,6 +13,7 @@ icon = export_windows_ico(Path(workpath) / "paperduck.ico")
 a = Analysis(
     [str(ROOT / "paperduck.pyw")],
     pathex=[str(ROOT)],
+    hiddenimports=["src.tools.memory_store", "src.tools.browser_cdp", "sqlite3"],
     # Not used by Paperduck. Keep QtNetwork: QtMultimedia imports it, and sfx swallows that ImportError (no sound)
     excludes=["tkinter", "PyQt6.QtQml", "PyQt6.QtQuick", "PyQt6.QtPdf", "PyQt6.QtWebEngineCore"],
 )

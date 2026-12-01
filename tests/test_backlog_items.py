@@ -380,43 +380,8 @@ def test_auto_compaction_triggers_on_provider_prompt_tokens(monkeypatch: pytest.
         chat.close()
 
 
-def test_launcher_plugin_lifecycle_and_configured_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_updater_configured_repo() -> None:
     from src import updater
-    from src.engine.pet_state import PetStateMachine
-    from src.tools.launcher import LauncherPlugin
-
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    plugin = LauncherPlugin(project_dir=lambda: proj)
-
-    assert plugin.add_command("", "echo x") == "EMPTY"
-    assert plugin.add_command("Missing Dir", "echo x", str(tmp_path / "nope")) == "BAD DIR"
-    assert plugin.add_command("Echo & Run", "echo ok") == "ADDED"
-    assert plugin.add_command("echo & run", "echo dup") == "EXISTS"
-    assert plugin.get_hud_data().badge_right == "READY"
-    items = plugin.get_menu_items()
-    assert any(i.label == "Echo && Run" and i.callback_id == "launcher:run:0" for i in items)
-    assert any(i.callback_id == "launcher:remove" for i in items)
-
-    spawned: list[tuple[str, str]] = []
-
-    class FakePopen:
-        def __init__(self, cmd, **kw):
-            spawned.append((cmd, kw["cwd"]))
-
-    monkeypatch.setattr("src.tools.launcher.subprocess.Popen", FakePopen)
-    handled, toast, _color = plugin.execute_action("launcher:run:0")
-    assert handled and toast == "ECHO & RUN"
-    assert spawned == [("echo ok", str(proj))]
-
-    reloaded = LauncherPlugin()
-    reloaded.load_dict(plugin.to_dict())
-    assert reloaded.commands == plugin.commands
-    assert reloaded.execute_action("launcher:remove:0")[1] == "REMOVED"
-    assert reloaded.commands == []
-
-    sm = PetStateMachine()
-    assert sm.launcher_plugin is not None
 
     assert updater.configured_repo(None) == "Boci0/paperduck"
     assert updater.configured_repo("acme/paperduck-fork") == "acme/paperduck-fork"

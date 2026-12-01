@@ -12,13 +12,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PyQt6.QtCore import QBuffer, QIODevice, QMimeData, QPointF, Qt, QUrl
-from PyQt6.QtGui import QColor, QDragEnterEvent, QImage
+from PyQt6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage
 from PyQt6.QtWidgets import QApplication
 
 from src.engine.models import PetStats
 from src.engine.pet_state import PetStateMachine
 from src.graphics.animation_controller import AnimationController
-from src.tools.file_forge import ForgeMode
 from src.tools.web_drop import (
     html_image_src,
     WebImageJob,
@@ -113,29 +112,55 @@ def test_web_job_data_url_end_to_end(qapp: QApplication, tmp_path: Path) -> None
     assert err == "" and isinstance(path, Path) and path.suffix == ".png"
 
 
-def test_browser_drag_opens_reencode_only_wheel(qapp: QApplication, tmp_path: Path) -> None:
+def test_browser_drag_attaches_via_web_fetch(qapp: QApplication, tmp_path: Path) -> None:
     sm = PetStateMachine(PetStats())
     win = PetWindow(state_machine=sm, animation_controller=AnimationController(size=32), auto_wander=False)
-    fetched: list[tuple[object, ForgeMode]] = []
-    win._start_web_fetch = lambda src, mode: fetched.append((src, mode))  # type: ignore[method-assign]
+    fetched: list[object] = []
+    win._start_web_fetch = lambda src: fetched.append(src)  # type: ignore[method-assign]
     try:
         mime = QMimeData()
         mime.setUrls([QUrl("https://example.com/img/cat.jpg")])
-        event = QDragEnterEvent(
-            win.sprite_center_point(), Qt.DropAction.CopyAction, mime,
+        pos = QPointF(win.sprite_center_point())
+        enter = QDragEnterEvent(
+            pos.toPoint(), Qt.DropAction.CopyAction, mime,
             Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
         )
-        win.dragEnterEvent(event)
-        wheel = win.drop_wheel
-        assert wheel is not None and wheel.isVisible()
-        modes = {o.mode for o in wheel.options}
-        assert ForgeMode.PNG in modes and ForgeMode.WEBP in modes
-        assert ForgeMode.ZIP not in modes and ForgeMode.TAR_XZ not in modes
-
-        webp = next(o for o in wheel.options if o.mode == ForgeMode.WEBP)
-        win._on_wheel_option_dropped([Path("cat.png")], webp)
-        assert fetched == [("https://example.com/img/cat.jpg", ForgeMode.WEBP)]
+        win.dragEnterEvent(enter)
+        assert enter.isAccepted()
+        drop = QDropEvent(
+            pos, Qt.DropAction.CopyAction, mime,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        win.dropEvent(drop)
+        assert fetched == ["https://example.com/img/cat.jpg"]
         assert win._pending_web_source is None
+    finally:
+        win.shutdown()
+        win.close()
+
+
+def test_local_file_drop_attaches_to_ai_chat(qapp: QApplication, tmp_path: Path) -> None:
+    sm = PetStateMachine(PetStats())
+    win = PetWindow(state_machine=sm, animation_controller=AnimationController(size=32), auto_wander=False)
+    sample = tmp_path / "notes.txt"
+    sample.write_text("hello paperduck", encoding="utf-8")
+    try:
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(sample))])
+        pos = QPointF(win.sprite_center_point())
+        enter = QDragEnterEvent(
+            pos.toPoint(), Qt.DropAction.CopyAction, mime,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        win.dragEnterEvent(enter)
+        assert enter.isAccepted()
+        drop = QDropEvent(
+            pos, Qt.DropAction.CopyAction, mime,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        win.dropEvent(drop)
+        assert win._ai_chat is not None
+        assert any(a.name == "notes.txt" for a in win._ai_chat._attachments)
     finally:
         win.shutdown()
         win.close()
@@ -168,29 +193,18 @@ def test_recent_files_order_dedupe_cap_and_persist(tmp_path: Path) -> None:
         "just now", "5m ago", "2h ago", "2d ago")
 
 
-def test_web_conversion_removes_intermediate_png(qapp: QApplication, tmp_path: Path) -> None:
+def test_web_fetch_done_attaches_to_chat_and_lists_recent(qapp: QApplication, tmp_path: Path) -> None:
     sm = PetStateMachine(PetStats())
     win = PetWindow(state_machine=sm, animation_controller=AnimationController(size=32), auto_wander=False)
-    forge = sm.forge_plugin
     try:
         clean = tmp_path / "cat.png"
-        clean.write_bytes(b"png")
-        webp = tmp_path / "cat.webp"
-        webp.write_bytes(b"webp")
-
-        win._web_intermediate = clean
-        forge._finished_outputs = (webp,)
-        win._collect_forge_outputs()
-        assert not clean.exists()
-        assert [p for p, _ in win.recent.entries()] == [webp]
-
-        # Failed conversion keeps the clean PNG and lists it instead
-        clean.write_bytes(b"png")
-        win._web_intermediate = clean
-        forge._finished_outputs = ()
-        win._collect_forge_outputs()
-        assert clean.exists()
-        assert win.recent.entries()[0][0] == clean
+        clean.write_bytes(_png_bytes(qapp))
+        job = WebImageJob()
+        win._web_jobs.append(job)
+        win._on_web_fetch_done(job, clean, "")
+        assert [p for p, _ in win.recent.entries()] == [clean]
+        assert win._ai_chat is not None
+        assert any(a.name == "cat.png" for a in win._ai_chat._attachments)
 
         menu = win.build_context_menu()
         assert "recent:0" in menu.plugin_actions and "recent:drops" in menu.plugin_actions

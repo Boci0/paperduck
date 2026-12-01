@@ -17,8 +17,15 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog
 from src.engine.models import PetState
 from src.tools.ai_assist import AiAssistPlugin, AiJob
 from src.tools.ai_tools import skills_dir
+from src.tools.desktop_probes import (
+    Suggestion,
+    clipboard_is_private,
+    display_kept_on,
+    foreground_app,
+    foreground_title,
+    idle_seconds,
+)
 from src.tools.errands import MAX_ERRAND_RUNS, ErrandsPlugin, run_routine_script
-from src.tools.hints import Suggestion
 from src.ui.ai_chat import AiChat
 from src.ui.ai_tool_host import AiToolHost
 from src.ui.quick_bar import QuickCommandBar
@@ -51,16 +58,20 @@ class AiMixin:
         elif self._ai_chat.isVisible():
             self._ai_chat.hide()
             return
-        sprite = self._sprite_global_rect()
+        hidden = getattr(self, "_hidden_to_tray", False) or not self.isVisible()
         play_cue("open")
-        self._ai_chat.open_near(sprite)
-        # the effects start after the card's layout pass, so their first frames are not frozen by it
-        glow = play_screen_glow(self.screen(), sprite.center())
-        if glow is not None:
-            self._glows.append(glow)
-            glow.destroyed.connect(lambda *_a, g=glow: self._glows.remove(g) if g in self._glows else None)
-        self._anim.play_oneshot("spin")
-        self._schedule_next_anim_tick()
+        if hidden:
+            self._ai_chat.open_near(None)
+        else:
+            sprite = self._sprite_global_rect()
+            self._ai_chat.open_near(sprite)
+            # the effects start after the card's layout pass, so their first frames are not frozen by it
+            glow = play_screen_glow(self.screen(), sprite.center())
+            if glow is not None:
+                self._glows.append(glow)
+                glow.destroyed.connect(lambda *_a, g=glow: self._glows.remove(g) if g in self._glows else None)
+            self._anim.play_oneshot("spin")
+            self._schedule_next_anim_tick()
         took = (time.perf_counter() - started) * 1000
         if took > 150:
             logging.getLogger(__name__).info("ai chat open took %.0f ms", took)
@@ -79,7 +90,12 @@ class AiMixin:
     def _make_ai_chat(self, plugin: AiAssistPlugin) -> None:
         """Build the chat card hidden (about 0.4s of widget setup on the Qt thread)."""
         host = AiToolHost(self)
-        self._ai_chat = AiChat(plugin, on_attach_screen=lambda: self.trigger_snip("ask"), tool_host=host)
+        self._ai_chat = AiChat(
+            plugin,
+            on_attach_screen=lambda: self.trigger_snip("ask"),
+            tool_host=host,
+            always_on_top=self._always_on_top,
+        )
         host.activity.connect(self._on_ai_activity)
         if (errands := self._errands()) is not None:
             errands.probes.bg = host.procs.peek
@@ -101,7 +117,7 @@ class AiMixin:
                 bar.hide()
                 return
         if bar is None:
-            bar = QuickCommandBar()
+            bar = QuickCommandBar(always_on_top=self._always_on_top)
             bar.submitted.connect(self._submit_quick_prompt)
             self._quick_bar = bar
         ctx = ""
@@ -256,10 +272,91 @@ class AiMixin:
             self.update()
 
     def _show_errand_hint(self, rule: str, text: str, detail: str) -> None:
-        self._drop_watch()
         self._hint = Suggestion(rule, text, "", detail[:60])
         self._hint_until = time.monotonic() + (20.0 if rule == "errand_done" else 3600.0)
         self.update()
+
+    @staticmethod
+    def _clip_seq() -> int | None:
+        """Windows clipboard change counter, or None outside the Windows desktop backend."""
+        if QGuiApplication.platformName() != "windows":
+            return None
+        try:
+            return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+        except (AttributeError, OSError):
+            return None
+
+    def _check_away(self) -> None:
+        away = idle_seconds() >= self.AWAY_AFTER_S and not display_kept_on()
+        if away == self._away:
+            return
+        self._away = away
+        self._sync_animation_to_pet_state(self._state_machine.state)
+        if not away and self._anim.base_state == "idle":
+            self._anim.play_oneshot("yawn")
+        self._schedule_next_anim_tick()
+        self.update()
+
+    def _poll_hint(self) -> None:
+        self._check_away()
+        self._poll_errands()
+        app = foreground_app()
+        title = foreground_title()
+        if (ambient := getattr(self, "ambient", None)) is not None:
+            ambient.record_window(app, title)
+            seq = self._clip_seq()
+            if seq is None or seq == 0 or seq != getattr(self, "_last_hint_clip_seq", None):
+                cb = QGuiApplication.clipboard()
+                private = cb is None or clipboard_is_private(cb.mimeData())
+                clip = cb.text() if cb is not None and not private else ""
+                if clip:
+                    ambient.record_clipboard(clip, app, private=False)
+                if seq is not None and seq != 0:
+                    self._last_hint_clip_seq = seq
+        if self._hint is not None:
+            if time.monotonic() >= self._hint_until:
+                self._clear_hint()
+            return
+        if (self._state_machine.state == PetState.SLEEPING or self._open_wheels()
+                or self._press_global_pos is not None or self._snip_session is not None):
+            return
+        if self.tips_seen < len(self.TIPS) and time.monotonic() >= self._tip_due:
+            text, how = self.TIPS[self.tips_seen]
+            self.tips_seen += 1
+            self._hint, self._hint_until = Suggestion("tip", text, "", how), time.monotonic() + 12.0
+            self._tip_due = self._hint_until + self.TIP_GAP_S
+            self._anim.play_oneshot("spin")
+            self._schedule_next_anim_tick()
+            self.update()
+
+    def _clear_hint(self) -> None:
+        self._hint = None
+        self.update()
+
+    def _run_hint(self) -> None:
+        hint = self._hint
+        self._hint = None
+        self.update()
+        if hint is None or hint.rule == "tip":
+            return
+        if hint.rule.startswith("errand"):
+            if hint.rule == "errand_ready":
+                self._run_errand()
+                errands = self._errands()
+                if errands is not None and not errands.fired:
+                    return
+            self.ensure_ai_chat()
+            return
+        self.trigger_tool_action(hint.action)
+
+    def _dismiss_hint(self) -> None:
+        hint = self._hint
+        self._clear_hint()
+        if hint is not None and hint.rule.startswith("errand"):
+            return
+        if hint is not None and hint.rule == "tip":
+            self.tips_seen = len(self.TIPS)
+            self._show_toast("TIPS OFF", QColor("#8A9AF2"))
 
     def _on_ai_answered(self, ok: bool) -> None:
         if self._errand_running:
@@ -288,15 +385,6 @@ class AiMixin:
             self._schedule_next_anim_tick()
 
     def trigger_tool_action(self, callback_id: str) -> None:
-        if callback_id == "watch:now":
-            self.watch_now()
-            return
-        if callback_id == "watch:undo_tidy":
-            self._undo_tidy()
-            return
-        if callback_id == "hints:last":
-            self._recall_last_hint()
-            return
         if callback_id.startswith("hotkey:"):
             self._edit_hotkey(callback_id.removeprefix("hotkey:"))
             return
@@ -311,22 +399,6 @@ class AiMixin:
             return
         if callback_id.startswith("snip:"):
             self.trigger_snip(callback_id.split(":", 1)[1])
-            return
-        if callback_id == "forge:pick_files":
-            selected, _flt = QFileDialog.getOpenFileNames(
-                self,
-                "Paperduck File Forge - Select File(s)",
-            )
-            if selected:
-                self.trigger_drop_files(selected)
-            return
-        if callback_id == "forge:pick_folder":
-            folder = QFileDialog.getExistingDirectory(
-                self,
-                "Paperduck File Forge - Select Folder to Compress",
-            )
-            if folder:
-                self.trigger_drop_files([folder])
             return
         if callback_id.startswith("recent:"):
             key = callback_id.removeprefix("recent:")
@@ -420,13 +492,13 @@ class AiMixin:
                 u32.keybd_event(VK_VOLUME_MUTE, 0, KEYEVENTF_KEYUP, 0)
                 self._show_toast("MUTE", QColor("#8A9AF2"))
             return
-        if callback_id == "pet:clips":
-            self._open_clip_history(QCursor.pos())
-            return
         if callback_id == "pet:customize":
             from src.ui.customize_dialog import CustomizeDialog
 
             CustomizeDialog(self).exec()
+            return
+        if callback_id == "pet:toggle_hidden":
+            self.set_hidden_to_tray(not self._hidden_to_tray)
             return
         if callback_id == "project:pick":
             folder = QFileDialog.getExistingDirectory(self, "Paperduck - Choose Project Folder")
@@ -434,48 +506,6 @@ class AiMixin:
             if folder and project is not None:
                 project.set_repo(folder)
                 self._show_toast(Path(folder).name[:10].upper(), QColor("#73EFF7"))
-            return
-        if callback_id == "launcher:add":
-            launcher = self._state_machine.registry.get_plugin("launcher")
-            if launcher is None:
-                return
-            label, ok = QInputDialog.getText(self, "Paperduck - Add Launcher Command", "Command name:")
-            if not ok or not label.strip():
-                return
-            command, ok2 = QInputDialog.getText(self, "Paperduck - Add Launcher Command", "Command line:")
-            if not ok2 or not command.strip():
-                return
-            cwd, ok3 = QInputDialog.getText(
-                self, "Paperduck - Add Launcher Command",
-                "Working folder (optional; blank uses Project Folder or Home):",
-            )
-            if not ok3:
-                return
-            status = launcher.add_command(label, command, cwd)
-            color = "#38B764" if status == "ADDED" else "#EF7D57"
-            self._show_toast(status, QColor(color))
-            return
-        if callback_id == "launcher:remove":
-            launcher = self._state_machine.registry.get_plugin("launcher")
-            cmds = getattr(launcher, "commands", [])
-            if launcher is None or not cmds:
-                self._show_toast("EMPTY", QColor("#8A9AF2"))
-                return
-            labels = [f"{i + 1}. {c.label}  ({c.command[:40]})" for i, c in enumerate(cmds)]
-            picked, ok = QInputDialog.getItem(
-                self, "Paperduck - Remove Launcher Command", "Choose a command to remove:", labels, 0, False
-            )
-            if ok and picked in labels:
-                idx = labels.index(picked)
-                if launcher.remove_command(idx):
-                    self._show_toast("REMOVED", QColor("#8A9AF2"))
-            return
-        if callback_id == "forge:clipboard_files":
-            clip_paths = self._clipboard_local_paths()
-            if not clip_paths:
-                self._show_toast("NO FILE", QColor("#EF7D57"))
-                return
-            self.trigger_drop_files(clip_paths)
             return
 
         handled, toast_text, color_hex = self._state_machine.execute_tool_action(callback_id)

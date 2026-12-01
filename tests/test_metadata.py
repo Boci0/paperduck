@@ -11,7 +11,7 @@ import pytest
 from PyQt6.QtGui import QColor, QImage
 from PyQt6.QtWidgets import QApplication
 
-from src.tools import file_forge
+from src.tools import metadata as file_forge
 from src.tools.web_drop import save_clean_png, strip_metadata
 
 MARK = b"SECRET_GPS_51.5N"
@@ -82,7 +82,7 @@ def test_strip_metadata_keeps_pixels_and_drops_text(qapp) -> None:  # noqa: ANN0
         assert clean.textKeys() == [] and clean == img and img.textKeys() == ["Author"]
 
 
-def test_web_drops_forge_outputs_and_ai_images_carry_no_metadata(tagged: list[Path], tmp_path: Path) -> None:
+def test_web_drops_and_ai_images_carry_no_metadata(tagged: list[Path], tmp_path: Path) -> None:
     for src in tagged:
         image = QImage(str(src))
         assert image.textKeys()  # Qt does carry the tags in: this is what must not come out
@@ -90,10 +90,6 @@ def test_web_drops_forge_outputs_and_ai_images_carry_no_metadata(tagged: list[Pa
         from src.ui.chat_widgets import image_data_url
 
         assert _leaks(base64.b64decode(image_data_url(image).split(",", 1)[1])) == []
-        for fmt in ("png", "jpg", "webp", "bmp", "ico"):
-            out = tmp_path / f"forge_{src.suffix[1:]}.{fmt}"
-            assert file_forge.convert_image_file(src, fmt, output_path=out).ok
-            assert _leaks(out.read_bytes()) == [], (src.name, fmt)
 
 
 def _chrome_like_pdf(title: bytes = b"(page.html)") -> bytes:

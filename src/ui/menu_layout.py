@@ -7,13 +7,12 @@ from typing import Any
 PINNABLE_ACTIONS: tuple[tuple[str, str], ...] = (
     ("Open AI Chat", "ai:chat"),
     ("Quick Command", "snip:quick"),
-    ("Watch Now", "snip:watch"),
     ("Snip Region -> Image", "snip:image"),
     ("Snip Region -> OCR", "snip:text"),
     ("Pick Screen Color", "snip:color"),
-    ("Start / Pause Pomodoro", "pomodoro:toggle"),
     ("Open Project in VS Code", "project:code"),
     ("Toggle Phone Bridge", "remote:toggle"),
+    ("Hide / Show Pet", "pet:toggle_hidden"),
 )
 _PINNABLE_MAP: dict[str, str] = {cid: label for label, cid in PINNABLE_ACTIONS}
 
@@ -21,16 +20,9 @@ HIDEABLE_SECTIONS: tuple[str, ...] = (
     "Screenshot",
     "Macros",
     "Recent Files",
-    "Ports",
-    "File Forge (Drop / Convert)",
-    "Clip Vault & Quick Transforms",
-    "Dev Transforms",
     "Project",
-    "Launcher",
-    "Hints",
     "Errands",
     "Phone Control",
-    "Pomodoro",
 )
 _HIDEABLE_SET = frozenset(HIDEABLE_SECTIONS)
 

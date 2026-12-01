@@ -27,7 +27,7 @@ STEPS: dict[str, tuple[bool, str]] = {
     "tool": (True, "run {arg}"),
 }
 STEP_HELP = ("region  screen  clipboard  ambient  text:Your words  ocr  ask  chat  quick  copy  save  search  "
-             "open:https://site/?q={text}  tool:pomodoro:toggle")
+             "open:https://site/?q={text}  tool:project:refresh")
 MAX_MACROS = 9  # Ctrl+Shift+Alt+1..9
 MAX_NAME = 12  # wheel slice label width
 MAX_RECIPE = 600

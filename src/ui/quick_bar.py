@@ -24,13 +24,13 @@ class QuickCommandBar(QWidget):
 
     submitted = pyqtSignal(str)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, always_on_top: bool = True) -> None:
         super().__init__(parent)
-        self.setWindowFlags(
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-        )
+        self._always_on_top = bool(always_on_top)
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedWidth(440)
         self._drag_offset: QPoint | None = None
@@ -72,6 +72,20 @@ class QuickCommandBar(QWidget):
         )
         self._close.clicked.connect(self.hide)
         layout.addWidget(self._close, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._always_on_top == enabled:
+            return
+        self._always_on_top = enabled
+        was_visible = self.isVisible()
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if was_visible:
+            self.show()
 
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         p = QPainter(self)

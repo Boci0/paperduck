@@ -223,7 +223,7 @@ def check(errand: Errand, probes: Probes, now: float) -> str | None:
             return None
         return f"port {arg['port']} is listening" if is_open else None
     if kind == "window_appears":
-        from src.tools.watch import is_private_title
+        from src.tools.desktop_probes import is_private_title
 
         title = probes.title()
         matched = bool(title and not is_private_title(title) and arg["title"].lower() in title.lower())
@@ -427,7 +427,7 @@ def running_exes() -> set[str]:
     """Lower-case exe names of the processes this user can see (EnumProcesses, about 2 ms)."""
     if sys.platform != "win32":
         return set()
-    from src.tools.ports import PROTECTED, process_name
+    from src.tools.desktop_probes import PROTECTED, process_name
 
     pids = (ctypes.c_ulong * 4096)()
     size = ctypes.c_ulong()
@@ -441,20 +441,20 @@ def running_exes() -> set[str]:
 def port_listening(port: int) -> bool:
     if sys.platform != "win32":
         return False
-    from src.tools.ports import _AF_INET, _AF_INET6, _MIB_TCP6ROW_OWNER_PID, _MIB_TCPROW_OWNER_PID, _listener_rows
+    from src.tools.desktop_probes import _AF_INET, _AF_INET6, _MIB_TCP6ROW_OWNER_PID, _MIB_TCPROW_OWNER_PID, _listener_rows
 
     return any(p == port for family, row in ((_AF_INET, _MIB_TCPROW_OWNER_PID), (_AF_INET6, _MIB_TCP6ROW_OWNER_PID))
                for p, _pid in _listener_rows(family, row))
 
 
 def _foreground_title() -> str:
-    from src.tools.hints import foreground_title
+    from src.tools.desktop_probes import foreground_title
 
     return foreground_title()
 
 
 def _idle_seconds() -> float:
-    from src.tools.hints import idle_seconds
+    from src.tools.desktop_probes import idle_seconds
 
     return idle_seconds()
 

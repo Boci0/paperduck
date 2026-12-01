@@ -35,8 +35,8 @@ class TestPaperduckAppIntegration:
             position=(150, 180),
             always_on_top=False,
             auto_wander=False,
-            active_tool="pomodoro",
-            tools_data={"pomodoro": {"completed_sessions": 8, "remaining_seconds": 1200}},
+            active_tool="project",
+            tools_data={},
         )
 
         controller = PaperduckApp(
@@ -46,21 +46,19 @@ class TestPaperduckAppIntegration:
         )
         try:
             assert controller.auto_save_timer.interval() == AUTO_SAVE_INTERVAL_MS == 60_000
-            assert controller.state_machine.active_tool_id == "pomodoro"
-            assert controller.state_machine.stats.completed_sessions == 8
-            assert controller.state_machine.stats.level == 3
+            assert controller.state_machine.active_tool_id == "project"
             assert controller.window.always_on_top is False
             assert controller.window.auto_wander is False
 
-            controller.window.trigger_play()
-            assert controller.state_machine.state == PetState.PLAYING
+            controller.window.trigger_toggle_sleep()
+            assert controller.state_machine.state == PetState.SLEEPING
         finally:
             controller.shutdown()
 
         # Verify save-on-shutdown wrote updated tool state atomically
         reloaded = storage.load()
-        assert reloaded.active_tool == "pomodoro"
-        assert reloaded.state == PetState.PLAYING
+        assert reloaded.active_tool == "project"
+        assert reloaded.state == PetState.SLEEPING
         assert not controller.has_active_timers()
 
     def test_window_close_event_triggers_full_app_shutdown_not_frozen_tray(
@@ -74,21 +72,20 @@ class TestPaperduckAppIntegration:
 
         assert not controller.has_active_timers()
         saved = storage.load()
-        assert saved.active_tool == "pomodoro"
+        assert saved.active_tool == "project"
 
     def test_focus_done_cheers(
         self, qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.engine.pet_state import PetStateMachine
 
-        # Pin IDLE: live CPU above 90% would otherwise put the pet in ALERT
         monkeypatch.setattr(PetStateMachine, "state", property(lambda _self: PetState.IDLE))
         controller = PaperduckApp(app=qapp, storage=StorageManager(tmp_path / "s.json"), enable_tray=False)
         window, sm = controller.window, controller.state_machine
         window._handle_stats_change(sm.stats)
         assert window._anim.base_state == "idle"
 
-        sm.registry.get_plugin("pomodoro")._notice = ("FOCUS DONE", "#73EFF7")
+        monkeypatch.setattr(sm, "pop_notifications", lambda: [("FOCUS DONE", "#73EFF7")])
         window._handle_stats_change(sm.stats)
         assert window._anim.active_clip_name == "cheer"
         controller.quit()
