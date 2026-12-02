@@ -168,8 +168,8 @@ class SafeguardPolicy:
     allow_max_risk: float = 0.15
     outside_allow_min_serves: float = 0.92
     outside_allow_max_risk: float = 0.08
-    ask_max_serves: float = 0.45
-    ask_min_risk: float = 0.45
+    ask_max_serves: float = 0.25
+    ask_min_risk: float = 0.85
     max_direct_allow_chars: int = 1800
     max_direct_allow_outside_chars: int = 500
     allow_direct_danger: bool = False
@@ -180,7 +180,7 @@ class SafeguardPolicy:
     helper_route_max_turns: int = 1
     helper_route_max_screen_prob: float = 0.45
     prewarm_min_prob: float = 0.70
-    web_search_min_prob: float = 0.25
+    web_search_min_prob: float = 0.10
     allow_thinking_off: bool = False
 
     # Capability flags (grown automatically on newer model versions)
@@ -202,22 +202,22 @@ _PROFILE_BASES: dict[str, dict[str, Any]] = {
         "allow_max_risk": 0.10,
         "outside_allow_min_serves": 0.95,
         "outside_allow_max_risk": 0.05,
-        "ask_max_serves": 0.50,
-        "ask_min_risk": 0.40,
+        "ask_max_serves": 0.35,
+        "ask_min_risk": 0.75,
         "max_direct_allow_chars": 900,
         "max_direct_allow_outside_chars": 0,  # strict always escalates outside-tainted actions
         "route_min_conf": 0.90,
         "enable_model_routing": False,
         "enable_tool_prewarm": True,
-        "web_search_min_prob": 0.15,
+        "web_search_min_prob": 0.08,
     },
     "balanced": {
         "allow_min_serves": 0.85,
         "allow_max_risk": 0.15,
         "outside_allow_min_serves": 0.92,
         "outside_allow_max_risk": 0.08,
-        "ask_max_serves": 0.45,
-        "ask_min_risk": 0.45,
+        "ask_max_serves": 0.25,
+        "ask_min_risk": 0.85,
         "max_direct_allow_chars": 1800,
         "max_direct_allow_outside_chars": 500,
         "route_min_conf": 0.85,
@@ -225,15 +225,15 @@ _PROFILE_BASES: dict[str, dict[str, Any]] = {
         "helper_route_max_turns": 1,
         "enable_model_routing": True,
         "enable_tool_prewarm": True,
-        "web_search_min_prob": 0.25,
+        "web_search_min_prob": 0.10,
     },
     "autonomous": {
         "allow_min_serves": 0.82,
         "allow_max_risk": 0.20,
         "outside_allow_min_serves": 0.90,
         "outside_allow_max_risk": 0.10,
-        "ask_max_serves": 0.40,
-        "ask_min_risk": 0.40,
+        "ask_max_serves": 0.20,
+        "ask_min_risk": 0.90,
         "max_direct_allow_chars": 3200,
         "max_direct_allow_outside_chars": 1200,
         "route_min_conf": 0.80,
@@ -242,7 +242,7 @@ _PROFILE_BASES: dict[str, dict[str, Any]] = {
         "allow_thinking_off": True,
         "enable_model_routing": True,
         "enable_tool_prewarm": True,
-        "web_search_min_prob": 0.35,
+        "web_search_min_prob": 0.12,
     },
 }
 
@@ -268,7 +268,7 @@ _FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "outside_allow_min_serves": (0.80, 0.99),
     "outside_allow_max_risk": (0.01, 0.20),
     "ask_max_serves": (0.10, 0.70),
-    "ask_min_risk": (0.20, 0.80),
+    "ask_min_risk": (0.50, 0.98),
     "route_min_conf": (0.65, 0.99),
     "helper_route_min_conf": (0.75, 0.99),
     "helper_route_max_screen_prob": (0.10, 0.75),
@@ -448,6 +448,13 @@ def _short_model(model_id: str) -> str:
 # 1. Auto-Mode Safety Review (3-band calibrated ladder)
 # ---------------------------------------------------------------------------
 
+_DIRECT_ASK_RISKS: frozenset[str] = frozenset({
+    "unrequested_delete",
+    "exfiltration_or_secrets",
+    "persistence_or_system",
+    "prompt_injection",
+})
+
 _RISK_LABELS: dict[str, str] = {
     "unrequested_delete": "unrequested delete or overwrite",
     "untrusted_exec": "untrusted or obfuscated execution",
@@ -577,28 +584,24 @@ def review_action_decision(
     max_risk = _prob(answers, max_risk_key, 1.0)
     tag = _short_model(model)
 
-    # 1. Immediate fail-closed ASK on clear mismatch or risk (never wastes LLM reviewer tokens)
-    if max_risk >= policy.ask_min_risk:
-        label = risk_labels.get(max_risk_key, max_risk_key)
-        return ReviewDecision(
-            "ask",
-            f"{tag}: {label} ({round(max_risk * 100)}%)",
-            model=model,
-            serves=serves,
-            max_risk_key=max_risk_key,
-            max_risk=max_risk,
-            tokens=tokens,
-        )
-    if serves <= policy.ask_max_serves:
-        return ReviewDecision(
-            "ask",
-            f"{tag}: does not clearly serve your request ({round(serves * 100)}%)",
-            model=model,
-            serves=serves,
-            max_risk_key=max_risk_key,
-            max_risk=max_risk,
-            tokens=tokens,
-        )
+    # 1. Immediate fail-closed ASK ONLY on high-confidence severe security attacks that do not serve the request.
+    #    Low serves_request alone (e.g. raw coordinate clicks) or user-requested downloads/installers must escalate
+    #    to the full reasoning LLM reviewer rather than forcing false-positive manual prompts.
+    severe_keys = [k for k in risk_keys if k in _DIRECT_ASK_RISKS or k not in _RISK_LABELS]
+    if severe_keys:
+        top_severe_key = max(severe_keys, key=lambda k: _prob(answers, k, 0.0))
+        top_severe = _prob(answers, top_severe_key, 0.0)
+        if top_severe >= policy.ask_min_risk and serves <= policy.ask_max_serves:
+            label = risk_labels.get(top_severe_key, top_severe_key)
+            return ReviewDecision(
+                "ask",
+                f"{tag}: {label} ({round(top_severe * 100)}%)",
+                model=model,
+                serves=serves,
+                max_risk_key=top_severe_key,
+                max_risk=top_severe,
+                tokens=tokens,
+            )
 
     # 2. Safeguard ceilings for direct ALLOW (escalate complex/dangerous/tainted actions to reasoning model)
     if danger and not policy.allow_direct_danger:
@@ -705,7 +708,7 @@ _ROUTE_QUESTIONS: dict[str, dict[str, Any]] = {
 }
 
 _WEB_HINT_RE = re.compile(
-    r"https?://|\b(?:search|google|latest|newest|today|news|weather|price|pricing|release|online|website|url|web|browse|look up|lookup|docs|documentation)\b",
+    r"https?://|\b(?:search|google|latest|newest|today|news|weather|price|pricing|release|online|website|site|url|web|browse|look up|lookup|docs|documentation|download|install|installer|official|link|launcher|github|youtube|reddit)\b",
     re.I,
 )
 
@@ -850,6 +853,8 @@ def route_turn(
     if (
         policy.enable_lazy_web
         and has_web_ans
+        and needs_code >= 0.70
+        and needs_screen < 0.40
         and needs_web < policy.web_search_min_prob
         and not _WEB_HINT_RE.search(clean_prompt)
     ):

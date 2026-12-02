@@ -145,6 +145,27 @@ def test_review_action_decision_three_bands(monkeypatch: pytest.MonkeyPatch, tmp
     )
     assert dec3.outcome == "escalate"
 
+    # 4. Raw coordinate click (low serves_request, low risk) -> ESCALATE to reasoning reviewer, never false-positive ASK
+    monkeypatch.setattr(
+        decision_model, "_request",
+        lambda *_a, **_kw: _decision_reply(_review_answers(0.30)),
+    )
+    dec_click = decision_model.review_action_decision(
+        GEMINI_URL, "k", ["download honkai star rail"], "1. left-click (593, 655)", override_path=no_override
+    )
+    assert dec_click.outcome == "escalate"
+
+    # 5. User-requested installer/download (moderate untrusted_exec, high serves) -> ESCALATE, never false-positive ASK
+    monkeypatch.setattr(
+        decision_model, "_request",
+        lambda *_a, **_kw: _decision_reply(_review_answers(0.75, untrusted_exec=0.65)),
+    )
+    dec_dl = decision_model.review_action_decision(
+        GEMINI_URL, "k", ["download honkai star rail"], 'start "" "%USERPROFILE%\\Downloads\\StarRail_setup.exe"',
+        override_path=no_override,
+    )
+    assert dec_dl.outcome == "escalate"
+
 
 def test_review_action_decision_respects_outside_and_script_length_ceilings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

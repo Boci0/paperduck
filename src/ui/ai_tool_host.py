@@ -1853,7 +1853,8 @@ class AiToolHost(QObject):
             what, risk = computer_action(name, args)
         except ValueError as exc:
             return f"error: {exc}"
-        if not approved and not self._allowed("computer", f"The model wants to control your computer:\n\n{what}",
+        shown_what = f'{what} ({target_label[:60]})' if target_label and target_label[:60] not in what else what
+        if not approved and not self._allowed("computer", f"The model wants to control your computer:\n\n{shown_what}",
                                               "computer control", risk):
             return "error: the user declined this action"
         note = ""
@@ -2289,7 +2290,8 @@ class AiToolHost(QObject):
                 what, risk = computer_action(tool, args)
             except ValueError as exc:
                 return f"error: step {i}: {exc}"
-            plan.append(f"{i}. {what}")
+            shown = f"{what} ({step_label[:60]})" if step_label and step_label[:60] not in what else what
+            plan.append(f"{i}. {shown}")
             risks += [risk] if risk else []
             todo.append((tool, args, step_label))
         if not self._allowed("computer", "The model wants to control your computer in these steps:\n\n" + "\n".join(plan),
@@ -2584,7 +2586,7 @@ class AiToolHost(QObject):
                         {"type": "image_url", "image_url": {"url": u}} for u in host.images)] if host.images else task}]
         return ask(url, load_key(url), model, messages, thinking=fit_thinking(url, effort, model), host=host,
                    cancel=cancel, service_tier=getattr(plugin, "gemini_tier", "standard"),
-                   stateful=getattr(plugin, "gemini_stateful", True)).text
+                   stateful=getattr(plugin, "gemini_stateful", False)).text
 
     def _add_mcp_server(self, args: dict[str, Any]) -> str:
         server, command = args.get("name"), args.get("command")

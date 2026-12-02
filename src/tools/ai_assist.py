@@ -1558,8 +1558,8 @@ def _gemini_tools(host: ToolHost | None, web: bool, *, google_search: bool = Tru
 
 
 def _gemini_shot_resolution(name: str, args: dict[str, Any]) -> str:
-    """Use 'medium' for full-screen overview maps (UIA+OCR already give exact boxes) and 'high' for crops/docs."""
-    return "medium" if _shot_role(name, args) == "full" else "high"
+    """Keep active screenshots at 'high' so small UI checkboxes/labels stay crisp; older shots drop to 'low'."""
+    return "high"
 
 
 def _gemini_thinking(thinking: str, model: str, summaries: bool = True) -> dict[str, Any]:
@@ -1848,7 +1848,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                 delta = [*results, *([{"type": "user_input", "content": notes}] if notes else [])]
                 history = [*history, *replay, *delta]
                 need_prune = (
-                    (shots and _gemini_shot_count(history) > (KEEP_SHOTS * 2 if stateful else KEEP_SHOTS))
+                    (shots and _gemini_shot_count(history) > KEEP_SHOTS)
                     or last_prompt > WORKING_CHARS
                 )
                 if stateful and chain_id and not need_prune:
@@ -3090,7 +3090,7 @@ class AiAssistPlugin:
         self.decision_mode = "balanced"  # Gemini Decisions API safeguard: off, strict, balanced, autonomous
         self.decision_model = "auto"  # "auto" (newest createDecision model) or an explicit model ID
         self.gemini_tier = "standard"  # Gemini Interactions service_tier: "standard" or "flex" (50% off, slower queue)
-        self.gemini_stateful = True  # chain Gemini Interactions with previous_interaction_id for 95% cache hits
+        self.gemini_stateful = False  # opt-in previous_interaction_id chaining (stateless keeps high cache + crisp shot pruning)
         self.asks = 0
         self.tokens = 0
         self._notice: tuple[str, str] | None = None
@@ -3226,7 +3226,7 @@ class AiAssistPlugin:
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
                 "helper_model": self.helper_model, "auto": self.auto,
                 "decision_mode": self.decision_mode, "decision_model": self.decision_model,
-                "gemini_tier": self.gemini_tier, "gemini_stateful": self.gemini_stateful}
+                "gemini_tier": self.gemini_tier, "gemini_stateful_chain": self.gemini_stateful}
 
     def load_dict(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -3261,5 +3261,5 @@ class AiAssistPlugin:
         gtier = data.get("gemini_tier")
         if gtier in GEMINI_TIERS:
             self.gemini_tier = gtier
-        if isinstance(data.get("gemini_stateful"), bool):
-            self.gemini_stateful = data["gemini_stateful"]
+        if isinstance(data.get("gemini_stateful_chain"), bool):
+            self.gemini_stateful = data["gemini_stateful_chain"]

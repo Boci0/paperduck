@@ -167,16 +167,16 @@ def test_gemini_stateful_chaining_and_expired_id_fallback(monkeypatch: pytest.Mo
     assert len(sent[1]["input"]) == 3
 
 
-def test_gemini_adaptive_shot_resolution_and_lazy_grounding(
+def test_gemini_high_res_shots_and_lazy_grounding(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    assert ai_assist._gemini_shot_resolution("screen_map", {}) == "medium"
+    assert ai_assist._gemini_shot_resolution("screen_map", {}) == "high"
     assert ai_assist._gemini_shot_resolution("screen_map", {"region": [0, 0, 400, 300]}) == "high"
     assert ai_assist._gemini_shot_resolution("peek_region", {"region": [0, 0, 200, 200]}) == "high"
     assert ai_assist._gemini_shot_resolution("view_image", {"path": "x.png"}) == "high"
     assert ai_assist._gemini_shot_resolution("layout_check", {}) == "high"
 
-    # Lazy google_search omits Google grounding on local turns while keeping fallback web_search tool
+    # Lazy google_search omits Google grounding on strictly local coding turns while keeping fallback web_search tool
     t_with = ai_assist._gemini_tools(None, web=True, google_search=True)
     t_without = ai_assist._gemini_tools(None, web=True, google_search=False)
     assert any(t.get("type") == "google_search" for t in t_with)
@@ -205,9 +205,9 @@ def test_gemini_adaptive_shot_resolution_and_lazy_grounding(
     assert r_local.use_google_search is False
     assert "no-grounding" in r_local.note
 
-    # Explicit web keyword or URL overrides low needs_web score (fail-safe)
+    # Download / web keywords always keep native google_search enabled (fail-safe)
     r_web = decision_model.route_turn(
-        GEMINI_URL, KEY, "search the latest Python 3.13 release notes",
+        GEMINI_URL, KEY, "download honkai star rail and start the launcher",
         model="gemini-4-hydrogen", thinking="medium", override_path=no_override,
     )
     assert r_web.use_google_search is True
@@ -258,13 +258,13 @@ def test_gemini_helper_discovery_subagent_offload_and_persistence(monkeypatch: p
 
     # Persistence of gemini_tier and gemini_stateful
     p = AiAssistPlugin()
-    assert p.gemini_tier == "standard" and p.gemini_stateful is True
+    assert p.gemini_tier == "standard" and p.gemini_stateful is False
     p.gemini_tier = "flex"
-    p.gemini_stateful = False
+    p.gemini_stateful = True
     saved = p.to_dict()
     p2 = AiAssistPlugin()
     p2.load_dict(saved)
-    assert p2.gemini_tier == "flex" and p2.gemini_stateful is False
+    assert p2.gemini_tier == "flex" and p2.gemini_stateful is True
     p3 = AiAssistPlugin()
-    p3.load_dict({"gemini_tier": "bogus", "gemini_stateful": "nope"})
-    assert p3.gemini_tier == "standard" and p3.gemini_stateful is True
+    p3.load_dict({"gemini_tier": "bogus", "gemini_stateful_chain": "nope", "gemini_stateful": True})
+    assert p3.gemini_tier == "standard" and p3.gemini_stateful is False

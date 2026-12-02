@@ -570,7 +570,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         )
         sid, tasks, saved = self.ensure_sid() if long else "", list(self._tasks), [""]
         gemini_tier = getattr(p, "gemini_tier", "standard")
-        gemini_stateful = getattr(p, "gemini_stateful", True)
+        gemini_stateful = getattr(p, "gemini_stateful", False)
         prev_chain = self._gemini_chain if (is_gemini(url) and gemini_stateful and not long) else None
 
         def keep(turns: list[dict]) -> str:  # worker thread; only file writes. shortcut: a failed answer rewrites them next time
@@ -624,13 +624,28 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                             pass
                 if route_note:
                     note(f"Routed ({route_note})")
-            # Keep system_instruction static across turns for 95% prefix cache hits; dynamic notes ride on the latest user turn.
+            # Keep system_instruction static across turns for 95% prefix cache hits; volatile notes and
+            # query-specific memory recalls ride on the latest user turn.
             ws_note = host.workspace_note() if hasattr(host, "workspace_note") else ""
             amb_note = host.ambient_note() if hasattr(host, "ambient_note") else ""
             guide_note = host.active_guidance() if hasattr(host, "active_guidance") else ""
             static_extra = REMOTE_SYSTEM_NOTE if self._remote_only else ""
-            dynamic_parts = [part for part in (ws_note, amb_note, guide_note) if part]
             proj_scope = proj.name if proj else ""
+            query_mem = ""
+            if last_txt.strip():
+                try:
+                    from src.tools.ai_tools import memory_path, memory_prompt
+
+                    base_mem = memory_prompt(memory_path(), proj_scope)
+                    scoped_mem = memory_prompt(memory_path(), f"{proj_scope} {last_txt}".strip())
+                    if scoped_mem and scoped_mem != base_mem:
+                        base_lines = set(base_mem.splitlines())
+                        extra_lines = [ln for ln in scoped_mem.splitlines() if ln.strip() and ln not in base_lines]
+                        if extra_lines:
+                            query_mem = "Relevant memory for this request:\n" + "\n".join(extra_lines)
+                except Exception:
+                    pass
+            dynamic_parts = [part for part in (ws_note, amb_note, guide_note, query_mem) if part]
             built_msgs = chat_messages(
                 sent,
                 wire=not is_anthropic(url) and not is_gemini(url),

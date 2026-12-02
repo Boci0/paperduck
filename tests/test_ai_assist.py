@@ -1986,7 +1986,7 @@ def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeyp
     assert [s["type"] for s in second_input] == ["user_input", "thought", "function_call", "function_result"]
     assert second_input[1]["signature"] == "sig_round_1"
     fn_res = second_input[3]
-    assert fn_res["call_id"] == "fc_1" and fn_res["result"][1]["resolution"] == "medium"
+    assert fn_res["call_id"] == "fc_1" and fn_res["result"][1]["resolution"] == "high"
 
     # Link-guard seen text reads user_input and function_result, never model_output
     seen_buf: list = ["", 0]
