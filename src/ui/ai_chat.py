@@ -55,6 +55,7 @@ from src.tools.ai_assist import (
     fit_thinking,
     history_chars,
     is_anthropic,
+    is_gemini,
     is_deepseek,
     keep_wire,
     load_key,
@@ -589,7 +590,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             last_msg = next((t.get("content", "") for t in reversed(sent) if t.get("role") == "user"), "")
             scope_hint = f"{proj.name if proj else ''} {last_msg if isinstance(last_msg, str) else ''}".strip()
             extra_parts = [part for part in (REMOTE_SYSTEM_NOTE if self._remote_only else "", ws_note, amb_note, guide_note) if part]
-            reply = ask(url, key, model, chat_messages(sent, wire=not is_anthropic(url), extra_system="\n\n".join(extra_parts), memory_scope=scope_hint), thinking=thinking,
+            reply = ask(url, key, model, chat_messages(sent, wire=not is_anthropic(url) and not is_gemini(url), extra_system="\n\n".join(extra_parts), memory_scope=scope_hint), thinking=thinking,
                         screen_thinking=screen, host=host, progress=note,
                         steer=lambda: self._take_steer(cancel), cancel=cancel)
             reply.compacted, reply.summary, reply.archive = n, summary, saved[0]

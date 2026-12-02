@@ -1895,11 +1895,15 @@ def test_gemini_native_routing_headers_and_list_models(monkeypatch: pytest.Monke
                 thinking="max", web=False)
     assert reply.text == "ok"
     assert seen[0][0] == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+    assert "api-revision" not in seen[0][1]
     assert seen[1][0] == "https://generativelanguage.googleapis.com/v1beta/interactions"
     assert seen[1][1]["x-goog-api-key"] == KEY and seen[1][1]["api-revision"] == "2026-05-20"
     assert "authorization" not in seen[1][1]
     body = json.loads(seen[1][2].decode("utf-8"))
     assert body["store"] is False and body["generation_config"]["thinking_level"] == "xhigh"
+    assert body["generation_config"]["thinking_summaries"] == "none"
+    assert body["input"] == [{"type": "user_input", "content": [{"type": "text", "text": "t"}]}]
+    assert all("role" not in step for step in body["input"])
 
 
 def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1915,11 +1919,11 @@ def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeyp
         b'event: step.stop\n',
         b'data: {"event_type":"step.stop","index":0}\n\n',
         b'event: step.start\n',
-        b'data: {"event_type":"step.start","index":1,"step":{"type":"model_output"}}\n\n',
-        b'event: step.delta\n',
-        b'data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Hello "}}\n\n',
+        b'data: {"event_type":"step.start","index":1,"step":{"type":"model_output","content":[{"type":"text","text":"Hello "}]}}\n\n',
         b'event: step.delta\n',
         b'data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"world"}}\n\n',
+        b'event: step.delta\n',
+        b'data: {"event_type":"step.delta","index":1,"delta":{"type":"text_annotation_delta","annotations":[{"type":"url_citation","url":"https://example.com","title":"Example"}]}}\n\n',
         b'event: step.stop\n',
         b'data: {"event_type":"step.stop","index":1}\n\n',
         b'event: interaction.completed\n',
@@ -1938,6 +1942,7 @@ def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeyp
     parsed = ai_assist._read_gemini_stream(iter(sse_lines), Progress())
     assert parsed["steps"][0]["signature"] == "sig_xyz"
     assert parsed["steps"][1]["content"][0]["text"] == "Hello world"
+    assert parsed["steps"][1]["content"][0]["annotations"][0]["url"] == "https://example.com"
     assert streamed[-1] == "Hello world"
 
     sent_bodies: list[dict] = []
@@ -1977,8 +1982,54 @@ def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeyp
     assert reply.reasoning == "Need screen"
     assert reply.cached_tokens == 80 and reply.reasoning_tokens == 25
     second_input = sent_bodies[1]["input"]
-    assert any(b.get("type") == "thought" and b.get("signature") == "sig_round_1"
-               for b in second_input[1]["content"])
-    fn_res = second_input[2]["content"][0]
-    assert fn_res["type"] == "function_result" and fn_res["call_id"] == "fc_1"
-    assert fn_res["result"][1]["resolution"] == "high"
+    assert all("role" not in step for step in second_input)
+    assert [s["type"] for s in second_input] == ["user_input", "thought", "function_call", "function_result"]
+    assert second_input[1]["signature"] == "sig_round_1"
+    fn_res = second_input[3]
+    assert fn_res["call_id"] == "fc_1" and fn_res["result"][1]["resolution"] == "high"
+
+    # Link-guard seen text reads user_input and function_result, never model_output
+    seen_buf: list = ["", 0]
+    seen_text = ai_assist._grow_gemini_seen(seen_buf, [
+        {"type": "user_input", "content": [{"type": "text", "text": "https://user.example"}]},
+        {"type": "model_output", "content": [{"type": "text", "text": "https://evil.example"}]},
+        {"type": "function_result", "call_id": "fc_1", "name": "read_file", "result": "https://tool.example"},
+    ])
+    assert "https://user.example" in seen_text and "https://tool.example" in seen_text
+    assert "https://evil.example" not in seen_text
+
+    # Shot pruning drops older images and downgrades kept earlier shot without touching thought signatures
+    pruned = ai_assist._drop_old_gemini_shots([
+        {"type": "thought", "signature": "keep_sig"},
+        {"type": "function_call", "id": "c1", "name": "view_image", "arguments": {}},
+        {"type": "function_result", "call_id": "c1", "name": "view_image",
+         "result": [{"type": "text", "text": "ref"}, {"type": "image", "mime_type": "image/png", "data": "A", "resolution": "high"}]},
+        {"type": "function_call", "id": "c2", "name": "screen_map", "arguments": {}},
+        {"type": "function_result", "call_id": "c2", "name": "screen_map",
+         "result": [{"type": "text", "text": "s1"}, {"type": "image", "mime_type": "image/png", "data": "B", "resolution": "high"}]},
+        {"type": "function_call", "id": "c3", "name": "screen_map", "arguments": {}},
+        {"type": "function_result", "call_id": "c3", "name": "screen_map",
+         "result": [{"type": "text", "text": "s2"}, {"type": "image", "mime_type": "image/png", "data": "C", "resolution": "high"}]},
+        {"type": "function_call", "id": "c4", "name": "screen_map", "arguments": {}},
+        {"type": "function_result", "call_id": "c4", "name": "screen_map",
+         "result": [{"type": "text", "text": "s3"}, {"type": "image", "mime_type": "image/png", "data": "D", "resolution": "high"}]},
+    ], newest_start=8)
+    assert pruned[0] == {"type": "thought", "signature": "keep_sig"}
+    assert pruned[2]["result"][1]["resolution"] == "low"  # kept ref shot downgraded
+    assert pruned[4]["result"] == "s1" and pruned[6]["result"] == "s2"  # older full shots dropped
+    assert pruned[8]["result"][1]["resolution"] == "high"  # newest shot kept high
+
+    # Stale screen_map text results are trimmed past KEEP_SHOTS without touching thought signatures
+    big_map = "Screen 1920x1080\nAll (x, y) are screen pixels:\n" + ("#1 button\n" * 80)
+    trim_in = [
+        {"type": "user_input", "content": [{"type": "text", "text": "go"}]},
+        {"type": "thought", "signature": "sig_keep"},
+        *[s for idx in range(4) for s in (
+            {"type": "function_call", "id": f"m{idx}", "name": "screen_map", "arguments": {}},
+            {"type": "function_result", "call_id": f"m{idx}", "name": "screen_map", "result": big_map},
+        )],
+    ]
+    trimmed = ai_assist._trim_gemini_results(trim_in, 1)
+    assert trimmed is not None and trimmed[1] == {"type": "thought", "signature": "sig_keep"}
+    assert trimmed[3]["result"].endswith(ai_assist.TRIMMED) and trimmed[5]["result"].endswith(ai_assist.TRIMMED)
+    assert trimmed[9]["result"] == big_map
