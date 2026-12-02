@@ -180,6 +180,7 @@ class SafeguardPolicy:
     helper_route_max_turns: int = 1
     helper_route_max_screen_prob: float = 0.45
     prewarm_min_prob: float = 0.70
+    web_search_min_prob: float = 0.25
     allow_thinking_off: bool = False
 
     # Capability flags (grown automatically on newer model versions)
@@ -187,6 +188,7 @@ class SafeguardPolicy:
     enable_effort_routing: bool = True
     enable_model_routing: bool = True
     enable_tool_prewarm: bool = True
+    enable_lazy_web: bool = True
     enable_visual_gate: bool = False
 
     # Optional user-added extra noul risk checks loaded from decision_policy.json
@@ -207,6 +209,7 @@ _PROFILE_BASES: dict[str, dict[str, Any]] = {
         "route_min_conf": 0.90,
         "enable_model_routing": False,
         "enable_tool_prewarm": True,
+        "web_search_min_prob": 0.15,
     },
     "balanced": {
         "allow_min_serves": 0.85,
@@ -222,6 +225,7 @@ _PROFILE_BASES: dict[str, dict[str, Any]] = {
         "helper_route_max_turns": 1,
         "enable_model_routing": True,
         "enable_tool_prewarm": True,
+        "web_search_min_prob": 0.25,
     },
     "autonomous": {
         "allow_min_serves": 0.82,
@@ -238,6 +242,7 @@ _PROFILE_BASES: dict[str, dict[str, Any]] = {
         "allow_thinking_off": True,
         "enable_model_routing": True,
         "enable_tool_prewarm": True,
+        "web_search_min_prob": 0.35,
     },
 }
 
@@ -268,6 +273,7 @@ _FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "helper_route_min_conf": (0.75, 0.99),
     "helper_route_max_screen_prob": (0.10, 0.75),
     "prewarm_min_prob": (0.50, 0.95),
+    "web_search_min_prob": (0.05, 0.65),
 }
 _INT_BOUNDS: dict[str, tuple[int, int]] = {
     "max_direct_allow_chars": (0, 8000),
@@ -280,6 +286,7 @@ _BOOL_FIELDS = frozenset({
     "enable_effort_routing",
     "enable_model_routing",
     "enable_tool_prewarm",
+    "enable_lazy_web",
     "enable_visual_gate",
 })
 _QKEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -691,7 +698,16 @@ _ROUTE_QUESTIONS: dict[str, dict[str, Any]] = {
         "type": "noul",
         "instructions": "Does fulfilling this request require editing source code files or running tests/build commands?",
     },
+    "needs_web": {
+        "type": "noul",
+        "instructions": "Does fulfilling this request likely require live web search, current events/prices/news, online documentation, or browsing external URLs?",
+    },
 }
+
+_WEB_HINT_RE = re.compile(
+    r"https?://|\b(?:search|google|latest|newest|today|news|weather|price|pricing|release|online|website|url|web|browse|look up|lookup|docs|documentation)\b",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -708,6 +724,8 @@ class TurnRoute:
     model_conf: float = 0.0
     needs_screen: float = 0.0
     needs_code: float = 0.0
+    needs_web: float = 1.0
+    use_google_search: bool = True
     note: str = ""
     tokens: int = 0
 
@@ -755,7 +773,7 @@ def route_turn(
     if not dmodel:
         return fallback
     policy = policy_for(mode, dmodel, override_path=override_path)
-    if not (policy.enable_effort_routing or policy.enable_model_routing or policy.enable_tool_prewarm):
+    if not (policy.enable_effort_routing or policy.enable_model_routing or policy.enable_tool_prewarm or policy.enable_lazy_web):
         return fallback
 
     # Skip the decision call if there is nothing useful to optimize on this turn
@@ -773,7 +791,7 @@ def route_turn(
         and turn_count <= policy.helper_route_max_turns
         and not has_images
     )
-    if not (can_step_thinking or can_use_helper or policy.enable_tool_prewarm):
+    if not (can_step_thinking or can_use_helper or policy.enable_tool_prewarm or policy.enable_lazy_web):
         return fallback
 
     try:
@@ -794,6 +812,8 @@ def route_turn(
     model_tier, model_conf = _choice(answers, "model_tier")
     needs_screen = _prob(answers, "needs_screen", 0.0)
     needs_code = _prob(answers, "needs_code", 0.0)
+    has_web_ans = isinstance(answers.get("needs_web"), dict)
+    needs_web = _prob(answers, "needs_web", 1.0) if has_web_ans else 1.0
 
     chosen_model = model
     chosen_thinking = base_thinking
@@ -826,6 +846,16 @@ def route_turn(
                 notes.append(f"thinking {chosen_thinking}->{stepped}")
                 chosen_thinking = stepped
 
+    use_google_search = True
+    if (
+        policy.enable_lazy_web
+        and has_web_ans
+        and needs_web < policy.web_search_min_prob
+        and not _WEB_HINT_RE.search(clean_prompt)
+    ):
+        use_google_search = False
+        notes.append("no-grounding")
+
     prewarm: list[str] = []
     if policy.enable_tool_prewarm:
         if needs_screen >= policy.prewarm_min_prob:
@@ -845,6 +875,8 @@ def route_turn(
         model_conf=model_conf,
         needs_screen=needs_screen,
         needs_code=needs_code,
+        needs_web=needs_web,
+        use_google_search=use_google_search,
         note=note,
         tokens=tokens,
     )

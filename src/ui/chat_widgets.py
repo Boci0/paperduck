@@ -140,6 +140,8 @@ def reply_details(reply: AiReply, asked_model: str, thinking: str, name: str = "
         parts.append(f"thinking {eff_thinking}")
     if getattr(reply, "route_note", ""):
         parts.append(reply.route_note)
+    if getattr(reply, "service_tier_used", ""):
+        parts.append(reply.service_tier_used)
     if reply.total_tokens:
         cached = min(reply.cached_tokens, reply.prompt_tokens)
         split = [f"{reply.prompt_tokens:,} in"] + ([f"{cached * 100 // reply.prompt_tokens}% cached"] if cached else [])

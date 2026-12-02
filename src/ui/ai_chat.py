@@ -9,6 +9,7 @@ http(s) links opened on click; commands, approvals and errors stay exact plain t
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import subprocess
 import threading
@@ -192,6 +193,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._balance_start: tuple[str, float] | None = None  # the first balance this run, for spend so far
         self._last_info: QLabel | None = None  # the newest reply's details line, where its balance drop is added
         self._last_prompt_tokens = 0  # provider-reported context tokens from the newest reply
+        self._gemini_chain: tuple[str, str, str, int] | None = None  # (interaction_id, model, sys_hash, history_len)
         self._testing = False
         self._asked = ("", "off")  # model and thinking level of the request in flight
         self._anchor: QRect | None = None  # the pet's sprite, in global coordinates
@@ -567,6 +569,9 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             or getattr(self, "_last_prompt_tokens", 0) > COMPACT_TOKENS
         )
         sid, tasks, saved = self.ensure_sid() if long else "", list(self._tasks), [""]
+        gemini_tier = getattr(p, "gemini_tier", "standard")
+        gemini_stateful = getattr(p, "gemini_stateful", True)
+        prev_chain = self._gemini_chain if (is_gemini(url) and gemini_stateful and not long) else None
 
         def keep(turns: list[dict]) -> str:  # worker thread; only file writes. shortcut: a failed answer rewrites them next time
             saved[0] = str(archive_turns(sid, turns) or "")
@@ -574,7 +579,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
         def run() -> AiReply:
             if history is None:
-                return ask(url, key, model, messages or [], thinking=thinking, screen_thinking=screen, host=host, steer=lambda: self._take_steer(cancel), cancel=cancel)
+                return ask(url, key, model, messages or [], thinking=thinking, screen_thinking=screen, host=host, steer=lambda: self._take_steer(cancel), cancel=cancel, service_tier=gemini_tier)
             compact_model = getattr(p, "helper_model", "") or model
             sent, n, summary = (compact_history(url, key, compact_model, history, cancel, keep, tasks) if long
                                 else (history, 0, ""))
@@ -587,7 +592,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             last_user = next((t for t in reversed(sent) if t.get("role") == "user"), {})
             last_msg = last_user.get("content", "")
             last_txt = last_msg if isinstance(last_msg, str) else ""
-            run_model, run_thinking, route_note = model, thinking, ""
+            run_model, run_thinking, route_note, use_google_search = model, thinking, "", True
             dmode = getattr(p, "decision_mode", "balanced")
             if is_gemini(url) and dmode != "off" and key and last_txt.strip():
                 turn_count = sum(1 for t in sent if t.get("role") == "user")
@@ -606,6 +611,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                     cancel=cancel,
                 )
                 run_model, run_thinking, route_note = routed.model, routed.thinking, routed.note
+                use_google_search = routed.use_google_search
                 if routed.prewarm_groups and host is not None and hasattr(host, "activate_groups"):
                     host.activate_groups(routed.prewarm_groups)
                     if set(routed.prewarm_groups) & {"screen_inspect", "computer_control"}:
@@ -618,20 +624,37 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                             pass
                 if route_note:
                     note(f"Routed ({route_note})")
-            # shortcut: Claude still gets earlier answers in note form (its turns are built in another shape)
+            # Keep system_instruction static across turns for 95% prefix cache hits; dynamic notes ride on the latest user turn.
             ws_note = host.workspace_note() if hasattr(host, "workspace_note") else ""
             amb_note = host.ambient_note() if hasattr(host, "ambient_note") else ""
             guide_note = host.active_guidance() if hasattr(host, "active_guidance") else ""
-            scope_hint = f"{proj.name if proj else ''} {last_txt}".strip()
-            extra_parts = [part for part in (REMOTE_SYSTEM_NOTE if self._remote_only else "", ws_note, amb_note, guide_note) if part]
-            reply = ask(url, key, run_model, chat_messages(sent, wire=not is_anthropic(url) and not is_gemini(url), extra_system="\n\n".join(extra_parts), memory_scope=scope_hint), thinking=run_thinking,
+            static_extra = REMOTE_SYSTEM_NOTE if self._remote_only else ""
+            dynamic_parts = [part for part in (ws_note, amb_note, guide_note) if part]
+            proj_scope = proj.name if proj else ""
+            built_msgs = chat_messages(
+                sent,
+                wire=not is_anthropic(url) and not is_gemini(url),
+                extra_system=static_extra,
+                memory_scope=proj_scope,
+                dynamic_context="\n\n".join(dynamic_parts),
+            )
+            sys_hash = hashlib.sha256(str(built_msgs[0].get("content") or "").encode("utf-8")).hexdigest()[:16] if built_msgs else ""
+            prev_id = (
+                prev_chain[0]
+                if (prev_chain is not None and n == 0 and prev_chain[1:] == (run_model, sys_hash, len(sent) - 1))
+                else ""
+            )
+            reply = ask(url, key, run_model, built_msgs, thinking=run_thinking,
                         screen_thinking=screen, host=host, progress=note,
-                        steer=lambda: self._take_steer(cancel), cancel=cancel)
+                        steer=lambda: self._take_steer(cancel), cancel=cancel,
+                        service_tier=gemini_tier, stateful=gemini_stateful,
+                        previous_interaction_id=prev_id, google_search=use_google_search)
             reply.compacted, reply.summary, reply.archive = n, summary, saved[0]
             if route_note:
                 reply.route_note = route_note
             if run_thinking != thinking:
                 reply.routed_thinking = run_thinking
+            reply._chain_key = (run_model, sys_hash)  # type: ignore[attr-defined]
             return reply
 
         job.start(run)
@@ -669,6 +692,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         for path in getattr(self._tool_host, "take_saved", list)():
             self._add_saved_row(path)
         if error or reply is None:
+            self._gemini_chain = None
             # Everything the user typed stays in the thread and the history (never back in the draft), and one
             # assistant note closes the turn so the next message keeps the context and turns stay paired
             for text, words in zip((*said, *left), typed):
@@ -751,6 +775,11 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._last_prompt_tokens = getattr(reply, "last_prompt_tokens", 0)
         self._history.append({"role": "assistant", "content": reply.text, "tools": reply.tools,
                               **({"wire": reply.wire} if keep_wire(self._history, reply.wire) else {})})
+        chain_key = getattr(reply, "_chain_key", ("", ""))
+        if reply.interaction_id and chain_key[0] and chain_key[1]:
+            self._gemini_chain = (reply.interaction_id, chain_key[0], chain_key[1], len(self._history))
+        else:
+            self._gemini_chain = None
         self._plugin.record(reply.total_tokens)
         self._save_session()
         row, _label = self._add_row("assistant", reply.text, markdown=True)
@@ -1550,6 +1579,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._sheets.close_all()
         self._sid = None
         self._last_prompt_tokens = 0
+        self._gemini_chain = None
         self._history.clear()
         self._allowed.clear()
         if hasattr(self._tool_host, "clear_loaded_tools"):

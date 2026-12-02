@@ -2564,7 +2564,14 @@ class AiToolHost(QObject):
         plugin = _host_chat(self)._plugin
         helper = getattr(plugin, "helper_model", "")
         url = plugin.base_url
-        model = (helper or plugin.model) if effort in ("off", "low") else plugin.model
+        role = getattr(host, "role", "default")
+        # Offload read-only exploration & test verification sub-agents up to medium effort to helper_model;
+        # explicit high/max effort stays on the main model for deep debugging/design analysis.
+        use_helper = bool(helper) and (
+            effort in ("off", "low")
+            or (role in ("explorer", "verifier") and effort == "medium")
+        )
+        model = helper if use_helper else plugin.model
         where = f"the Project Folder {host.root}" if host.root else f"the home folder {Path.home()}"
         ws = self.workspace_note() if hasattr(self, "workspace_note") else ""
         sys_prompt = AGENT_PROMPT.format(calls=MAX_AGENT_CALLS, where=where, today=date.today())
@@ -2576,7 +2583,8 @@ class AiToolHost(QObject):
                     {"role": "user", "content": [{"type": "text", "text": task}, *(
                         {"type": "image_url", "image_url": {"url": u}} for u in host.images)] if host.images else task}]
         return ask(url, load_key(url), model, messages, thinking=fit_thinking(url, effort, model), host=host,
-                   cancel=cancel).text
+                   cancel=cancel, service_tier=getattr(plugin, "gemini_tier", "standard"),
+                   stateful=getattr(plugin, "gemini_stateful", True)).text
 
     def _add_mcp_server(self, args: dict[str, Any]) -> str:
         server, command = args.get("name"), args.get("command")

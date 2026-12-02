@@ -9,11 +9,13 @@ from PyQt6.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEd
 from src.tools.ai_assist import (
     BRAVE_KEY_PAGE,
     BRAVE_URL,
+    GEMINI_TIERS,
     KEY_PAGES,
     PRESETS,
     THINKING_LEVELS,
     AiJob,
     ModelInfo,
+    cached_gemini_helpers,
     deepseek_balance,
     delete_key,
     fit_thinking,
@@ -317,14 +319,30 @@ class ChatSetupMixin:
                 action.triggered.connect(lambda _c=False, t=level: self._pick(screen_thinking=t))
         helper = style_menu(QMenu("Helper model", menu))
         menu.addMenu(helper)
-        helper.setToolTip("Optional faster/cheaper model for auto-mode reviews, history compaction, and low-effort sub-agents.")
+        helper.setToolTip("Optional faster/cheaper model for auto-mode reviews, history compaction, trivial turns, and read-only sub-agents.")
         cur_helper = getattr(p, "helper_model", "")
         same_act = helper.addAction("Same as chat")
         same_act.setCheckable(True)
         same_act.setChecked(cur_helper == "")
         same_act.triggered.connect(lambda _c=False: self._pick(helper_model=""))
+        helper_choices: list[ModelInfo] = []
+        seen_helper_ids: set[str] = set()
+        if is_gemini(p.base_url):
+            for hm in cached_gemini_helpers(p.base_url):
+                if hm.id not in seen_helper_ids:
+                    seen_helper_ids.add(hm.id)
+                    helper_choices.append(hm)
         for m in models:
-            act = helper.addAction(model_label(m))
+            if m.id not in seen_helper_ids:
+                seen_helper_ids.add(m.id)
+                helper_choices.append(m)
+        if cur_helper and cur_helper not in seen_helper_ids:
+            helper_choices.insert(0, ModelInfo(cur_helper))
+        for m in helper_choices:
+            label = model_label(m)
+            if is_gemini(p.base_url) and "flash" in m.id.lower():
+                label += "  (cheap helper)"
+            act = helper.addAction(label)
             act.setCheckable(True)
             act.setChecked(m.id == cur_helper)
             act.triggered.connect(lambda _c=False, mid=m.id: self._pick(helper_model=mid))
@@ -368,6 +386,28 @@ class ChatSetupMixin:
                 d_act.setCheckable(True)
                 d_act.setChecked(cur_dmod == dmid)
                 d_act.triggered.connect(lambda _c=False, mid=dmid: self._pick(decision_model=mid))
+            cost_menu = style_menu(QMenu("Cost & caching", menu))
+            menu.addMenu(cost_menu)
+            cost_menu.setToolTip(
+                "Gemini cost controls: Flex tier is 50% off all tokens (1-15 min off-peak queue, falls back to "
+                "Standard if busy); Stateful caching chains turns via previous_interaction_id for 95% cache hits."
+            )
+            cur_tier = getattr(p, "gemini_tier", "standard")
+            tier_labels = {
+                "standard": "Tier: Standard (fast)",
+                "flex": "Tier: Flex (50% off, slower queue)",
+            }
+            for tier in GEMINI_TIERS:
+                t_act = cost_menu.addAction(tier_labels[tier])
+                t_act.setCheckable(True)
+                t_act.setChecked(tier == cur_tier)
+                t_act.triggered.connect(lambda _c=False, tv=tier: self._pick(gemini_tier=tv))
+            cost_menu.addSeparator()
+            st_act = cost_menu.addAction("Stateful caching (95% cache hits)")
+            st_act.setCheckable(True)
+            st_act.setChecked(bool(getattr(p, "gemini_stateful", True)))
+            st_act.setToolTip("Chains Gemini Interactions via previous_interaction_id to maximize 95% implicit cache hits.")
+            st_act.triggered.connect(lambda checked=False: self._pick(gemini_stateful=checked))
         menu.addSeparator()
         menu.addAction("Setup...").triggered.connect(lambda _c=False: self.show_setup())
         menu.exec(self._title.mapToGlobal(QPoint(0, self._title.height() + 2)))
@@ -375,10 +415,12 @@ class ChatSetupMixin:
 
     def _pick(self, model: str | None = None, thinking: str | None = None, auto: bool | None = None,
               screen_thinking: str | None = None, helper_model: str | None = None,
-              decision_mode: str | None = None, decision_model: str | None = None) -> None:
+              decision_mode: str | None = None, decision_model: str | None = None,
+              gemini_tier: str | None = None, gemini_stateful: bool | None = None) -> None:
         p = self._plugin
         if model is not None and valid_model(model):
             p.model = model
+            self._gemini_chain = None
         if thinking in THINKING_LEVELS:
             p.thinking = thinking
         if auto is not None:
@@ -391,6 +433,12 @@ class ChatSetupMixin:
             p.decision_mode = decision_mode
         if decision_model == "auto" or (decision_model is not None and valid_model(decision_model)):
             p.decision_model = decision_model
+        if gemini_tier in GEMINI_TIERS:
+            p.gemini_tier = gemini_tier
+        if gemini_stateful is not None:
+            p.gemini_stateful = bool(gemini_stateful)
+            if not p.gemini_stateful:
+                self._gemini_chain = None
         self._refresh_title()
         self.remote_changed.emit()
 

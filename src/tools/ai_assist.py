@@ -186,6 +186,8 @@ MAX_RESPONSE_BYTES = 512 * 1024
 MAX_MODELS = 200
 TIMEOUT_S = 90.0
 THINKING_TIMEOUT_S = 300.0  # bigger thinking budgets take longer
+FLEX_TIMEOUT_S = 600.0  # Gemini Flex inference off-peak queue patience window
+GEMINI_TIERS = ("standard", "flex")
 THINKING_LEVELS = ("off", "low", "medium", "high", "max")  # everything any provider takes; see thinking_levels
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 _MODEL_RE = re.compile(r"^[\w.:/@+-]{1,100}$")
@@ -283,6 +285,8 @@ class AiReply:
     last_prompt_tokens: int = 0  # final round's prompt/input tokens (actual context occupancy, not multi-round sum)
     route_note: str = ""  # optional decision-model routing note (e.g. "decision-1: thinking high->low")
     routed_thinking: str = ""  # effective thinking level when stepped down by the decision router
+    interaction_id: str = ""  # Gemini stateful Interactions API id for cross-turn chaining
+    service_tier_used: str = ""  # e.g. "flex" or "flex->standard" when Gemini Flex tier was requested
 
 
 @dataclass
@@ -424,14 +428,16 @@ def wire_chars(wire: list[dict[str, Any]]) -> int:
 
 
 def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_system: str = "",
-                  memory_scope: str = "") -> list[dict[str, Any]]:
+                  memory_scope: str = "", dynamic_context: str = "") -> list[dict[str, Any]]:
     """System prompt plus the newest turns that fit MAX_HISTORY_CHARS (the last turn is always kept).
 
     A turn's optional "images" (data URLs) become image parts; they are not counted against the budget.
     An answer's optional "tools" [(note, output)] lead its text: the newest such answer keeps up to
     RECENT_TOOL_CHARS of output, older ones OLD_TOOL_CHARS per tool. With `wire` (chat completions), an answer
     that kept its "wire" messages is sent as them, word for word, so the prompt cache covers it next time; one
-    too big for the budget left falls back to the note form.
+    too big for the budget left falls back to the note form. `dynamic_context` holds per-turn volatile notes
+    (ambient window, git status, active guidance) and is attached to the latest user turn rather than the
+    system prompt so prefix caching stays intact across turns.
     """
     kept: list[dict[str, Any]] = []
     total = 0
@@ -455,6 +461,14 @@ def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_syste
             {"type": "text", "text": content}, *({"type": "image_url", "image_url": {"url": u}} for u in images),
         ] if images else content})
         total += len(content)
+    dyn = dynamic_context.strip()
+    if dyn and kept and kept[0].get("role") == "user":
+        suffix = f"\n\n[Current turn context]\n{dyn}"
+        latest = kept[0]["content"]
+        if isinstance(latest, list) and latest and latest[0].get("type") == "text":
+            kept[0] = {"role": "user", "content": [{**latest[0], "text": f"{latest[0].get('text', '')}{suffix}"}, *latest[1:]]}
+        elif isinstance(latest, str):
+            kept[0] = {"role": "user", "content": f"{latest}{suffix}"}
     system = (f"{SYSTEM_PROMPT} Today is {date.today()}. Put helper scripts, screenshots and drafts in your scratch "
               f"folder {scratch_dir()}, never in {skills_dir().parent} (the app's own data); save what the user "
               "asked for where they asked, else in the Project Folder.")
@@ -678,7 +692,8 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
         thinking: str = "off", timeout: float | None = None, host: ToolHost | None = None,
         progress: Callable[[str], None] | None = None, web: bool = True,
         steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None,
-        screen_thinking: str = "") -> AiReply:
+        screen_thinking: str = "", service_tier: str = "", stateful: bool = False,
+        previous_interaction_id: str = "", google_search: bool = True) -> AiReply:
     """The reply with its model and token details. Raises ValueError with a short, key-free reason.
 
     Claude goes through its native Messages API with its own server-side search and fetch. Every other model
@@ -707,7 +722,9 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
                                           steer, cancel), model, thinking, started, host is not None)
     if is_gemini(base_url):
         return _log_usage(_post_gemini(base_url, key, model, messages, thinking, timeout, host, progress, web,
-                                       steer, cancel, screen_thinking), model, thinking, started, host is not None)
+                                       steer, cancel, screen_thinking, service_tier=service_tier, stateful=stateful,
+                                       previous_interaction_id=previous_interaction_id, google_search=google_search),
+                          model, thinking, started, host is not None)
     while True:
         tools = (web or host is not None) and (base_url, model) not in _NO_TOOLS
         if (base_url, model) in _NO_VISION:
@@ -1519,7 +1536,7 @@ def gemini_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str,
     return system, steps
 
 
-def _gemini_tools(host: ToolHost | None, web: bool) -> list[dict[str, Any]]:
+def _gemini_tools(host: ToolHost | None, web: bool, *, google_search: bool = True) -> list[dict[str, Any]]:
     specs = host.specs if host else []
     tools: list[dict[str, Any]] = [
         {"type": "function", "name": s["function"]["name"],
@@ -1527,11 +1544,22 @@ def _gemini_tools(host: ToolHost | None, web: bool) -> list[dict[str, Any]]:
         for s in specs
     ]
     if web:
-        tools.append({"type": "google_search"})
+        if google_search:
+            tools.append({"type": "google_search"})
+        else:
+            # Omit Google's server-side grounding instructions/fee on local turns; keep tiny fallback search tool
+            tools.append({"type": "function", "name": SEARCH_TOOL["function"]["name"],
+                          "description": SEARCH_TOOL["function"]["description"],
+                          "parameters": SEARCH_TOOL["function"]["parameters"]})
         tools.append({"type": "function", "name": FETCH_TOOL["function"]["name"],
                       "description": FETCH_TOOL["function"]["description"],
                       "parameters": FETCH_TOOL["function"]["parameters"]})
     return tools
+
+
+def _gemini_shot_resolution(name: str, args: dict[str, Any]) -> str:
+    """Use 'medium' for full-screen overview maps (UIA+OCR already give exact boxes) and 'high' for crops/docs."""
+    return "medium" if _shot_role(name, args) == "full" else "high"
 
 
 def _gemini_thinking(thinking: str, model: str, summaries: bool = True) -> dict[str, Any]:
@@ -1637,15 +1665,46 @@ def _grow_gemini_seen(buf: list[Any], steps: list[dict[str, Any]]) -> str:
     return buf[0]
 
 
+def _gemini_request(base_url: str, key: str, body: dict[str, Any], wait: float,
+                    progress: Callable[[str], None] | None, patient: bool,
+                    service_tier: str = "") -> tuple[Any, str]:
+    """Run one Interactions API POST, using Flex tier (50% off) with automatic Standard fallback on shed/timeout."""
+    if service_tier != "flex":
+        return _request(base_url, key, "/interactions", body, wait, progress, patient), ""
+    flex_body = {**body, "service_tier": "flex"}
+    flex_wait = max(wait, FLEX_TIMEOUT_S)
+    for attempt in range(2):
+        try:
+            return _request_once(base_url, key, "/interactions", flex_body, flex_wait, progress), "flex"
+        except _Timeout:
+            break
+        except _Transient:
+            if attempt == 0:
+                time.sleep(2.0)
+                continue
+            break
+        except ValueError as exc:
+            if str(exc) in ("overloaded", "http 503", "rate limited", "network"):
+                break
+            raise
+    logger.info("Gemini Flex unavailable or timed out; falling back to Standard tier")
+    if progress is not None:
+        progress("Flex busy, using Standard...")
+    return _request(base_url, key, "/interactions", body, wait, progress, patient), "flex->standard"
+
+
 def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, Any]], thinking: str,
                  timeout: float | None, host: ToolHost | None = None,
                  progress: Callable[[str], None] | None = None, web: bool = True,
                  steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None,
-                 screen_thinking: str = "") -> AiReply:
-    """One answer from Google's native Interactions API (/v1beta/interactions) in stateless step_list mode.
+                 screen_thinking: str = "", *, service_tier: str = "", stateful: bool = False,
+                 previous_interaction_id: str = "", google_search: bool = True) -> AiReply:
+    """One answer from Google's native Interactions API (/v1beta/interactions).
 
-    Preserves thought signatures across multi-step tool loops, uses per-image media_resolution,
-    and supports native google_search alongside Paperduck's local PC tools.
+    Preserves thought signatures across multi-step tool loops, uses adaptive per-image media_resolution,
+    supports lazy google_search grounding, optional Flex service_tier (50% off with Standard fallback),
+    and optional stateful previous_interaction_id chaining (maximizing 95% implicit cache hits with
+    automatic stateless fallback on expiry or pruning).
     """
     system, history = gemini_messages(messages)
     spent = [0, 0, 0]  # input, output, thought tokens over every round
@@ -1661,6 +1720,9 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
     start = len(history)
     verify_pushes = 0
     last_verify_gen = -1
+    chain_id = previous_interaction_id if stateful else ""
+    pending_delta: list[dict[str, Any]] | None = [history[-1]] if (stateful and chain_id and history) else None
+    tier_used = ""
     for _ in range(MAX_NATIVE_ROUNDS + MAX_TOOL_ROUNDS + 2):
         _check(cancel)
         screen_active = bool(
@@ -1672,23 +1734,47 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
             level = fit_thinking(base_url, "medium", model)
         thinks = level in THINKING_LEVELS and level != "off"
         answer_only = tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or paid >= MAX_ANSWER_TOKENS
-        tools = _gemini_tools(host, web and not answer_only)
+        tools = _gemini_tools(host, web and not answer_only, google_search=google_search)
         gen_cfg: dict[str, Any] = {
             "max_output_tokens": MAX_THINKING_TOKENS if thinks else MAX_REPLY_TOKENS,
             **_gemini_thinking(level, model, summaries=host is not None or progress is not None),
         }
         if tools and answer_only:
             gen_cfg["tool_choice"] = "none"
+        use_chain = bool(stateful and chain_id and pending_delta)
         body: dict[str, Any] = {
             "model": model,
-            "input": history,
-            "store": False,
+            "input": pending_delta if use_chain else history,
+            "store": bool(stateful),
             "generation_config": gen_cfg,
-            **({"system_instruction": system} if system else {}),
+            **({"previous_interaction_id": chain_id} if use_chain else {}),
+            **({"system_instruction": system} if (system and not use_chain) else {}),
             **({"tools": tools} if tools else {}),
         }
         wait = timeout or (THINKING_TIMEOUT_S if thinks else TIMEOUT_S)
-        data = _request(base_url, key, "/interactions", body, wait, progress, bool(used))
+        try:
+            data, this_tier = _gemini_request(base_url, key, body, wait, progress, bool(used), service_tier)
+        except ValueError:
+            if not use_chain:
+                raise
+            # Expired/rejected previous_interaction_id: drop chain and retry seamlessly with full stateless history
+            logger.info("Gemini previous_interaction_id rejected; retrying stateless with full history")
+            chain_id = ""
+            pending_delta = None
+            body = {
+                "model": model,
+                "input": history,
+                "store": bool(stateful),
+                "generation_config": gen_cfg,
+                **({"system_instruction": system} if system else {}),
+                **({"tools": tools} if tools else {}),
+            }
+            data, this_tier = _gemini_request(base_url, key, body, wait, progress, bool(used), service_tier)
+        if this_tier:
+            tier_used = "flex->standard" if (tier_used == "flex->standard" or this_tier == "flex->standard") else this_tier
+        if stateful and isinstance(data.get("id"), str) and data["id"]:
+            chain_id = data["id"]
+        pending_delta = None
         try:
             steps = data.get("steps")
             if not isinstance(steps, list):
@@ -1742,7 +1828,8 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                     sent = shown_out + _steer(cname, _call_key(cname, cargs), out, fails, paid)
                     res_val: Any = sent if not shot else [
                         {"type": "text", "text": sent},
-                        {"type": "image", "mime_type": "image/png", "data": shot.split(",", 1)[1], "resolution": "high"},
+                        {"type": "image", "mime_type": "image/png", "data": shot.split(",", 1)[1],
+                         "resolution": _gemini_shot_resolution(cname, cargs)},
                     ]
                     results.append({"type": "function_result", "call_id": cid, "name": cname, "result": res_val})
                     used.append((tool_note(cname, cargs), shown_out))
@@ -1758,12 +1845,21 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                     notes.append({"type": "text", "text": anchor})
                 replay = _gemini_replay_steps(steps)
                 newest_start = len(history) + len(replay)
-                history = [*history, *replay, *results,
-                           *([{"type": "user_input", "content": notes}] if notes else [])]
-                if shots and _gemini_shot_count(history) > KEEP_SHOTS:
-                    history = _drop_old_gemini_shots(history, newest_start)
-                if (trimmed := _trim_gemini_results(history, start)) is not None:
-                    history = trimmed
+                delta = [*results, *([{"type": "user_input", "content": notes}] if notes else [])]
+                history = [*history, *replay, *delta]
+                need_prune = (
+                    (shots and _gemini_shot_count(history) > (KEEP_SHOTS * 2 if stateful else KEEP_SHOTS))
+                    or last_prompt > WORKING_CHARS
+                )
+                if stateful and chain_id and not need_prune:
+                    pending_delta = delta
+                else:
+                    if need_prune:
+                        chain_id = ""
+                    if shots and _gemini_shot_count(history) > KEEP_SHOTS:
+                        history = _drop_old_gemini_shots(history, newest_start)
+                    if (trimmed := _trim_gemini_results(history, start)) is not None:
+                        history = trimmed
                 continue
             text_parts: list[str] = []
             sources: dict[str, str] = {}
@@ -1793,15 +1889,18 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                 and tool_rounds < MAX_TOOL_ROUNDS and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
             verify_pushes += 1
             last_verify_gen = cur_edit_gen
-            history = [*history, *_gemini_replay_steps(steps),
-                       {"type": "user_input", "content": [{"type": "text", "text": VERIFY_NOTE.format(v_open[:600])}]}]
+            v_step = {"type": "user_input", "content": [{"type": "text", "text": VERIFY_NOTE.format(v_open[:600])}]}
+            history = [*history, *_gemini_replay_steps(steps), v_step]
+            if stateful and chain_id:
+                pending_delta = [v_step]
             continue
         if sources:
             text += "\n\nSources:\n" + "\n".join(f"- {t[:80]}: {u}" for u, t in list(sources.items())[:5])
         reply = AiReply(text=text, model=served if isinstance(served, str) and valid_model(served) else "",
                         reasoning="\n\n".join(reasoning).strip(), prompt_tokens=spent[0], completion_tokens=spent[1],
                         reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1], cached_tokens=hits,
-                        cut_off=status == "incomplete", tools=used, last_prompt_tokens=last_prompt)
+                        cut_off=status == "incomplete", tools=used, last_prompt_tokens=last_prompt,
+                        interaction_id=chain_id if stateful else "", service_tier_used=tier_used)
         if not reply.text:
             raise ValueError("cut off" if reply.cut_off else "empty reply")
         drop_skills(reply)
@@ -2863,6 +2962,19 @@ _GEMINI_NOT_CHAT = re.compile(r"embedding|tts|transcribe|image|audio|(^|-)live(-
                               r"|deep-research|antigravity|lyria|imagen|veo|aqa|nano-banana")
 _GEMINI_MAJOR = re.compile(r"gemini-(\d+)(?:\.\d+)?-")
 _GEMINI_RETIRED = re.compile(r"gemini-4-argon")  # superseded within its generation; add others as they age out
+_GEMINI_HELPER_RE = re.compile(r"^gemini-(?:3\.[5-9]|4)-.*flash")
+_GEMINI_HELPER_CACHE: dict[str, list[ModelInfo]] = {}
+
+
+def cached_gemini_helpers(base_url: str) -> list[ModelInfo]:
+    """Cheap Gemini Flash/Flash-Lite helper models discovered during list_models (e.g. gemini-3.5-flash-lite)."""
+    return list(_GEMINI_HELPER_CACHE.get(_gemini_base(base_url), ())) if is_gemini(base_url) else []
+
+
+def _gemini_helper_models(models: list[ModelInfo]) -> list[ModelInfo]:
+    """Current-era Flash / Flash-Lite models suited as cheap helpers (flash-lite first, newest first)."""
+    helpers = [m for m in models if not _GEMINI_NOT_CHAT.search(m.id.lower()) and _GEMINI_HELPER_RE.match(m.id.lower())]
+    return sorted(helpers, key=lambda m: (0 if "flash-lite" in m.id.lower() else 1, m.id))
 
 
 def _gemini_chat_models(models: list[ModelInfo]) -> list[ModelInfo]:
@@ -2903,6 +3015,7 @@ def list_models(base_url: str, key: str, timeout: float = TIMEOUT_S) -> list[Mod
         from src.tools.decision_model import cache_discovered_models
 
         cache_discovered_models(base_url, rows[:MAX_MODELS])
+        _GEMINI_HELPER_CACHE[_gemini_base(base_url)] = _gemini_helper_models(models)
         models = _gemini_chat_models(models)
     return models if is_anthropic(base_url) else sorted(models, key=lambda m: m.id)  # Anthropic lists newest first
 
@@ -2976,6 +3089,8 @@ class AiAssistPlugin:
         self.helper_model = ""  # optional faster/cheaper model for review, compaction, and low-effort sub-agents
         self.decision_mode = "balanced"  # Gemini Decisions API safeguard: off, strict, balanced, autonomous
         self.decision_model = "auto"  # "auto" (newest createDecision model) or an explicit model ID
+        self.gemini_tier = "standard"  # Gemini Interactions service_tier: "standard" or "flex" (50% off, slower queue)
+        self.gemini_stateful = True  # chain Gemini Interactions with previous_interaction_id for 95% cache hits
         self.asks = 0
         self.tokens = 0
         self._notice: tuple[str, str] | None = None
@@ -3110,7 +3225,8 @@ class AiAssistPlugin:
         return {"provider": self.provider, "base_url": self.base_url, "model": self.model,
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
                 "helper_model": self.helper_model, "auto": self.auto,
-                "decision_mode": self.decision_mode, "decision_model": self.decision_model}
+                "decision_mode": self.decision_mode, "decision_model": self.decision_model,
+                "gemini_tier": self.gemini_tier, "gemini_stateful": self.gemini_stateful}
 
     def load_dict(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -3142,3 +3258,8 @@ class AiAssistPlugin:
         dmod = data.get("decision_model")
         if isinstance(dmod, str) and (dmod in ("", "auto", "off") or valid_model(dmod)):
             self.decision_model = dmod or "auto"
+        gtier = data.get("gemini_tier")
+        if gtier in GEMINI_TIERS:
+            self.gemini_tier = gtier
+        if isinstance(data.get("gemini_stateful"), bool):
+            self.gemini_stateful = data["gemini_stateful"]
