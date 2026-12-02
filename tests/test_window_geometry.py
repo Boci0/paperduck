@@ -648,3 +648,88 @@ def test_press_then_delete_leaves_no_pending_call_on_a_dead_pet(qapp: QApplicati
         qapp.processEvents()
         time.sleep(0.01)
     assert errors == []
+
+
+def test_ai_chat_drag_uses_system_move_and_updates_anchor(qapp: QApplication, monkeypatch) -> None:
+    from PyQt6.QtCore import QRect
+    from src.tools.ai_assist import AiAssistPlugin
+    from src.ui.ai_chat import AiChat
+
+    chat = AiChat(AiAssistPlugin())
+    try:
+        chat.open_near(QRect(200, 300, 128, 128))
+        start_pos = chat.pos()
+        handle = chat.windowHandle()
+        assert handle is not None
+        started: list[bool] = []
+        monkeypatch.setattr(handle, "startSystemMove", lambda: (started.append(True), True)[1])
+
+        local = QPointF(20.0, 10.0)
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            local,
+            QPointF(chat.mapToGlobal(local.toPoint())),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        chat.mousePressEvent(press)
+        assert started == [True]
+        assert chat._system_moving is True
+        assert chat._drag_from is None
+
+        moved_to = start_pos + QPoint(80, 40)
+        chat.move(moved_to)
+        qapp.processEvents()
+        assert chat._anchor == chat.dropped_anchor()
+
+        # _relayout clears _system_moving and keeps the card at the dropped anchor
+        chat._relayout()
+        assert chat._system_moving is False
+        assert chat.pos() == moved_to
+    finally:
+        chat.close()
+
+
+def test_agent_sheet_drag_uses_system_move_and_moves_deck(qapp: QApplication, monkeypatch) -> None:
+    from PyQt6.QtCore import QRect
+    from src.tools.ai_assist import AiAssistPlugin
+    from src.ui.agent_sheets import CLICK_SLOP
+    from src.ui.ai_chat import AiChat
+
+    chat = AiChat(AiAssistPlugin())
+    try:
+        chat.open_near(QRect(200, 300, 128, 128))
+        chat._sheets.on_event(1, "start", "medium\nCheck drag")
+        sheet = chat._sheets.sheets[0]
+        handle = sheet.windowHandle()
+        assert handle is not None
+        started: list[bool] = []
+        monkeypatch.setattr(handle, "startSystemMove", lambda: (started.append(True), True)[1])
+
+        origin = sheet.mapToGlobal(QPoint(20, 10))
+        sheet.mousePressEvent(QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(20, 10), QPointF(origin),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        # Small jitter below CLICK_SLOP must not start a system move
+        sheet.mouseMoveEvent(QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(21, 10), QPointF(origin + QPoint(1, 0)),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        assert started == []
+
+        # Crossing CLICK_SLOP triggers native move
+        sheet.mouseMoveEvent(QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(20 + CLICK_SLOP + 2, 10), QPointF(origin + QPoint(CLICK_SLOP + 2, 0)),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        assert started == [True]
+
+        old_card_pos = chat.pos()
+        sheet.move(sheet.pos() + QPoint(40, 20))
+        qapp.processEvents()
+        assert chat.pos() == old_card_pos + QPoint(40, 20)
+    finally:
+        chat._sheets.close_all()
+        chat.close()

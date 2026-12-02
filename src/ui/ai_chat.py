@@ -195,6 +195,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._anchor: QRect | None = None  # the pet's sprite, in global coordinates
         self._above: bool | None = None  # which side of the sprite the card sits on, until the next open_near
         self._drag_from: QPoint | None = None  # cursor minus card position while the header is dragged
+        self._system_moving = False
         self._dots_timer = QTimer(self)
         self._dots_timer.setInterval(150 if remote_only else 33)  # ~30 fps for desktop dots; 150ms SSE cadence for headless phone chat
         self._dots_timer.timeout.connect(self._tick_dots)
@@ -1593,6 +1594,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def open_near(self, anchor: QRect | None = None) -> None:
         """Show beside the pet's sprite (above it when there is room, else below), like its menu."""
+        self._system_moving = False
         if anchor is not None:
             self._anchor = QRect(anchor)
         self._above = None
@@ -1682,12 +1684,15 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             y = anchor.top() - self.GAP - self.height()  # grows upward, bottom edge stays by the pet
         else:
             y = anchor.bottom() + self.GAP
+        self._system_moving = False
         self.move(x, max(area.top() + 8, min(y, area.bottom() - self.height() - 8)))
 
     # Header drag: the card stays where it is dropped (its anchor moves with it)
     # the sub-agent sheets behind the card go where it goes
     def moveEvent(self, event) -> None:  # type: ignore[override]
         super().moveEvent(event)
+        if self._system_moving:
+            self._anchor = self.dropped_anchor()
         self._sheets.card_moved()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
@@ -1718,6 +1723,11 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     def mousePressEvent(self, event: QMouseEvent | None) -> None:
         if (event is not None and event.button() == Qt.MouseButton.LeftButton
                 and event.position().y() < self._header_sep.mapTo(self, QPoint(0, 0)).y()):
+            handle = self.windowHandle()
+            if handle is not None and handle.startSystemMove():
+                self._system_moving = True
+                event.accept()
+                return
             self._drag_from = event.globalPosition().toPoint() - self.pos()
             self.grabMouse()  # the header's rich-text label would otherwise take the moves for itself
             event.accept()

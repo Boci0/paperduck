@@ -152,6 +152,10 @@ class AgentSheet(QWidget):
         paint_panel(painter, self.rect(), qcolor(GLASS_RGBA), QColor(DANGER_HEX) if failed else None, shadow=SHADOW)
         painter.end()
 
+    def moveEvent(self, event) -> None:  # type: ignore[override]
+        super().moveEvent(event)
+        self._stack.sheet_moved(self)
+
     def mousePressEvent(self, event: QMouseEvent | None) -> None:
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
             self._press, self._moved = event.globalPosition().toPoint(), False
@@ -165,8 +169,18 @@ class AgentSheet(QWidget):
             super().mouseMoveEvent(event)
             return
         now = event.globalPosition().toPoint()
-        if not self._moved and (now - self._press).manhattanLength() < CLICK_SLOP:
-            return
+        if not self._moved:
+            if (now - self._press).manhattanLength() < CLICK_SLOP:
+                return
+            handle = self.windowHandle()
+            if handle is not None:
+                self.releaseMouse()
+                self._press = None
+                if handle.startSystemMove():
+                    event.accept()
+                    return
+                self.grabMouse()
+                self._press = now
         self._moved = True
         self._stack.drag_by(now - self._press, self)
         self._press = now
@@ -226,7 +240,7 @@ class AgentSheets:
     def _offset(k: int) -> QPoint:
         return QPoint(STEP_X * k, -PEEK * k)
 
-    def place(self, restack: bool = True) -> None:
+    def place(self, restack: bool = True, skip: AgentSheet | None = None) -> None:
         """Snaps every sheet into its slot, sized like the front one, then (if `restack`) stacks them back to front.
         A drag passes restack=False: raising each window on every move flashes the back sheets over the front."""
         if self.base is None:
@@ -237,12 +251,16 @@ class AgentSheets:
         self._placing = True
         try:
             for k, widget in enumerate(self.order):
+                if widget is skip:
+                    continue
                 pos = self.base + self._offset(k)
                 if widget is self.card:
                     if self.card.pos() != pos:
                         self.card.move(pos)
-                else:
+                elif widget.size() != size:
                     widget.setGeometry(QRect(pos, size))
+                elif widget.pos() != pos:
+                    widget.move(pos)
         finally:
             self._placing = False
         if restack:
@@ -255,6 +273,15 @@ class AgentSheets:
             return
         self.base = self.card.pos() - self._offset(self.order.index(self.card))
         self.place(restack=False)
+
+    def sheet_moved(self, sheet: AgentSheet) -> None:
+        """A sheet moved itself (native drag): the rest of the deck follows it from its slot."""
+        if self._placing or sheet not in self.order:
+            return
+        self.base = sheet.pos() - self._offset(self.order.index(sheet))
+        self.place(restack=False, skip=sheet)
+        if hasattr(self.card, "dropped_anchor"):
+            self.card._anchor = self.card.dropped_anchor()
 
     def deal(self, widget: QWidget) -> None:
         """Brings `widget` to the front; the others keep their order behind it."""
@@ -270,6 +297,8 @@ class AgentSheets:
         if self.base is not None:
             self.base += delta
             self.place(restack=False)
+            if hasattr(self.card, "dropped_anchor"):
+                self.card._anchor = self.card.dropped_anchor()
 
     def close_sheet(self, sheet: AgentSheet) -> None:
         """Only the view: a running agent keeps working and still reports to the chat."""
