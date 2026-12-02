@@ -156,21 +156,14 @@ Set-Rule $poem 'left' '#A8482B' 12 10                         # one unbroken rul
 $band = Add-Para 'III  /  HAIKU' @{ font='Segoe UI'; size=9; color='#F4EFE6'; bold=1; spacing=3 }
 Set-Band $band '#1F2A2E' 14                                   # dark band with 14 pt padding
 $g = Add-Grid 3 2; $null = Set-Cell $g 1 1 "01`vLow tide." @{ size=10; fill='#F4EFE6' }
-$null = Add-Image "C:\path\to\diagram.png" 15 'center' 8      # embed a chart or diagram PNG (width in cm)
+$null = Add-Image "C:\path\to\image.png" 15 'center' 8        # inline image, width in cm
 Save-Doc "C:\Users\me\Documents\Poems.docx"
 ```
 Add-Para options: font size color bold italic caps align(left|center|right|justify) before after (pt) line (exact
 leading, pt) left right first (indents, cm) spacing (letter spacing, pt) keep (keep with next).
-Set-Cell also accepts align and fill='#hex' for shaded KPI cards or table headers.
+Set-Cell also takes align and fill='#hex'.
 
-## 2. Visual reports (never a wall of text)
-When the user asks for a report, visual summary, or says "not just text":
-- Lead with a shaded title band (Set-Band) and a 3-to-4-column shaded KPI stat strip (Add-Grid + Set-Cell fill).
-- Generate at least one crisp architecture diagram, flow chart, or data chart PNG first (e.g. Python PIL/matplotlib or
-  an HTML/SVG rendered to PNG via headless Edge/Chrome in scratch) and embed it with Add-Image.
-- Use concise bullets and styled tables instead of dense paragraphs.
-
-## 3. Word traps (the Office ones in the system prompt apply too)
+## 2. Word traps (the Office ones in the system prompt apply too)
 - Save-Doc closes the last run's copy of the same file before saving over it, so a rebuild needs no clean-up.
   Never stop a Word process: that closes the user's own documents too.
 - Formatting lives on `Range.Font` and `Range.ParagraphFormat`. There is no `.Space` on a border and no

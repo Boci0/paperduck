@@ -321,11 +321,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
         ("name", "content")),
     _fn("make_sheet", "Make a dense text-only one-page A4 cheat sheet or revision sheet as a PDF from "
         "a title and sections of short bullet points. A fixed template does the design: balanced ruled columns, clear "
-        "section headings, even margins, and auto-sized text. ONLY use for plain text cheat sheets/notes; NEVER use "
-        "for visual reports, Word documents, or when the user wants charts, diagrams, tables, images, or 'not just "
-        "text' (build those in Word via word-docs or HTML+SVG-to-PDF with embedded visuals instead). Points take "
-        "`code` and **bold**. Saves a PDF and a PNG to Documents\\Paperduck (Downloads\\Paperduck when Documents is "
-        "blocked) and returns a preview.",
+        "section headings, even margins, and auto-sized text. Use only for plain text cheat sheets or reference "
+        "sheets; when the user wants Word, rich layout, or visuals rather than plain text, build the document in Word "
+        "(word-docs), slides, or HTML-to-PDF instead. Points take `code` and **bold**. Saves a PDF and a PNG to "
+        "Documents\\Paperduck (Downloads\\Paperduck when Documents is blocked) and returns a preview.",
         {"title": {"type": "string"}, "subtitle": {"type": "string"},
          "sections": {"type": "array", "items": {"type": "object", "properties": {
              "heading": {"type": "string"}, "points": {"type": "array", "items": {"type": "string"}}},
@@ -565,10 +564,8 @@ GROUP_GUIDANCE: dict[str, str] = {
     "design_docs": (
         "[Documents & Handouts Rules: For Word, PowerPoint, or Excel, load word-docs, slides, or excel-sheets first "
         "and drive them in one PowerShell COM script checked with preview_document (never click an Office window while "
-        "COM runs). Use make_sheet ONLY for plain text-only cheat sheets/revision sheets; for reports or whenever the "
-        "user asks for visuals ('not just text'), generate crisp diagram/chart PNGs (e.g. via Python/SVG+headless "
-        "Edge) and embed them with Add-Image alongside KPI stat cards and styled tables. Always run clean_metadata on "
-        "every PDF/PNG/JPEG you create for the user.]"
+        "COM runs). Use make_sheet only for plain text-only cheat sheets; match layout and visuals to what the user "
+        "asked for. Always run clean_metadata on every PDF/PNG/JPEG you create for the user.]"
     ),
     "browser_cdp": (
         "[Browser CDP Rules: When a debuggable Chrome/Edge tab is attached, prefer browser_tabs, browser_read, "
