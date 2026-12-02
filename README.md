@@ -5,9 +5,9 @@
   <img src="docs/images/spin.png" width="144" alt="Paperduck quacking">
 </p>
 
-A small origami rubber duck that lives on your Windows desktop. It opens an opt-in AI chat with PC, browser,
-and phone-bridge tools behind a click, a hold, a drag, or a hotkey, alongside quick snips, macros,
-errands, and a git project HUD.
+An agentic AI desktop companion for Windows, living on your screen as a small origami rubber duck. It
+gives you an opt-in AI chat with PC, browser, and phone-bridge tools behind a click, a hold, a drag, or
+a hotkey, alongside quick snips, macros, errands, and a git project HUD.
 
 Windows 10 / 11, PyQt6 (the installed app bundles its own Python). No telemetry, no asset files: the duck
 is drawn and animated in code.
