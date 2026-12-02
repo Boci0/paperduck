@@ -1412,11 +1412,11 @@ def test_timeout_retried_once_and_patient_jobs_wait_longer(monkeypatch: pytest.M
     assert len(calls) == 6 and type(caught.value) is ValueError  # 1 + 3 retries + 2 patient ones
 
 
-def test_geminis_hidden_thinking_tokens_count_as_reasoning_and_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    usage = {"prompt_tokens": 11451, "completion_tokens": 3, "total_tokens": 11560,  # as Gemini really sent it
+def test_hidden_thinking_tokens_count_as_reasoning_and_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    usage = {"prompt_tokens": 11451, "completion_tokens": 3, "total_tokens": 11560,  # hidden thinking tokens
              "prompt_tokens_details": {"cached_tokens": 9402}}
     monkeypatch.setattr(ai_assist, "_request", lambda *a, **k: {"usage": usage, "choices": [{"message": {"content": "450"}}]})
-    reply = ask("https://generativelanguage.googleapis.com/v1beta/openai", KEY, "gemini-3.8-flash", T, web=False)
+    reply = ask("https://api.example/v1", KEY, "gemini-3.8-flash", T, web=False)
     assert (reply.completion_tokens, reply.reasoning_tokens, reply.total_tokens, reply.cached_tokens) == (109, 106, 11560, 9402)
 
 
@@ -1859,3 +1859,126 @@ def test_wire_kept_without_images_and_ask_forwards_on_text(monkeypatch: pytest.M
     reply = ai_assist.ask("https://api.example/v1", "k", "m", [{"role": "user", "content": "hi"}],
                           progress=Note(), cancel=cancel)
     assert reply.text == "Hello world" and streamed == ["Hello ", "Hello world"]
+
+
+def test_gemini_native_routing_headers_and_list_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, dict[str, str], bytes | None]] = []
+
+    class FakeResp:
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload: dict) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None):  # noqa: ANN001
+        seen.append((req.full_url, {k.lower(): v for k, v in req.header_items()}, req.data))
+        if req.full_url.endswith("/models?pageSize=1000"):
+            return FakeResp({"models": [{"name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen"},
+                                        {"name": "models/gemini-embedding-2", "displayName": "Embed"}]})
+        return FakeResp({"id": "int_1", "model": "gemini-4-hydrogen", "status": "completed",
+                         "steps": [{"type": "model_output", "content": [{"type": "text", "text": "ok"}]}],
+                         "usage": {"total_input_tokens": 10, "total_output_tokens": 2, "total_thought_tokens": 0, "total_cached_tokens": 0}})
+
+    monkeypatch.setattr(ai_assist._OPENER, "open", fake_open)
+    models = ai_assist.list_models("https://generativelanguage.googleapis.com/v1beta/openai", KEY)
+    assert [m.id for m in models] == ["gemini-4-hydrogen"]
+    reply = ask("https://generativelanguage.googleapis.com/v1beta/openai", KEY, "gemini-4-hydrogen", T,
+                thinking="max", web=False)
+    assert reply.text == "ok"
+    assert seen[0][0] == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+    assert seen[1][0] == "https://generativelanguage.googleapis.com/v1beta/interactions"
+    assert seen[1][1]["x-goog-api-key"] == KEY and seen[1][1]["api-revision"] == "2026-05-20"
+    assert "authorization" not in seen[1][1]
+    body = json.loads(seen[1][2].decode("utf-8"))
+    assert body["store"] is False and body["generation_config"]["thinking_level"] == "xhigh"
+
+
+def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
+    sse_lines = [
+        b'event: interaction.created\n',
+        b'data: {"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-4-hydrogen","status":"in_progress"}}\n\n',
+        b'event: step.start\n',
+        b'data: {"event_type":"step.start","index":0,"step":{"type":"thought"}}\n\n',
+        b'event: step.delta\n',
+        b'data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Check screen."}}}\n\n',
+        b'event: step.delta\n',
+        b'data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig_xyz"}}\n\n',
+        b'event: step.stop\n',
+        b'data: {"event_type":"step.stop","index":0}\n\n',
+        b'event: step.start\n',
+        b'data: {"event_type":"step.start","index":1,"step":{"type":"model_output"}}\n\n',
+        b'event: step.delta\n',
+        b'data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Hello "}}\n\n',
+        b'event: step.delta\n',
+        b'data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"world"}}\n\n',
+        b'event: step.stop\n',
+        b'data: {"event_type":"step.stop","index":1}\n\n',
+        b'event: interaction.completed\n',
+        b'data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"completed","usage":{"total_input_tokens":50,"total_output_tokens":5,"total_thought_tokens":12,"total_cached_tokens":20}}}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    streamed: list[str] = []
+
+    class Progress:
+        def __call__(self, _msg: str) -> None:
+            pass
+
+        def on_text(self, full: str) -> None:
+            streamed.append(full)
+
+    parsed = ai_assist._read_gemini_stream(iter(sse_lines), Progress())
+    assert parsed["steps"][0]["signature"] == "sig_xyz"
+    assert parsed["steps"][1]["content"][0]["text"] == "Hello world"
+    assert streamed[-1] == "Hello world"
+
+    sent_bodies: list[dict] = []
+    round_num = iter((0, 1))
+
+    class FakeHost:
+        specs = [{"type": "function", "function": {"name": "screen_map", "description": "Map screen",
+                                                   "parameters": {"type": "object", "properties": {}}}}]
+        outside = False
+
+        def run(self, name: str, args: dict) -> str:
+            return "button #1"
+
+        def take_image(self) -> str:
+            return "data:image/png;base64,AAAA"
+
+    def fake_req(base, key, path, body, timeout, progress=None, patient=False):  # noqa: ANN001
+        sent_bodies.append(body)
+        if next(round_num) == 0:
+            return {
+                "id": "i1", "model": "gemini-4-hydrogen", "status": "requires_action",
+                "steps": [
+                    {"type": "thought", "signature": "sig_round_1", "summary": [{"type": "text", "text": "Need screen"}]},
+                    {"type": "function_call", "id": "fc_1", "name": "screen_map", "arguments": {}},
+                ],
+                "usage": {"total_input_tokens": 100, "total_output_tokens": 10, "total_thought_tokens": 20, "total_cached_tokens": 0},
+            }
+        return {
+            "id": "i2", "model": "gemini-4-hydrogen", "status": "completed",
+            "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Clicked button #1."}]}],
+            "usage": {"total_input_tokens": 200, "total_output_tokens": 8, "total_thought_tokens": 5, "total_cached_tokens": 80},
+        }
+
+    monkeypatch.setattr(ai_assist, "_request", fake_req)
+    reply = ask(ai_assist.PRESETS["gemini"][1], KEY, "gemini-4-hydrogen", T, host=FakeHost(), web=False)
+    assert reply.text == "Clicked button #1."
+    assert reply.reasoning == "Need screen"
+    assert reply.cached_tokens == 80 and reply.reasoning_tokens == 25
+    second_input = sent_bodies[1]["input"]
+    assert any(b.get("type") == "thought" and b.get("signature") == "sig_round_1"
+               for b in second_input[1]["content"])
+    fn_res = second_input[2]["content"][0]
+    assert fn_res["type"] == "function_result" and fn_res["call_id"] == "fc_1"
+    assert fn_res["result"][1]["resolution"] == "high"

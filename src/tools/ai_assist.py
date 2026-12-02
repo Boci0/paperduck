@@ -64,7 +64,7 @@ PRESETS: dict[str, tuple[str, str, str]] = {
     "deepseek": ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
     "openai": ("OpenAI", "https://api.openai.com/v1", ""),
     "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", ""),
-    "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", ""),
+    "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta", ""),
     "anthropic": ("Claude (Anthropic)", "https://api.anthropic.com/v1", "claude-sonnet-5-5"),
 }
 MAX_INPUT_CHARS = 240000  # per message, attachments included
@@ -604,9 +604,19 @@ def is_anthropic(base_url: str) -> bool:
     return urlsplit(base_url).hostname == "api.anthropic.com"
 
 
-# No Off. Gemini 4 takes only low, medium and high, plus xhigh on Hydrogen (aistudio.google.com/docs/thinking, Nov 2026)
+def is_gemini(base_url: str) -> bool:
+    return urlsplit(base_url).hostname == "generativelanguage.googleapis.com"
+
+
+def _gemini_base(base_url: str) -> str:
+    """Normalize legacy /v1beta/openai Gemini URLs to the native /v1beta root."""
+    clean = base_url.rstrip("/")
+    return clean[:-7] if clean.endswith("/openai") else clean
+
+
+# No Off. Gemini 4 takes only low, medium and high, plus xhigh on Hydrogen/Neon (aistudio.google.com/docs/thinking, Nov 2026)
 _ALWAYS_THINKS = re.compile(r"^(o\d|gpt-5(\.\d+)?-pro|deepseek-reasoner|gemini-(2\.5|3(\.\d+)?)-pro|gemini-4)")
-_GEMINI_XHIGH = re.compile(r"^gemini-4-hydrogen")
+_GEMINI_XHIGH = re.compile(r"^gemini-4-(hydrogen|neon)")
 
 
 def thinking_levels(base_url: str, model: str = "") -> tuple[str, ...]:
@@ -693,6 +703,9 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
     if is_anthropic(base_url):
         return _log_usage(_post_anthropic(base_url, key, model, messages, thinking, timeout, host, progress, web,
                                           steer, cancel), model, thinking, started, host is not None)
+    if is_gemini(base_url):
+        return _log_usage(_post_gemini(base_url, key, model, messages, thinking, timeout, host, progress, web,
+                                       steer, cancel, screen_thinking), model, thinking, started, host is not None)
     while True:
         tools = (web or host is not None) and (base_url, model) not in _NO_TOOLS
         if (base_url, model) in _NO_VISION:
@@ -780,18 +793,26 @@ def _request_once(base_url: str, key: str, path: str, body: dict[str, Any] | Non
     With `progress` the answer is streamed (server-sent events) and rebuilt into the same dict a plain call
     returns; the timeout then limits the silence between chunks, not the whole answer."""
     if progress is not None and body is not None:
-        body = {**body, "stream": True, **({} if is_anthropic(base_url) else {"stream_options": {"include_usage": True}})}
+        body = {**body, "stream": True,
+                **({} if is_anthropic(base_url) or is_gemini(base_url) else {"stream_options": {"include_usage": True}})}
+    target_base = _gemini_base(base_url) if is_gemini(base_url) else base_url
+    headers = {"Content-Type": "application/json", "User-Agent": "Paperduck"}
+    if is_anthropic(base_url):
+        headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+    elif is_gemini(base_url):
+        headers.update({"x-goog-api-key": key, "Api-Revision": "2026-05-20"})
+    else:
+        headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
-        validate_base_url(base_url) + path, data=None if body is None else json.dumps(body).encode("utf-8"),
-        method="GET" if body is None else "POST",
-        headers={"Content-Type": "application/json", "User-Agent": "Paperduck",
-                 **({"x-api-key": key, "anthropic-version": "2023-06-01"} if is_anthropic(base_url)
-                    else {"Authorization": f"Bearer {key}"})},
+        validate_base_url(target_base) + path, data=None if body is None else json.dumps(body).encode("utf-8"),
+        method="GET" if body is None else "POST", headers=headers,
     )
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             if progress is not None and "event-stream" in (resp.headers.get("Content-Type") or ""):
-                return (_read_anthropic_stream if is_anthropic(base_url) else _read_stream)(resp, progress)
+                reader = (_read_anthropic_stream if is_anthropic(base_url)
+                          else _read_gemini_stream if is_gemini(base_url) else _read_stream)
+                return reader(resp, progress)
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:  # its body may echo the request, so it is never shown (see _http_400)
         if exc.code in (400, 422):
@@ -1103,16 +1124,17 @@ def _spend_capped(exc: urllib.error.HTTPError) -> bool:
 
 def _http_400(exc: urllib.error.HTTPError, base_url: str) -> str:
     """A 400/422 as a short reason. "too long" when the provider says the context overflowed, so `ask` never takes
-    it for missing thinking or tool support. Anthropic's own text names the cause (tool not enabled, bad effort) and
-    is shown; another provider's body may echo the request, so only its verdict is used, never its text."""
+    it for missing thinking or tool support. Anthropic and Gemini's own text names the cause and is shown;
+    another provider's body may echo the request, so only its verdict is used, never its text."""
     try:
-        error = json.loads(exc.read(4096))["error"]
+        data = json.loads(exc.read(4096))
+        error = (data[0] if isinstance(data, list) and data else data)["error"]
         message = f"{error.get('message', '')} {error.get('code', '')}" if isinstance(error, dict) else str(error)
     except (ValueError, KeyError, TypeError, OSError):
         return "bad request"
     if _TOO_LONG.search(message):
         return "too long"
-    if is_anthropic(base_url) and isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
+    if (is_anthropic(base_url) or is_gemini(base_url)) and isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
         return " ".join(error["message"].split())[:200]
     return "bad request"
 
@@ -1297,6 +1319,421 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
                         reasoning="\n\n".join(reasoning).strip(), prompt_tokens=spent[0], completion_tokens=spent[1],
                         reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1], cached_tokens=hits,
                         cut_off=stop == "max_tokens", tools=used, last_prompt_tokens=last_prompt)
+        if not reply.text:
+            raise ValueError("cut off" if reply.cut_off else "empty reply")
+        drop_skills(reply)
+        return reply
+    raise ValueError("bad reply")
+
+
+def _read_gemini_stream(resp: Any, progress: Callable[[str], None]) -> dict[str, Any]:
+    """Rebuild an Interactions API reply from its step-based SSE stream, reporting progress as text arrives."""
+    steps: dict[int, dict[str, Any]] = {}
+    text_bufs: dict[int, list[str]] = {}
+    think_bufs: dict[int, list[str]] = {}
+    arg_bufs: dict[int, list[str]] = {}
+    bad: dict[str, str] = {}
+    meta: dict[str, Any] = {}
+    usage: dict[str, Any] = {}
+    done = False
+    written = thinking = wire = spoke = 0
+    deadline = time.monotonic() + MAX_STREAM_S
+    last_text_at = 0.0
+
+    def finish(index: int) -> None:
+        step = steps.get(index)
+        if step is None:
+            return
+        if index in text_bufs:
+            text = "".join(text_bufs.pop(index))
+            step["content"] = [{"type": "text", "text": text}]
+        if index in think_bufs:
+            summary = "".join(think_bufs.pop(index))
+            if summary:
+                step["summary"] = [{"type": "text", "text": summary}]
+        if index in arg_bufs:
+            parts = arg_bufs.pop(index)
+            if parts:
+                try:
+                    value = json.loads("".join(parts))
+                except ValueError as exc:
+                    value, bad[str(step.get("id"))] = {}, str(exc)[:120]
+                step["arguments"] = value if isinstance(value, dict) else {}
+            elif not isinstance(step.get("arguments"), dict):
+                step["arguments"] = {}
+
+    def current_text() -> str:
+        out: list[str] = []
+        for i in sorted(steps):
+            if steps[i].get("type") != "model_output":
+                continue
+            if i in text_bufs:
+                out.append("".join(text_bufs[i]))
+            else:
+                for b in steps[i].get("content") or ():
+                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                        out.append(b["text"])
+        return "".join(out)
+
+    for raw_line in _stream_lines(resp):
+        wire += len(raw_line)
+        if wire > MAX_STREAM_WIRE:
+            raise ValueError("reply too large")
+        if time.monotonic() > deadline:
+            raise ValueError("network")
+        line = raw_line.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event_type")
+        index = event.get("index")
+        if kind == "error":
+            err = event.get("error")
+            code = str(err.get("code", "")).lower() if isinstance(err, dict) else ""
+            if code in ("gateway_timeout", "unavailable", "resource_exhausted", "internal"):
+                raise _Transient("overloaded")
+            raise ValueError("bad reply")
+        if kind == "interaction.created" and isinstance(event.get("interaction"), dict):
+            meta.update(event["interaction"])
+        elif kind == "interaction.status_update" and isinstance(event.get("status"), str):
+            meta["status"] = event["status"]
+        elif kind == "interaction.completed":
+            if isinstance(event.get("interaction"), dict):
+                meta.update(event["interaction"])
+                if isinstance(meta.get("usage"), dict):
+                    usage = dict(meta["usage"])
+            done = True
+            break
+        elif kind == "step.start" and isinstance(index, int) and not isinstance(index, bool):
+            step = event.get("step")
+            if not isinstance(step, dict) or (index not in steps and len(steps) >= MAX_STREAM_BLOCKS):
+                continue
+            steps[index] = dict(step)
+            written += len(json.dumps(step))
+            stype = step.get("type")
+            if stype == "function_call":
+                arg_bufs[index] = []
+                progress("Preparing " + (step["name"] if isinstance(step.get("name"), str) else "a tool"))
+            elif stype == "google_search_call":
+                progress("Searching the web")
+        elif kind == "step.delta" and index in steps and isinstance(event.get("delta"), dict):
+            step, delta = steps[index], event["delta"]
+            dtype = delta.get("type")
+            if dtype == "text" and isinstance(delta.get("text"), str):
+                text_bufs.setdefault(index, []).append(delta["text"])
+                written += len(delta["text"])
+                spoke += len(delta["text"])
+                if (on_text := getattr(progress, "on_text", None)) is not None:
+                    now = time.monotonic()
+                    if now - last_text_at >= 0.06:
+                        last_text_at = now
+                        on_text(current_text())
+                progress(f"Writing, {spoke} characters")
+            elif dtype == "thought_summary":
+                content = delta.get("content")
+                t = content.get("text") if isinstance(content, dict) else delta.get("text")
+                if isinstance(t, str):
+                    think_bufs.setdefault(index, []).append(t)
+                    thinking += len(t)
+                    progress(f"Thinking, {thinking} characters")
+            elif dtype == "thought_signature" and isinstance(delta.get("signature"), str):
+                step["signature"] = delta["signature"]
+            elif dtype == "arguments_delta" and isinstance(delta.get("arguments"), str) and index in arg_bufs:
+                arg_bufs[index].append(delta["arguments"])
+                written += len(delta["arguments"])
+            elif dtype in ("google_search_call", "google_search_result"):
+                for k in ("signature", "arguments", "is_error", "result"):
+                    if k in delta:
+                        step[k] = delta[k]
+        elif kind == "step.stop" and isinstance(index, int):
+            finish(index)
+        if written + thinking > MAX_RESPONSE_BYTES:
+            raise ValueError("reply too large")
+    if not done:
+        raise _Transient("network")
+    for index in list(set(arg_bufs) | set(text_bufs) | set(think_bufs)):
+        finish(index)
+    if (on_text := getattr(progress, "on_text", None)) is not None:
+        if final_text := current_text():
+            on_text(final_text)
+    return {"id": meta.get("id"), "model": meta.get("model"), "status": meta.get("status", "completed"),
+            "steps": [steps[i] for i in sorted(steps)], "usage": usage, "bad_input": bad}
+
+
+def gemini_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """(system_instruction, Interactions API turns) from chat_messages output."""
+    system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+    turns: list[dict[str, Any]] = []
+    for m in messages:
+        if m["role"] == "system":
+            continue
+        role = "model" if m["role"] == "assistant" else "user"
+        if not isinstance(m["content"], list):
+            turns.append({"role": role, "content": [{"type": "text", "text": str(m["content"])}]})
+            continue
+        blocks: list[dict[str, Any]] = []
+        for part in m["content"]:
+            found = _DATA_URL.match(part["image_url"]["url"]) if part.get("type") == "image_url" else None
+            if part.get("type") == "text":
+                blocks.append({"type": "text", "text": part.get("text", "")})
+            elif found:
+                blocks.append({"type": "image", "mime_type": found[1], "data": found[2], "resolution": "high"})
+        turns.append({"role": role, "content": blocks or [{"type": "text", "text": ""}]})
+    return system, turns
+
+
+def _gemini_tools(host: ToolHost | None, web: bool) -> list[dict[str, Any]]:
+    specs = host.specs if host else []
+    tools: list[dict[str, Any]] = [
+        {"type": "function", "name": s["function"]["name"],
+         "description": s["function"]["description"], "parameters": s["function"]["parameters"]}
+        for s in specs
+    ]
+    if web:
+        tools.append({"type": "google_search"})
+        tools.append({"type": "function", "name": FETCH_TOOL["function"]["name"],
+                      "description": FETCH_TOOL["function"]["description"],
+                      "parameters": FETCH_TOOL["function"]["parameters"]})
+    return tools
+
+
+def _gemini_thinking(thinking: str, model: str) -> dict[str, Any]:
+    """Interactions API generation_config thinking settings for a Paperduck thinking level."""
+    level = fit_thinking("https://generativelanguage.googleapis.com/v1beta", thinking, model)
+    low_m = model.lower()
+    if level == "max":
+        mapped = "xhigh" if _GEMINI_XHIGH.match(low_m) else "high"
+    elif level == "off":
+        mapped = "low" if "3.8-flash" in low_m else "minimal"
+    else:
+        mapped = level
+    return {"thinking_level": mapped, "thinking_summaries": "auto"}
+
+
+def _gemini_shot_count(turns: list[dict[str, Any]]) -> int:
+    return sum(1 for t in turns if t["role"] == "user" and isinstance(t.get("content"), list)
+               for b in t["content"] if b.get("type") == "function_result" and isinstance(b.get("result"), list))
+
+
+def _drop_old_gemini_shots(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop older screenshots beyond KEEP_SHOTS and downgrade kept earlier shots to low resolution."""
+    roles_by_id = {
+        b.get("id"): _shot_role(b.get("name", ""), b.get("arguments"))
+        for t in turns if t["role"] == "model" and isinstance(t.get("content"), list)
+        for b in t["content"] if b.get("type") == "function_call" and b.get("id")
+    }
+    tagged: list[tuple[tuple[int, int], str]] = []
+    for i, turn in enumerate(turns):
+        content = turn.get("content")
+        if turn["role"] == "user" and isinstance(content, list):
+            for j, b in enumerate(content):
+                if b.get("type") == "function_result" and isinstance(b.get("result"), list):
+                    tagged.append(((i, j), roles_by_id.get(b.get("call_id"), "full")))
+    keep = (_prune_shot_keys(tagged, max(1, KEEP_SHOTS - 1))
+            if tagged and tagged[-1][0][0] == len(turns) - 1 else set())
+    keep |= {key for key, _r in tagged if key[0] == len(turns) - 1}
+    out = []
+    for i, turn in enumerate(turns):
+        content = turn.get("content")
+        if turn["role"] == "user" and isinstance(content, list) and i < len(turns) - 1:
+            new_content = []
+            for j, b in enumerate(content):
+                if b.get("type") == "function_result" and isinstance(b.get("result"), list):
+                    if (i, j) not in keep:
+                        new_content.append({**b, "result": b["result"][0]["text"]})
+                    else:
+                        new_res = [{**r, "resolution": "low"} if r.get("type") == "image" else r for r in b["result"]]
+                        new_content.append({**b, "result": new_res})
+                else:
+                    new_content.append(b)
+            turn = {**turn, "content": new_content}
+        out.append(turn)
+    return out
+
+
+def _gemini_step_to_turn_content(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert Interactions API response steps into stateless model-turn content blocks (preserving signatures)."""
+    out: list[dict[str, Any]] = []
+    for s in steps:
+        stype = s.get("type")
+        if stype == "model_output":
+            for b in s.get("content") or ():
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                    out.append({"type": "text", "text": b["text"]})
+        elif stype in ("thought", "function_call", "google_search_call", "google_search_result"):
+            out.append(dict(s))
+    return out or [{"type": "text", "text": "(no text)"}]
+
+
+def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, Any]], thinking: str,
+                 timeout: float | None, host: ToolHost | None = None,
+                 progress: Callable[[str], None] | None = None, web: bool = True,
+                 steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None,
+                 screen_thinking: str = "") -> AiReply:
+    """One answer from Google's native Interactions API (/v1beta/interactions) in stateless mode.
+
+    Preserves thought signatures across multi-step tool loops, uses per-image media_resolution,
+    and supports native google_search alongside Paperduck's local PC tools.
+    """
+    system, turns = gemini_messages(messages)
+    spent = [0, 0, 0]  # input, output, thought tokens over every round
+    paid = 0
+    last_prompt = 0
+    reasoning: list[str] = []
+    used: list[tuple[str, str]] = []
+    tool_rounds = hits = 0
+    fails: list[Any] = [0, 0, None, [], None, set(), []]
+    read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
+    _note_outside(host, messages=messages)
+    seen_buf: list[Any] = ["", 0]
+    start = len(turns)
+    verify_pushes = 0
+    last_verify_gen = -1
+    for _ in range(MAX_NATIVE_ROUNDS + MAX_TOOL_ROUNDS + 2):
+        _check(cancel)
+        screen_active = bool(
+            screen_thinking
+            and any(
+                b.get("type") == "function_call" and b.get("name") in SCREEN_TOOLS
+                for t in turns[start:] if t["role"] == "model" and isinstance(t.get("content"), list)
+                for b in t["content"]
+            )
+        )
+        level = screen_thinking if screen_active else thinking
+        if fails[0] >= 2 and level in ("off", "low"):
+            level = fit_thinking(base_url, "medium", model)
+        thinks = level in THINKING_LEVELS and level != "off"
+        tools = _gemini_tools(host, web)
+        gen_cfg: dict[str, Any] = {
+            "max_output_tokens": MAX_THINKING_TOKENS if thinks else MAX_REPLY_TOKENS,
+            **_gemini_thinking(level, model),
+        }
+        if tools and (tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or paid >= MAX_ANSWER_TOKENS):
+            gen_cfg["tool_choice"] = "none"
+        body: dict[str, Any] = {
+            "model": model,
+            "input": turns,
+            "store": False,
+            "generation_config": gen_cfg,
+            **({"system_instruction": system} if system else {}),
+            **({"tools": tools} if tools else {}),
+        }
+        wait = timeout or (THINKING_TIMEOUT_S if thinks else TIMEOUT_S)
+        data = _request(base_url, key, "/interactions", body, wait, progress, bool(used))
+        try:
+            steps = data.get("steps")
+            if not isinstance(steps, list):
+                raise ValueError("bad reply")
+            usage = data.get("usage") or {}
+            total_in = _int(usage.get("total_input_tokens"))
+            cached_in = _int(usage.get("total_cached_tokens"))
+            total_out = _int(usage.get("total_output_tokens"))
+            thought_out = _int(usage.get("total_thought_tokens"))
+            hits += cached_in
+            spent[0] += total_in
+            spent[1] += total_out + thought_out
+            spent[2] += thought_out
+            last_prompt = total_in
+            paid += _billable(max(0, total_in - cached_in), cached_in, total_out + thought_out)
+            for s in steps:
+                if s.get("type") == "thought":
+                    for sb in s.get("summary") or ():
+                        if isinstance(sb, dict) and isinstance(sb.get("text"), str) and sb["text"].strip():
+                            reasoning.append(sb["text"])
+                elif s.get("type") == "google_search_call":
+                    queries = (s.get("arguments") or {}).get("queries") if isinstance(s.get("arguments"), dict) else None
+                    qtext = ", ".join(str(q) for q in queries) if isinstance(queries, list) else ""
+                    used.append((f"google_search: {qtext}" if qtext else "google_search", ""))
+                    _note_outside(host, "web_fetch")
+            calls = [s for s in steps if s.get("type") == "function_call"]
+            if calls and (host is not None or web) and tool_rounds < MAX_TOOL_ROUNDS:
+                results: list[dict[str, Any]] = []
+                shots = False
+                bad = data.get("bad_input") or {}
+                call_pairs = [(c["name"], c.get("arguments") if isinstance(c.get("arguments"), dict) else {})
+                              for c in calls]
+                ready = [None] * len(calls) if bad else _run_calls(
+                    call_pairs, host, _grow_seen(seen_buf, turns) if read_local else None, progress)
+                for c, out in zip(calls, ready):
+                    _check(cancel)
+                    cid = str(c.get("id") or "")
+                    cname = str(c.get("name") or "")
+                    cargs = c.get("arguments") if isinstance(c.get("arguments"), dict) else {}
+                    if cid in bad:
+                        out = (f"error: the arguments for {cname} were not valid JSON ({bad[cid]}); "
+                               "send the call again with a JSON object")
+                    elif out is None:
+                        out = (_run_tool(cname, cargs, host, _grow_seen(seen_buf, turns) if read_local else None)
+                               if host is not None else _run_web(cname, cargs))
+                    read_local = read_local or cname in LOCAL_DATA_TOOLS or MCP_SEP in cname
+                    _note_outside(host, cname)
+                    shot = _take_shot(host)
+                    shown_out = _offload_output(cname, out)
+                    sent = shown_out + _steer(cname, _call_key(cname, cargs), out, fails, paid)
+                    res_val: Any = sent if not shot else [
+                        {"type": "text", "text": sent},
+                        {"type": "image", "mime_type": "image/png", "data": shot.split(",", 1)[1], "resolution": "high"},
+                    ]
+                    results.append({"type": "function_result", "call_id": cid, "name": cname, "result": res_val})
+                    used.append((tool_note(cname, cargs), shown_out))
+                    shots = shots or bool(shot)
+                tool_rounds += 1
+                if tool_rounds in (MAX_TOOL_ROUNDS, PACE_AT):
+                    results.append({"type": "text", "text": (BUDGET_NOTE if tool_rounds == MAX_TOOL_ROUNDS else PACE_NOTE).strip()})
+                _check(cancel)
+                if said := _steered(steer, host):
+                    results.append({"type": "text", "text": said.strip()})
+                turns = [*turns,
+                         {"role": "model", "content": _gemini_step_to_turn_content(steps)},
+                         {"role": "user", "content": results}]
+                if shots and _gemini_shot_count(turns) > KEEP_SHOTS:
+                    turns = _drop_old_gemini_shots(turns)
+                if tool_rounds % STATE_ANCHOR_EVERY == 0 and (
+                        anchor := (getattr(host, "state_anchor", lambda: "")() or "")):
+                    turns[-1] = {**turns[-1], "content": [*turns[-1]["content"], {"type": "text", "text": anchor}]}
+                continue
+            text_parts: list[str] = []
+            sources: dict[str, str] = {}
+            for s in steps:
+                if s.get("type") != "model_output":
+                    continue
+                for b in s.get("content") or ():
+                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                        text_parts.append(b["text"])
+                        for ann in b.get("annotations") or ():
+                            if isinstance(ann, dict) and str(ann.get("url", "")).startswith("https://"):
+                                sources.setdefault(ann["url"], str(ann.get("title") or ann["url"]))
+            text = "".join(text_parts)
+            served = data.get("model")
+            status = data.get("status")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ValueError("bad reply") from None
+        text = text.strip()
+        cur_edit_gen = getattr(host, "edit_gen", 0)
+        if ((v_open := getattr(host, "verify_open", "")) and isinstance(v_open, str)
+                and verify_pushes < MAX_VERIFY_PUSHES
+                and (verify_pushes == 0 or cur_edit_gen > last_verify_gen)
+                and tool_rounds < MAX_TOOL_ROUNDS and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
+            verify_pushes += 1
+            last_verify_gen = cur_edit_gen
+            turns = [*turns,
+                     {"role": "model", "content": _gemini_step_to_turn_content(steps)},
+                     {"role": "user", "content": [{"type": "text", "text": VERIFY_NOTE.format(v_open[:600])}]}]
+            continue
+        if sources:
+            text += "\n\nSources:\n" + "\n".join(f"- {t[:80]}: {u}" for u, t in list(sources.items())[:5])
+        reply = AiReply(text=text, model=served if isinstance(served, str) and valid_model(served) else "",
+                        reasoning="\n\n".join(reasoning).strip(), prompt_tokens=spent[0], completion_tokens=spent[1],
+                        reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1], cached_tokens=hits,
+                        cut_off=status == "incomplete", tools=used, last_prompt_tokens=last_prompt)
         if not reply.text:
             raise ValueError("cut off" if reply.cut_off else "empty reply")
         drop_skills(reply)
@@ -2375,24 +2812,26 @@ def _gemini_chat_models(models: list[ModelInfo]) -> list[ModelInfo]:
 def list_models(base_url: str, key: str, timeout: float = TIMEOUT_S) -> list[ModelInfo]:
     """The provider's own model list (GET /models: free, no tokens). Ids that fail valid_model are skipped, and so
     are Gemini's non-chat and superseded models."""
-    # Anthropic pages at 20 models by default
-    data = _request(base_url, key, "/models?limit=1000" if is_anthropic(base_url) else "/models", None, timeout)
-    rows = data.get("data") if isinstance(data, dict) else None
+    # Anthropic pages at 20 models by default; Gemini native uses pageSize
+    path = "/models?limit=1000" if is_anthropic(base_url) else "/models?pageSize=1000" if is_gemini(base_url) else "/models"
+    data = _request(base_url, key, path, None, timeout)
+    rows = (data.get("models") if isinstance(data.get("models"), list) else data.get("data")) if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ValueError("bad reply")
     models: list[ModelInfo] = []
     for row in rows[:MAX_MODELS]:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+        raw_id = (row.get("id") or row.get("name")) if isinstance(row, dict) else None
+        if not isinstance(raw_id, str):
             continue
-        model_id = row["id"].removeprefix("models/")  # Gemini lists "models/gemini-..."
+        model_id = raw_id.removeprefix("models/")  # Gemini lists "models/gemini-..."
         if not valid_model(model_id):
             continue
-        name = row.get("name") or row.get("display_name") or ""
+        name = row.get("displayName") or row.get("name") or row.get("display_name") or ""
         arch = row.get("architecture")
         modalities = row.get("input_modalities") or (arch.get("input_modalities") if isinstance(arch, dict) else None)
         models.append(ModelInfo(model_id, name[:60] if isinstance(name, str) else "",
                                 ("image" in modalities) if isinstance(modalities, list) else None))
-    if urlsplit(base_url).hostname == "generativelanguage.googleapis.com":
+    if is_gemini(base_url):
         models = _gemini_chat_models(models)
     return models if is_anthropic(base_url) else sorted(models, key=lambda m: m.id)  # Anthropic lists newest first
 
