@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import shutil
 import tempfile
 import threading
@@ -47,6 +48,8 @@ from src.tools.mcp_client import SEP, McpHub, add_server, env_summary, find_serv
 from src.tools.metadata import scrub_metadata
 from src.tools.web_drop import decode_image_bytes, load_image_file
 from src.ui.quick_tools import ocr_image_file
+
+logger = logging.getLogger(__name__)
 
 GUI_TIMEOUT_S = 15.0
 SAVE_TIMEOUT_S = 600.0  # the Save dialog waits on the user
@@ -2739,11 +2742,15 @@ class AiToolHost(QObject):
                 cancel=self.cancel,
             )
             if dec.outcome == "allow":
+                logger.info("auto review (%s): ALLOW - %s", dec.model or "decision", dec.reason)
                 return True, dec.reason
             if dec.outcome == "ask":
+                logger.info("auto review (%s): ASK - %s", dec.model or "decision", dec.reason)
                 return False, dec.reason
         model = getattr(p, "helper_model", "") or p.model
-        return review_action(p.base_url, key, model, chat.user_requests(), action, self.cancel)
+        ok, reason = review_action(p.base_url, key, model, chat.user_requests(), action, self.cancel)
+        logger.info("auto review (%s): %s - %s", model, "ALLOW" if ok else "ASK", reason)
+        return ok, reason
 
     def _waiting(self, ask: Callable[[Callable[[Any], None]], None]) -> Any:
         """An approval on the Qt thread: the pet waits with the user (`activity` "approval") until it is answered."""

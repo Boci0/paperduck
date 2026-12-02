@@ -319,12 +319,13 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "Save dialog, or cancel.", {"name": {"type": "string", "description": "Suggested file name, e.g. report.md"},
                                     "content": {"type": "string", "description": "The whole file's text"}},
         ("name", "content")),
-    _fn("make_sheet", "Make a one-page A4 handout (cheat sheet, summary, revision or reference sheet) as a PDF from "
-        "a title and sections of short points. A fixed template does the design: balanced ruled columns, clear "
-        "section headings, even margins, and a font sized to fill exactly one page. Use it instead of laying "
-        "such a page out by hand in Canva, Word or slides. Points take `code` and **bold**. Saves a PDF and a PNG "
-        "of the page to Documents\\Paperduck (Downloads\\Paperduck when Documents is blocked) and returns a "
-        "preview; for Canva, upload the PNG and set it as the page background instead of rebuilding it.",
+    _fn("make_sheet", "Make a dense text-only one-page A4 cheat sheet or revision sheet as a PDF from "
+        "a title and sections of short bullet points. A fixed template does the design: balanced ruled columns, clear "
+        "section headings, even margins, and auto-sized text. ONLY use for plain text cheat sheets/notes; NEVER use "
+        "for visual reports, Word documents, or when the user wants charts, diagrams, tables, images, or 'not just "
+        "text' (build those in Word via word-docs or HTML+SVG-to-PDF with embedded visuals instead). Points take "
+        "`code` and **bold**. Saves a PDF and a PNG to Documents\\Paperduck (Downloads\\Paperduck when Documents is "
+        "blocked) and returns a preview.",
         {"title": {"type": "string"}, "subtitle": {"type": "string"},
          "sections": {"type": "array", "items": {"type": "object", "properties": {
              "heading": {"type": "string"}, "points": {"type": "array", "items": {"type": "string"}}},
@@ -564,8 +565,9 @@ GROUP_GUIDANCE: dict[str, str] = {
     "design_docs": (
         "[Documents & Handouts Rules: For Word, PowerPoint, or Excel, load word-docs, slides, or excel-sheets first "
         "and drive them in one PowerShell COM script checked with preview_document (never click an Office window while "
-        "COM runs). For a one-page handout (even in Canva), read the source, write short sections, call make_sheet, "
-        "check its preview, then for Canva upload its PNG and Set image as background. Always run clean_metadata on "
+        "COM runs). Use make_sheet ONLY for plain text-only cheat sheets/revision sheets; for reports or whenever the "
+        "user asks for visuals ('not just text'), generate crisp diagram/chart PNGs (e.g. via Python/SVG+headless "
+        "Edge) and embed them with Add-Image alongside KPI stat cards and styled tables. Always run clean_metadata on "
         "every PDF/PNG/JPEG you create for the user.]"
     ),
     "browser_cdp": (

@@ -49,7 +49,14 @@ def _run(tmp_path: Path, script: str) -> str:
 
 @pytest.mark.skipif(not _has("Word.Application"), reason="needs Microsoft Word")
 def test_the_word_helpers_build_a_document_in_a_hidden_word(tmp_path: Path) -> None:
+    import base64
+
     out = tmp_path / "helpers.docx"
+    img = tmp_path / "dot.png"
+    # 1x1 valid PNG
+    img.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
     text = _run(tmp_path, f"""
 $word = New-Object -ComObject Word.Application; $word.Visible = $false; $word.DisplayAlerts = 0
 try {{
@@ -63,12 +70,13 @@ try {{
     Set-Rule $poem 'left' '#A8482B' 12 10
     $band = Add-Para 'III  /  HAIKU' @{{ font = 'Segoe UI'; color = '#F4EFE6'; bold = 1 }}
     Set-Band $band '#1F2A2E' 14
-    $g = Add-Grid 1 2; $null = Set-Cell $g 1 2 "02`vGull" @{{ size = 10 }}
+    $g = Add-Grid 1 2; $null = Set-Cell $g 1 2 "02`vGull" @{{ size = 10; fill = '#F4EFE6'; align = 'center' }}
+    $null = Add-Image "{img}" 6 'center' 6
     Save-Doc "{out}"
-    "poem lines: $($poem.Paragraphs.Count) rule: $($poem.ParagraphFormat.Borders.Item(-2).LineStyle) cols: $($s.PageSetup.TextColumns.Count) keep: $($h.ParagraphFormat.KeepWithNext)"
+    "poem lines: $($poem.Paragraphs.Count) rule: $($poem.ParagraphFormat.Borders.Item(-2).LineStyle) cols: $($s.PageSetup.TextColumns.Count) keep: $($h.ParagraphFormat.KeepWithNext) imgs: $($doc.InlineShapes.Count)"
 }} finally {{ $word.Quit([ref]0) }}
 """)
-    assert "2 sections, 1 tables" in text and "poem lines: 1 rule: 1 cols: 2 keep: -1" in text and out.is_file()
+    assert "2 sections, 1 tables" in text and "poem lines: 1 rule: 1 cols: 2 keep: -1 imgs: 1" in text and out.is_file()
 
 
 @pytest.mark.skipif(not _has("Word.Application"), reason="needs Microsoft Word")

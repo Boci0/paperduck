@@ -102,8 +102,24 @@ function Set-Cell($Table, [int]$Row, [int]$Col, [string]$Text, [hashtable]$o = @
     $r.Font.Color = WColor $(if ($o.color) { $o.color } else { '#1A1A1A' })
     $r.Font.Bold = [int][bool]$o.bold
     $r.Font.Italic = [int][bool]$o.italic
+    $r.ParagraphFormat.Alignment = @{ left = 0; center = 1; right = 2; justify = 3 }[$(if ($o.align) { $o.align } else { 'left' })]
     $r.ParagraphFormat.SpaceAfter = [single]$(if ($null -ne $o.after) { $o.after } else { 4 })
+    if ($o.fill) { $Table.Cell($Row, $Col).Shading.BackgroundPatternColor = WColor $o.fill }
     $r
+}
+
+# Embed a local PNG/JPG image inline (aspect ratio locked) at $WidthCm wide
+function Add-Image([string]$Path, [double]$WidthCm = 15, [string]$Align = 'center', [double]$AfterPt = 8) {
+    $r = $doc.Content
+    $r.Collapse(0)
+    $shape = $doc.InlineShapes.AddPicture([string]$Path, $false, $true, $r)
+    $shape.LockAspectRatio = -1
+    $shape.Width = Cm $WidthCm
+    $p = $shape.Range.ParagraphFormat
+    $p.Alignment = @{ left = 0; center = 1; right = 2 }[$Align]
+    $p.SpaceAfter = [single]$AfterPt
+    $doc.Content.InsertParagraphAfter()
+    $shape
 }
 
 # Save as .docx (path must be a plain "..." string, not a Join-Path result) and report what a reader can check
@@ -139,13 +155,22 @@ $poem = Add-Para ("line one`vline two`vline three") @{ size=11; line=20; left=0.
 Set-Rule $poem 'left' '#A8482B' 12 10                         # one unbroken rule down the whole stanza
 $band = Add-Para 'III  /  HAIKU' @{ font='Segoe UI'; size=9; color='#F4EFE6'; bold=1; spacing=3 }
 Set-Band $band '#1F2A2E' 14                                   # dark band with 14 pt padding
-$g = Add-Grid 3 2; $null = Set-Cell $g 1 1 "01`vLow tide." @{ size=10 }
+$g = Add-Grid 3 2; $null = Set-Cell $g 1 1 "01`vLow tide." @{ size=10; fill='#F4EFE6' }
+$null = Add-Image "C:\path\to\diagram.png" 15 'center' 8      # embed a chart or diagram PNG (width in cm)
 Save-Doc "C:\Users\me\Documents\Poems.docx"
 ```
 Add-Para options: font size color bold italic caps align(left|center|right|justify) before after (pt) line (exact
 leading, pt) left right first (indents, cm) spacing (letter spacing, pt) keep (keep with next).
+Set-Cell also accepts align and fill='#hex' for shaded KPI cards or table headers.
 
-## 2. Word traps (the Office ones in the system prompt apply too)
+## 2. Visual reports (never a wall of text)
+When the user asks for a report, visual summary, or says "not just text":
+- Lead with a shaded title band (Set-Band) and a 3-to-4-column shaded KPI stat strip (Add-Grid + Set-Cell fill).
+- Generate at least one crisp architecture diagram, flow chart, or data chart PNG first (e.g. Python PIL/matplotlib or
+  an HTML/SVG rendered to PNG via headless Edge/Chrome in scratch) and embed it with Add-Image.
+- Use concise bullets and styled tables instead of dense paragraphs.
+
+## 3. Word traps (the Office ones in the system prompt apply too)
 - Save-Doc closes the last run's copy of the same file before saving over it, so a rebuild needs no clean-up.
   Never stop a Word process: that closes the user's own documents too.
 - Formatting lives on `Range.Font` and `Range.ParagraphFormat`. There is no `.Space` on a border and no
