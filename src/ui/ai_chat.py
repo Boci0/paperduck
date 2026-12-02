@@ -583,10 +583,11 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             # shortcut: Claude still gets earlier answers in note form (its turns are built in another shape)
             ws_note = host.workspace_note() if hasattr(host, "workspace_note") else ""
             amb_note = host.ambient_note() if hasattr(host, "ambient_note") else ""
+            guide_note = host.active_guidance() if hasattr(host, "active_guidance") else ""
             proj = host._project() if hasattr(host, "_project") else None
             last_msg = next((t.get("content", "") for t in reversed(sent) if t.get("role") == "user"), "")
             scope_hint = f"{proj.name if proj else ''} {last_msg if isinstance(last_msg, str) else ''}".strip()
-            extra_parts = [part for part in (REMOTE_SYSTEM_NOTE if self._remote_only else "", ws_note, amb_note) if part]
+            extra_parts = [part for part in (REMOTE_SYSTEM_NOTE if self._remote_only else "", ws_note, amb_note, guide_note) if part]
             reply = ask(url, key, model, chat_messages(sent, wire=not is_anthropic(url), extra_system="\n\n".join(extra_parts), memory_scope=scope_hint), thinking=thinking,
                         screen_thinking=screen, host=host, progress=note,
                         steer=lambda: self._take_steer(cancel), cancel=cancel)

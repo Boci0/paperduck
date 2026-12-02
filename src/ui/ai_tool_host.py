@@ -33,10 +33,10 @@ from src.tools.ai_sessions import _clean as _clean_secrets
 from src.tools.agents import AGENT_PROMPT, AGENT_SPECS, MAX_AGENT_CALLS, Agents, ReadOnlyHost
 from src.tools.checkpoints import LedgerEntry, TaskCheckpoint, create_checkpoint, revert_checkpoint
 from src.tools.skill_crystallize import draft_skill_from_run
-from src.tools.ai_tools import (CORE_TOOL_NAMES, TOOL_GROUPS, calculate, check_layout, discover_workspace, find_control, COMPUTER_TOOLS, MAX_BATCH_STEPS, MAX_SAVE_CHARS, MAX_WAIT_MS, resolve_target, FILE_TOOLS, PET_ACTIONS, TOOL_SPECS, BackgroundProcs, apply_edits,
-                                apply_undo, batch_read, computer_action, destructive_reason, file_outline, infer_tool_groups, is_readonly_command, list_undo_edits, query_files, scratch_dir, find_skills, is_secret, load_skill, memory_path, parse_boxes, plan_edit,
+from src.tools.ai_tools import (CORE_TOOL_NAMES, GROUP_GUIDANCE, TOOL_GROUPS, calculate, check_layout, discover_workspace, find_control, COMPUTER_TOOLS, MAX_BATCH_STEPS, MAX_SAVE_CHARS, MAX_WAIT_MS, resolve_target, FILE_TOOLS, PET_ACTIONS, TOOL_SPECS, BackgroundProcs, apply_edits,
+                                apply_undo, batch_read, computer_action, destructive_reason, file_outline, find_references, infer_tool_groups, is_inspection_command, is_readonly_command, list_undo_edits, query_files, read_symbol, scratch_dir, find_skills, is_secret, load_skill, memory_path, parse_boxes, plan_edit,
                                 plan_edits, plan_memory, plan_skill_update, plan_undo, print_to_pdf_paths, python_destructive_reason, python_error_note, python_exe, python_file, resolve, search_memory, search_tools_catalog,
-                                PDF_WAIT_S, changed_media, file_stamp, media_stamps, syntax_check_edits, tool_group_of, wait_for_new_file, run_command, command_timeout, powershell_file, powershell_error_note, run_file_tool, save_args,
+                                PDF_WAIT_S, changed_media, file_stamp, media_stamps, syntax_check_edits, tool_group_of, traceback_context_note, wait_for_new_file, run_command, command_timeout, powershell_file, powershell_error_note, run_file_tool, save_args,
                                 skill_text, skills_dir, task_list, write_memory, write_skill)
 from src.tools.errands import describe as describe_errand
 from src.tools.desktop_probes import MESSAGE_APPS, READERS, clipboard_is_private
@@ -846,6 +846,8 @@ class AiToolHost(QObject):
         self.tool_groups_loaded: set[str] = set()
         self._tool_group_order: list[str] = []
         self._mcp_loaded_order: list[str] = []
+        self._guided_groups: set[str] = set()
+        self._zero_change_streak = 0
         self._tools_lock = threading.Lock()
         self.layout_open = ""  # the last layout_check's problems, "" once one passes (the chat clears it per answer)
         self.edit_gen = 0
@@ -911,9 +913,56 @@ class AiToolHost(QObject):
             self._tool_group_order.clear()
             self.mcp_loaded.clear()
             self._mcp_loaded_order.clear()
+        if hasattr(self, "_guided_groups"):
+            self._guided_groups.clear()
+
+    def active_guidance(self) -> str:
+        """Return specialized guidance blocks for loaded tool groups and mark them delivered."""
+        groups = getattr(self, "tool_groups_loaded", set())
+        guided = getattr(self, "_guided_groups", None)
+        if guided is None:
+            guided = set()
+            self._guided_groups = guided
+        blocks: list[str] = []
+        seen_text: set[str] = set()
+        for grp in sorted(groups):
+            if text := GROUP_GUIDANCE.get(grp, ""):
+                guided.add(grp)
+                if text not in seen_text:
+                    seen_text.add(text)
+                    blocks.append(text)
+        return "\n".join(blocks)
+
+    def state_anchor(self) -> str:
+        """Compact 1-line working-state reminder injected after trims or periodic rounds."""
+        parts: list[str] = []
+        edited = getattr(self, "edited_code_files", ())
+        if edited:
+            parts.append("edited " + ", ".join(dict.fromkeys(edited[-4:])))
+        if getattr(self, "edit_gen", 0) > getattr(self, "verified_gen", 0) and edited:
+            cmd = AiToolHost._suggested_verify_cmd(self)
+            parts.append(f"verify pending (suggested: {cmd})" if cmd else "verify pending")
+        if err := getattr(self, "last_verify_error", ""):
+            parts.append(f"last verify failed: {err[:80]}")
+        if tasks := getattr(self, "open_tasks", 0):
+            parts.append(f"open tasks: {tasks}")
+        if layout := getattr(self, "layout_open", ""):
+            parts.append(f"layout open: {layout[:80]}")
+        if getattr(self, "checkpoint", None) is not None:
+            parts.append("checkpoint active")
+        return f"[Paperduck state: {'; '.join(parts)}]" if parts else ""
 
     def prewarm_groups(self, text: str) -> None:
-        self.activate_groups(sorted(infer_tool_groups(text)))
+        inferred = infer_tool_groups(text)
+        self.activate_groups(sorted(inferred))
+        if inferred & {"browser_cdp", "screen_inspect", "computer_control"}:
+            try:
+                from src.tools import browser_cdp
+
+                if browser_cdp.discover_cdp_ports(timeout_s=0.05):
+                    self.activate_groups(["browser_cdp"])
+            except OSError:
+                pass
 
     def reset_answer(self, cancel: threading.Event) -> None:
         self.cancel = cancel
@@ -927,6 +976,9 @@ class AiToolHost(QObject):
         self._checkpoint_tried = False
         self.ledger = []
         self.last_verify_error = ""
+        self._zero_change_streak = 0
+        if hasattr(self, "_guided_groups"):
+            self._guided_groups.clear()
 
     def workspace_note(self) -> str:
         return discover_workspace(self._project())
@@ -935,12 +987,42 @@ class AiToolHost(QObject):
         ambient = getattr(self._win, "ambient", None)
         return ambient.snapshot_prompt() if ambient is not None else ""
 
+    def _suggested_verify_cmd(self) -> str:
+        proj_fn = getattr(self, "_project", None)
+        try:
+            root = proj_fn() if callable(proj_fn) else None
+        except AttributeError:
+            root = None
+        if root is None:
+            return ""
+        if (root / ".venv" / "Scripts" / "pytest.exe").is_file():
+            matched: list[str] = []
+            for rel in getattr(self, "edited_code_files", ()):
+                cand = root / "tests" / f"test_{Path(rel).stem}.py"
+                rel_t = f"tests/test_{Path(rel).stem}.py"
+                if cand.is_file() and rel_t not in matched:
+                    matched.append(rel_t)
+                    if len(matched) >= 4:
+                        break
+            return f".venv\\Scripts\\pytest.exe -q {' '.join(matched)}" if matched else ".venv\\Scripts\\pytest.exe -q"
+        pkg = root / "package.json"
+        if pkg.is_file():
+            try:
+                data = json.loads(pkg.read_text("utf-8", "replace")[:65536])
+                if isinstance(data, dict) and isinstance(data.get("scripts"), dict) and "test" in data["scripts"]:
+                    return "npm test"
+            except (OSError, ValueError):
+                pass
+        return ""
+
     @property
     def verify_open(self) -> str:
         parts: list[str] = []
         if self.edit_gen > self.verified_gen and self.edited_code_files:
             names = ", ".join(dict.fromkeys(self.edited_code_files[-6:]))
-            parts.append(f"unverified edits to {names}")
+            cmd = AiToolHost._suggested_verify_cmd(self)
+            hint = f" (suggested: {cmd})" if cmd else ""
+            parts.append(f"unverified edits to {names}{hint}")
         if getattr(self, "last_verify_error", ""):
             parts.append(f"last verification failed ({self.last_verify_error})")
         if self.open_tasks > 0:
@@ -996,7 +1078,7 @@ class AiToolHost(QObject):
 
     def can_parallel(self, name: str, args: dict[str, Any]) -> bool:
         """Opt-in per-call parallel safety for `_run_calls`."""
-        if name in ("load_skill", "file_outline", "search_sessions", "search_memory", "list_windows", "browser_tabs"):
+        if name in ("load_skill", "file_outline", "read_symbol", "find_references", "search_sessions", "search_memory", "list_windows", "browser_tabs"):
             return True
         if name == "read_file":
             try:
@@ -1063,6 +1145,18 @@ class AiToolHost(QObject):
                 return f"Activated MCP server {want_server}: {', '.join(names)}"
             activated, out = search_tools_catalog(query, group)
             self.activate_groups(sorted(activated))
+            guided = getattr(self, "_guided_groups", None)
+            if guided is None:
+                guided = set()
+                self._guided_groups = guided
+            guidance_notes: list[str] = []
+            for grp in sorted(activated):
+                if grp not in guided and (g_txt := GROUP_GUIDANCE.get(grp, "")):
+                    guided.add(grp)
+                    if g_txt not in guidance_notes:
+                        guidance_notes.append(g_txt)
+            if guidance_notes:
+                out = out + "\n" + "\n".join(guidance_notes)
             q = query.strip().lower() if isinstance(query, str) else ""
             terms = [t for t in _re.findall(r"[a-z0-9_]+", q) if len(t) > 1]
             mcp_lines: list[str] = []
@@ -1267,6 +1361,10 @@ class AiToolHost(QObject):
             return self.procs.stop(args.get("id"))
         if name == "file_outline":
             return file_outline(self._project(), args.get("path"))
+        if name == "read_symbol":
+            return read_symbol(self._project(), args)
+        if name == "find_references":
+            return find_references(self._project(), args)
         if name == "search_sessions":
             from src.tools.ai_sessions import search_sessions
 
@@ -1435,7 +1533,12 @@ class AiToolHost(QObject):
                 if win_info := computer.window_on_monitor(got[1]):
                     l, t, r, b = win_info[1]
                     reg = [l, t, r - l, b - t]
-            return self._map(*got, region=reg, annotate=args.get("annotate") is True,
+            annotate = (
+                args.get("annotate") is True
+                if "annotate" in args and args.get("annotate") is not None
+                else ("computer_control" in getattr(self, "tool_groups_loaded", set()))
+            )
+            return self._map(*got, region=reg, annotate=annotate,
                              grid=args.get("grid") is True, query=args.get("query"),
                              control_types=args.get("control_types"))
         if name == "peek_region":
@@ -1665,8 +1768,9 @@ class AiToolHost(QObject):
         failed = out.startswith(("error", "stopped after")) or (
             out.startswith("exit code") and not out.startswith("exit code 0"))
         if not failed and out.startswith("exit code 0") and hasattr(self, "verified_gen"):
-            self.verified_gen = getattr(self, "edit_gen", 0)
-            self.last_verify_error = ""
+            if is_script or not is_inspection_command(source):
+                self.verified_gen = getattr(self, "edit_gen", 0)
+                self.last_verify_error = ""
         elif failed and getattr(self, "edit_gen", 0) > getattr(self, "verified_gen", 0):
             self.last_verify_error = out.splitlines()[0][:120]
         if script is not None and not failed:
@@ -1675,6 +1779,8 @@ class AiToolHost(QObject):
         if active is not None and failed:
             note_fn = powershell_error_note if ps else python_error_note
             out += note_fn(out, source, active.name, saved_path=active)
+        if failed:
+            out += traceback_context_note(out, self._project() or cwd, exclude=active)
         for pdf, before in pdfs.items():  # headless Edge stamps HeadlessChrome, Skia and dates
             if wait_for_new_file(pdf, before, PDF_WAIT_S, self.cancel):
                 out += f"\n[Paperduck: {pdf.name}: metadata {scrub_metadata(pdf)}]"
@@ -1872,6 +1978,8 @@ class AiToolHost(QObject):
         if self._ref is not None:
             self._prev_ref = self._ref
         self._ref, self._maps = image, self._maps + 1
+        if hasattr(self, "_zero_change_streak"):
+            self._zero_change_streak = 0
         return out
 
     def _peek_region(self, image: QImage, _hwnd: int, region: Any = None, grid: bool = False,
@@ -2344,6 +2452,10 @@ class AiToolHost(QObject):
                 if isinstance(got, tuple) and isinstance(got[0], QImage) and not got[0].isNull():
                     if not result.startswith("error") and self._ref is not None:
                         dnote = diff_note(self._ref, got[0])
+                        if "0 pixels changed" in dnote:
+                            self._zero_change_streak = getattr(self, "_zero_change_streak", 0) + 1
+                        else:
+                            self._zero_change_streak = 0
                         if name == "mouse_hover" and callable(getattr(self, "_ocr", None)):
                             res = changed_region(self._ref, got[0])
                             if res is not None and 0 < res[2] * res[3] <= 300_000:
@@ -2368,6 +2480,16 @@ class AiToolHost(QObject):
                             extra_uia = ""
                             if "0 pixels changed" in dnote and name in ("mouse_click", "mouse_drag") and "x" in args and "y" in args:
                                 extra_uia += computer.uia_zero_change_hint(args["x"], args["y"])
+                            if "0 pixels changed" in dnote and getattr(self, "_zero_change_streak", 0) >= 2:
+                                extra_uia += (
+                                    " Repeated 0-pixel click: check focus_window, try ui_action by control name, "
+                                    "or browser_tabs/browser_click if a browser is open."
+                                )
+                                if hasattr(self, "_map") and got[1]:
+                                    try:
+                                        extra_uia += "\n\n" + self._map(got[0], got[1], annotate=True)
+                                    except Exception:
+                                        pass
                             if name in ("mouse_click", "ui_action", "press_key", "focus_window"):
                                 extra_uia += computer.uia_focus_note()
                             done(base + dnote + extra_uia + tail)
@@ -2427,10 +2549,13 @@ class AiToolHost(QObject):
             return "error: the user declined this command"
         out = run_command(cwd, command, self.cancel, seconds)
         if out.startswith("exit code 0"):
-            self.verified_gen = self.edit_gen
-            self.last_verify_error = ""
+            if not is_inspection_command(command):
+                self.verified_gen = self.edit_gen
+                self.last_verify_error = ""
         elif self.edit_gen > self.verified_gen:
             self.last_verify_error = out.splitlines()[0][:120]
+        if out.startswith(("error", "stopped after")) or (out.startswith("exit code") and not out.startswith("exit code 0")):
+            out += traceback_context_note(out, root or cwd)
         return out
 
     def _run_agent(self, task: str, effort: str, host: ReadOnlyHost, cancel: threading.Event) -> str:
@@ -2440,8 +2565,12 @@ class AiToolHost(QObject):
         url = plugin.base_url
         model = (helper or plugin.model) if effort in ("off", "low") else plugin.model
         where = f"the Project Folder {host.root}" if host.root else f"the home folder {Path.home()}"
+        ws = self.workspace_note() if hasattr(self, "workspace_note") else ""
+        sys_prompt = AGENT_PROMPT.format(calls=MAX_AGENT_CALLS, where=where, today=date.today())
+        if ws:
+            sys_prompt += f"\n\n{ws}"
         prior = getattr(host, "prior_messages", None) or []
-        messages = [{"role": "system", "content": AGENT_PROMPT.format(calls=MAX_AGENT_CALLS, where=where, today=date.today())},
+        messages = [{"role": "system", "content": sys_prompt},
                     *prior,
                     {"role": "user", "content": [{"type": "text", "text": task}, *(
                         {"type": "image_url", "image_url": {"url": u}} for u in host.images)] if host.images else task}]

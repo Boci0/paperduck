@@ -15,8 +15,8 @@ from typing import Any
 
 from src.tools.ai_assist import THINKING_LEVELS, tool_note
 from src.tools.ai_tools import (FILE_TOOLS, TOOL_SPECS, Edit, _fn, batch_read, calculate, file_outline,
-                                is_secret, plan_edit, plan_edits, query_files, resolve, run_file_tool,
-                                scratch_dir, skills_dir)
+                                find_references, is_secret, plan_edit, plan_edits, query_files, read_symbol,
+                                resolve, run_file_tool, scratch_dir, skills_dir)
 
 # (root, {"path": ...}) -> (text for the model, picture data URL or ""); the UI host supplies it (see AiToolHost.see_image)
 ImageViewer = Callable[[Path | None, dict[str, Any]], tuple[str, str]]
@@ -28,7 +28,7 @@ REPORT_HEAD, REPORT_TAIL = 5500, 2400  # a cut report keeps both ends; with the 
 MAX_WAIT_S = 600.0
 MAX_AGENT_CALLS = 20  # tool calls per sub-agent (live: open questions use them all); after that each says "report now"
 READ_TOOLS = FILE_TOOLS | {"calculate"}  # plus view_image when the host can show pictures (ReadOnlyHost)
-EXPLORER_TOOLS = READ_TOOLS | {"file_outline", "batch_read", "query_files"}
+EXPLORER_TOOLS = READ_TOOLS | {"file_outline", "read_symbol", "find_references", "batch_read", "query_files"}
 AGENT_ROLES = ("explorer", "verifier", "worker")
 MAX_HISTORY_KEEP = 8
 # What the main answer may not do while its agents research: live, it redid their reading instead of waiting
@@ -139,6 +139,10 @@ class ReadOnlyHost:
             return calculate(args.get("expression"))
         if name == "file_outline" and self.role != "default":
             return file_outline(self.root, args.get("path"))
+        if name == "read_symbol" and self.role != "default":
+            return read_symbol(self.root, args)
+        if name == "find_references" and self.role != "default":
+            return find_references(self.root, args)
         if name == "batch_read" and self.role != "default":
             return batch_read(self.root, args)
         if name == "query_files" and self.role != "default":

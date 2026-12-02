@@ -37,13 +37,13 @@ sys.path.insert(0, str(ROOT))
 
 from src.tools.ai_assist import AiReply, ask, chat_messages, load_key  # noqa: E402
 from src.tools.ai_tools import (FILE_TOOLS, MAX_NOTE_CHARS, MEMORY_HEADER, TOOL_SPECS, apply_edits,  # noqa: E402
-                                calculate, contrast, load_skill,
-                                memory_path, plan_edit, plan_edits, plan_skill_update, read_memory, resolve,
-                                run_file_tool, skills_dir)
+                                calculate, contrast, find_references, load_skill,
+                                memory_path, plan_edit, plan_edits, plan_skill_update, read_memory, read_symbol,
+                                resolve, run_file_tool, skills_dir)
 
 TAG = "[harness] "
 MAX_LESSONS = 6
-BENCH_TOOLS = FILE_TOOLS | {"edit_file", "edit_files", "calculate"}
+BENCH_TOOLS = FILE_TOOLS | {"edit_file", "edit_files", "calculate", "read_symbol", "find_references"}
 
 
 class BenchHost:
@@ -63,6 +63,10 @@ class BenchHost:
             return f"error: there is no tool named {name}"
         if name == "calculate":
             return calculate(args.get("expression"))
+        if name == "read_symbol":
+            return read_symbol(self.root, args)
+        if name == "find_references":
+            return find_references(self.root, args)
         if self._outside(args):
             return "error: stay inside the Project Folder"
         if name in FILE_TOOLS:
@@ -309,6 +313,19 @@ TASKS += [
     Task("design_contrast", "The .btn text in theme.css is hard to read. Change only its text color so it meets "
          "WCAG AA (4.5:1) against the button background, staying close to the brand blue look.",
          {"theme.css": _THEME}, lambda r, _t: _contrast_ok(r)),
+    Task("symbol_inspect", "What does Invoice.tax_rate return in billing.py? Answer with just the number.",
+         {"billing.py": "class User:\n    def tax_rate(self):\n        return 0.05\n\n\nclass Invoice:\n    def tax_rate(self):\n        return 0.08\n"},
+         lambda _r, t: "" if "0.08" in t else f"answered {t[:80]!r}"),
+    Task("ref_rename", "Rename compute_tax to calculate_tax everywhere in this project. Leave other_tax alone.",
+         {"tax.py": "def compute_tax(x):\n    return x * 0.1\n\ndef other_tax(x):\n    return x * 0.2\n",
+          "cart.py": "from tax import compute_tax, other_tax\n\ntotal = compute_tax(10) + other_tax(5)\n",
+          "receipt.py": "from tax import compute_tax\n\nprint(compute_tax(20))\n"},
+         lambda r, _t: "compute_tax left behind" if "compute_tax" in _read(r, "tax.py") + _read(r, "cart.py") + _read(r, "receipt.py")
+         else "" if "calculate_tax" in _read(r, "cart.py") and "other_tax" in _read(r, "cart.py") else "missing calculate_tax"),
+    Task("line_prefix_edit", "In config.py, change MAX_RETRIES from 3 to 5 inside Defaults.",
+         {"config.py": "class Defaults:\n    TIMEOUT = 30\n    MAX_RETRIES = 3\n    LOG_LEVEL = 'INFO'\n"},
+         lambda r, _t: "" if "MAX_RETRIES = 5" in _read(r, "config.py") and "TIMEOUT = 30" in _read(r, "config.py")
+         else "config.py wrong: " + repr(_read(r, "config.py"))),
 ]
 
 

@@ -89,6 +89,11 @@ def _format_markdown_line(fact: MemoryFact) -> str:
     return f"- {prefix} {fact.content}" if prefix else f"- {fact.content}"
 
 
+_PROMPT_STOP = frozenset(
+    "the and for with this that from have what when where how check fix run test file code".split()
+)
+
+
 class MemoryStore:
     """SQLite FTS5-backed structured memory store synced with `memory.md`."""
 
@@ -369,6 +374,38 @@ class MemoryStore:
                 )
             return [self._row_to_fact(r) for r in rows]
 
+    def _recall_for_prompt(self, query: str, exclude_ids: set[int], limit: int = 3) -> list[MemoryFact]:
+        """Read-only BM25 recall of non-project omitted facts matching meaningful query tokens."""
+        tokens = [
+            t for t in _FTS_TOKEN.findall((query or "").lower())
+            if len(t) >= 3 and t not in _PROMPT_STOP
+        ]
+        if not tokens:
+            return []
+        fts_expr = " OR ".join(f'"{t}"*' for t in dict.fromkeys(tokens[:8]))
+        with self._connect() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT f.* FROM facts_fts
+                    JOIN facts f ON f.id = facts_fts.rowid
+                    WHERE facts_fts MATCH ? AND f.scope NOT LIKE 'project:%'
+                    ORDER BY bm25(facts_fts) ASC, f.confidence DESC, f.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (fts_expr, max(1, limit + len(exclude_ids))),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        out: list[MemoryFact] = []
+        for r in rows:
+            fact = self._row_to_fact(r)
+            if fact.id not in exclude_ids:
+                out.append(fact)
+                if len(out) >= limit:
+                    break
+        return out
+
     def prompt_block(self, scope_hint: str = "", max_chars: int = CORE_MEMORY_CHARS) -> str:
         facts = self.all_facts()
         if not facts:
@@ -390,6 +427,11 @@ class MemoryStore:
             [*core, *scoped],
             key=lambda f: (0 if f.source != "distilled" else 1, -f.use_count, -f.updated_at, f.id),
         )
+        if omitted > 0 and hint.strip():
+            recalled = self._recall_for_prompt(hint, {f.id for f in selected}, limit=3)
+            if recalled:
+                selected.extend(recalled)
+                omitted = max(0, omitted - len(recalled))
         if not selected and omitted:
             return f"Your memory has {omitted} scoped note(s); call search_memory to query them."
         cap = max_chars if omitted else MAX_MEMORY_CHARS
