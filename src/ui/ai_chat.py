@@ -73,6 +73,7 @@ from src.tools.ai_sessions import (
     new_id,
     save_session,
 )
+from src.tools.decision_model import route_turn
 from src.tools.errands import ERRAND_MARK, Errand
 from src.tools.login_vault import MAX_VALUE_CHARS
 from src.tools.errands import describe as describe_errand
@@ -582,18 +583,55 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                 last_txt = next((t.get("content", "") for t in reversed(sent) if t.get("role") == "user"), "")
                 if hasattr(host, "prewarm_groups"):
                     host.prewarm_groups(last_txt if isinstance(last_txt, str) else "")
+            proj = host._project() if hasattr(host, "_project") else None
+            last_user = next((t for t in reversed(sent) if t.get("role") == "user"), {})
+            last_msg = last_user.get("content", "")
+            last_txt = last_msg if isinstance(last_msg, str) else ""
+            run_model, run_thinking, route_note = model, thinking, ""
+            dmode = getattr(p, "decision_mode", "balanced")
+            if is_gemini(url) and dmode != "off" and key and last_txt.strip():
+                turn_count = sum(1 for t in sent if t.get("role") == "user")
+                has_imgs = bool(last_user.get("images"))
+                routed = route_turn(
+                    url,
+                    key,
+                    last_txt,
+                    model=model,
+                    thinking=thinking,
+                    helper_model=getattr(p, "helper_model", ""),
+                    turn_count=turn_count,
+                    mode=dmode,
+                    decision_model=getattr(p, "decision_model", "auto"),
+                    has_images=has_imgs,
+                    cancel=cancel,
+                )
+                run_model, run_thinking, route_note = routed.model, routed.thinking, routed.note
+                if routed.prewarm_groups and host is not None and hasattr(host, "activate_groups"):
+                    host.activate_groups(routed.prewarm_groups)
+                    if set(routed.prewarm_groups) & {"screen_inspect", "computer_control"}:
+                        try:
+                            from src.tools import browser_cdp
+
+                            if browser_cdp.discover_cdp_ports(timeout_s=0.05):
+                                host.activate_groups(["browser_cdp"])
+                        except OSError:
+                            pass
+                if route_note:
+                    note(f"Routed ({route_note})")
             # shortcut: Claude still gets earlier answers in note form (its turns are built in another shape)
             ws_note = host.workspace_note() if hasattr(host, "workspace_note") else ""
             amb_note = host.ambient_note() if hasattr(host, "ambient_note") else ""
             guide_note = host.active_guidance() if hasattr(host, "active_guidance") else ""
-            proj = host._project() if hasattr(host, "_project") else None
-            last_msg = next((t.get("content", "") for t in reversed(sent) if t.get("role") == "user"), "")
-            scope_hint = f"{proj.name if proj else ''} {last_msg if isinstance(last_msg, str) else ''}".strip()
+            scope_hint = f"{proj.name if proj else ''} {last_txt}".strip()
             extra_parts = [part for part in (REMOTE_SYSTEM_NOTE if self._remote_only else "", ws_note, amb_note, guide_note) if part]
-            reply = ask(url, key, model, chat_messages(sent, wire=not is_anthropic(url) and not is_gemini(url), extra_system="\n\n".join(extra_parts), memory_scope=scope_hint), thinking=thinking,
+            reply = ask(url, key, run_model, chat_messages(sent, wire=not is_anthropic(url) and not is_gemini(url), extra_system="\n\n".join(extra_parts), memory_scope=scope_hint), thinking=run_thinking,
                         screen_thinking=screen, host=host, progress=note,
                         steer=lambda: self._take_steer(cancel), cancel=cancel)
             reply.compacted, reply.summary, reply.archive = n, summary, saved[0]
+            if route_note:
+                reply.route_note = route_note
+            if run_thinking != thinking:
+                reply.routed_thinking = run_thinking
             return reply
 
         job.start(run)

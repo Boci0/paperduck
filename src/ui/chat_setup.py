@@ -19,6 +19,7 @@ from src.tools.ai_assist import (
     fit_thinking,
     is_anthropic,
     is_deepseek,
+    is_gemini,
     list_models,
     load_key,
     save_key,
@@ -27,6 +28,7 @@ from src.tools.ai_assist import (
     valid_model,
     validate_base_url,
 )
+from src.tools.decision_model import DECISION_MODES, DEFAULT_DECISION_MODEL, cached_decision_models, resolve_decision_model
 from src.ui.chat_widgets import _BUTTON_CSS, _FIELD_CSS, balance_note, friendly_error, model_label
 from src.ui.context_menu import style_menu
 from src.ui.theme import ACCENT_HEX, DANGER_HEX, TEXT_DIM_HEX, ui_font
@@ -334,13 +336,46 @@ class ChatSetupMixin:
                         "else is first checked by a reviewer call that sees only what you typed and the action, and "
                         "asks you when it does not plainly match your request. Stop cancels at any time.")
         auto.triggered.connect(lambda checked=False: self._pick(auto=checked))
+        if is_gemini(p.base_url):
+            dec_menu = style_menu(QMenu("Decision safeguard", menu))
+            menu.addMenu(dec_menu)
+            dec_menu.setToolTip(
+                "Uses Gemini's calibrated decision model (zero output tokens) to fast-review Auto mode actions "
+                "and step down thinking/model on trivial turns. Automatically upgrades when newer decision models arrive."
+            )
+            cur_mode = getattr(p, "decision_mode", "balanced")
+            mode_labels = {
+                "off": "Off",
+                "strict": "Strict (review + thinking only)",
+                "balanced": "Balanced (recommended)",
+                "autonomous": "Autonomous (wider fast-allow)",
+            }
+            for dm in DECISION_MODES:
+                act = dec_menu.addAction(mode_labels[dm])
+                act.setCheckable(True)
+                act.setChecked(dm == cur_mode)
+                act.triggered.connect(lambda _c=False, m=dm: self._pick(decision_mode=m))
+            dec_menu.addSeparator()
+            cur_dmod = getattr(p, "decision_model", "auto") or "auto"
+            discovered = cached_decision_models(p.base_url) or (DEFAULT_DECISION_MODEL,)
+            active_auto = resolve_decision_model(p.base_url, load_key(p.base_url) or "x", "auto")
+            auto_act = dec_menu.addAction(f"Model: Auto ({active_auto})")
+            auto_act.setCheckable(True)
+            auto_act.setChecked(cur_dmod == "auto")
+            auto_act.triggered.connect(lambda _c=False: self._pick(decision_model="auto"))
+            for dmid in discovered:
+                d_act = dec_menu.addAction(f"Model: {dmid}")
+                d_act.setCheckable(True)
+                d_act.setChecked(cur_dmod == dmid)
+                d_act.triggered.connect(lambda _c=False, mid=dmid: self._pick(decision_model=mid))
         menu.addSeparator()
         menu.addAction("Setup...").triggered.connect(lambda _c=False: self.show_setup())
         menu.exec(self._title.mapToGlobal(QPoint(0, self._title.height() + 2)))
         menu.deleteLater()
 
     def _pick(self, model: str | None = None, thinking: str | None = None, auto: bool | None = None,
-              screen_thinking: str | None = None, helper_model: str | None = None) -> None:
+              screen_thinking: str | None = None, helper_model: str | None = None,
+              decision_mode: str | None = None, decision_model: str | None = None) -> None:
         p = self._plugin
         if model is not None and valid_model(model):
             p.model = model
@@ -352,6 +387,10 @@ class ChatSetupMixin:
             p.screen_thinking = screen_thinking
         if helper_model == "" or (helper_model is not None and valid_model(helper_model)):
             p.helper_model = helper_model
+        if decision_mode in DECISION_MODES:
+            p.decision_mode = decision_mode
+        if decision_model == "auto" or (decision_model is not None and valid_model(decision_model)):
+            p.decision_model = decision_model
         self._refresh_title()
         self.remote_changed.emit()
 

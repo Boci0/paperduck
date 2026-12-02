@@ -28,7 +28,8 @@ from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QImage, QPainte
 from PyQt6.QtWidgets import QFileDialog
 
 from src.tools import computer, login_vault
-from src.tools.ai_assist import ask, fit_thinking, load_key, review_action, tool_note
+from src.tools.ai_assist import ask, fit_thinking, is_gemini, load_key, review_action, tool_note
+from src.tools.decision_model import review_action_decision
 from src.tools.ai_sessions import _clean as _clean_secrets
 from src.tools.agents import AGENT_PROMPT, AGENT_SPECS, MAX_AGENT_CALLS, Agents, ReadOnlyHost
 from src.tools.checkpoints import LedgerEntry, TaskCheckpoint, create_checkpoint, revert_checkpoint
@@ -2691,18 +2692,48 @@ class AiToolHost(QObject):
             self.outside and key in OUTSIDE_GUARDED) else {}
         if _host_auto_mode(self) and (extra or key not in AUTO_INSTANT | chat._allowed):  # allowed for this chat: no review
             # every action gets its own review: a cached yes would pass later clicks (Send, Buy) unseen
-            extra["review"] = fast_review if (fast_review is not None and not extra) else self._review(text)
+            if fast_review is not None and not extra:
+                extra["review"] = fast_review
+            else:
+                prev_danger = getattr(self, "_review_danger", False)
+                self._review_danger = bool(risk)
+                try:
+                    extra["review"] = self._review(text)
+                finally:
+                    self._review_danger = prev_danger
             if self.cancel.is_set():
                 return False
         ask = lambda done: chat.confirm(key, text, what, done, **extra)  # noqa: E731
         return self._waiting(ask) is True
 
     def _review(self, action: str) -> tuple[bool, str]:
-        """Auto mode's reviewer on this chat's provider and model (worker thread; Stop ends it)."""
+        """Auto mode's reviewer on this chat's provider and model (worker thread; Stop ends it).
+
+        On Gemini with a decision safeguard enabled, runs the 3-band calibrated Decisions API
+        check first (direct ALLOW / direct ASK / ESCALATE to the full reasoning reviewer).
+        """
         chat = _host_chat(self)
         p = chat._plugin
+        key = load_key(p.base_url)
+        dmode = getattr(p, "decision_mode", "balanced")
+        if is_gemini(p.base_url) and dmode != "off" and key:
+            dec = review_action_decision(
+                p.base_url,
+                key,
+                chat.user_requests(),
+                action,
+                mode=dmode,
+                decision_model=getattr(p, "decision_model", "auto"),
+                outside=bool(getattr(self, "outside", False)),
+                danger=bool(getattr(self, "_review_danger", False)),
+                cancel=self.cancel,
+            )
+            if dec.outcome == "allow":
+                return True, dec.reason
+            if dec.outcome == "ask":
+                return False, dec.reason
         model = getattr(p, "helper_model", "") or p.model
-        return review_action(p.base_url, load_key(p.base_url), model, chat.user_requests(), action, self.cancel)
+        return review_action(p.base_url, key, model, chat.user_requests(), action, self.cancel)
 
     def _waiting(self, ask: Callable[[Callable[[Any], None]], None]) -> Any:
         """An approval on the Qt thread: the pet waits with the user (`activity` "approval") until it is answered."""

@@ -281,6 +281,8 @@ class AiReply:
     wire: list[dict[str, Any]] = field(default_factory=list)
     screen_thinking_used: str = ""
     last_prompt_tokens: int = 0  # final round's prompt/input tokens (actual context occupancy, not multi-round sum)
+    route_note: str = ""  # optional decision-model routing note (e.g. "decision-1: thinking high->low")
+    routed_thinking: str = ""  # effective thinking level when stepped down by the decision router
 
 
 @dataclass
@@ -2898,6 +2900,9 @@ def list_models(base_url: str, key: str, timeout: float = TIMEOUT_S) -> list[Mod
         models.append(ModelInfo(model_id, name[:60] if isinstance(name, str) else "",
                                 ("image" in modalities) if isinstance(modalities, list) else None))
     if is_gemini(base_url):
+        from src.tools.decision_model import cache_discovered_models
+
+        cache_discovered_models(base_url, rows[:MAX_MODELS])
         models = _gemini_chat_models(models)
     return models if is_anthropic(base_url) else sorted(models, key=lambda m: m.id)  # Anthropic lists newest first
 
@@ -2969,6 +2974,8 @@ class AiAssistPlugin:
         self.auto = False  # auto mode: all chat confirmations in ai_chat answer themselves without asking
         self.screen_thinking = ""  # thinking once an answer drives the screen; "" keeps `thinking`
         self.helper_model = ""  # optional faster/cheaper model for review, compaction, and low-effort sub-agents
+        self.decision_mode = "balanced"  # Gemini Decisions API safeguard: off, strict, balanced, autonomous
+        self.decision_model = "auto"  # "auto" (newest createDecision model) or an explicit model ID
         self.asks = 0
         self.tokens = 0
         self._notice: tuple[str, str] | None = None
@@ -3102,7 +3109,8 @@ class AiAssistPlugin:
     def to_dict(self) -> dict[str, Any]:
         return {"provider": self.provider, "base_url": self.base_url, "model": self.model,
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
-                "helper_model": self.helper_model, "auto": self.auto}
+                "helper_model": self.helper_model, "auto": self.auto,
+                "decision_mode": self.decision_mode, "decision_model": self.decision_model}
 
     def load_dict(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -3128,3 +3136,9 @@ class AiAssistPlugin:
         hm = data.get("helper_model")
         if isinstance(hm, str) and (hm == "" or valid_model(hm)):
             self.helper_model = hm
+        dm = data.get("decision_mode")
+        if dm in ("off", "strict", "balanced", "autonomous"):
+            self.decision_mode = dm
+        dmod = data.get("decision_model")
+        if isinstance(dmod, str) and (dmod in ("", "auto", "off") or valid_model(dmod)):
+            self.decision_model = dmod or "auto"

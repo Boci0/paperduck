@@ -129,14 +129,17 @@ def reply_details(reply: AiReply, asked_model: str, thinking: str, name: str = "
     served = reply.model or asked_model
     parts = [(served if served == asked_model else f"{asked_model} > {served}")
              + (f" ({name})" if name and name != served else "")]
+    eff_thinking = getattr(reply, "routed_thinking", "") or thinking
     if reply.screen_thinking_used:
         parts.append(
-            f"thinking {thinking} > screen {reply.screen_thinking_used}"
-            if thinking != "off"
+            f"thinking {eff_thinking} > screen {reply.screen_thinking_used}"
+            if eff_thinking != "off"
             else f"screen thinking {reply.screen_thinking_used}"
         )
-    elif thinking != "off":
-        parts.append(f"thinking {thinking}")
+    elif eff_thinking != "off":
+        parts.append(f"thinking {eff_thinking}")
+    if getattr(reply, "route_note", ""):
+        parts.append(reply.route_note)
     if reply.total_tokens:
         cached = min(reply.cached_tokens, reply.prompt_tokens)
         split = [f"{reply.prompt_tokens:,} in"] + ([f"{cached * 100 // reply.prompt_tokens}% cached"] if cached else [])
