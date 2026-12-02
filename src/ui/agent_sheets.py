@@ -57,6 +57,7 @@ class AgentSheet(QWidget):
         self.status, self.calls, self.started, self.ended = "running", 0, time.monotonic(), 0.0
         self._press: QPoint | None = None
         self._moved = False
+        self._system_moving = False
         box = QVBoxLayout(self)
         box.setContentsMargins(14, 8, 14 + SHADOW, 12 + SHADOW)
         box.setSpacing(6)
@@ -154,11 +155,12 @@ class AgentSheet(QWidget):
 
     def moveEvent(self, event) -> None:  # type: ignore[override]
         super().moveEvent(event)
-        self._stack.sheet_moved(self)
+        if self._system_moving:
+            self._stack.sheet_moved(self)
 
     def mousePressEvent(self, event: QMouseEvent | None) -> None:
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._press, self._moved = event.globalPosition().toPoint(), False
+            self._press, self._moved, self._system_moving = event.globalPosition().toPoint(), False, False
             self.grabMouse()
             event.accept()
             return
@@ -177,6 +179,7 @@ class AgentSheet(QWidget):
                 self.releaseMouse()
                 self._press = None
                 if handle.startSystemMove():
+                    self._system_moving = True
                     event.accept()
                     return
                 self.grabMouse()

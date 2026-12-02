@@ -678,7 +678,7 @@ def test_ai_chat_drag_uses_system_move_and_updates_anchor(qapp: QApplication, mo
         assert chat._system_moving is True
         assert chat._drag_from is None
 
-        moved_to = start_pos + QPoint(80, 40)
+        moved_to = start_pos + QPoint(20, -20)
         chat.move(moved_to)
         qapp.processEvents()
         assert chat._anchor == chat.dropped_anchor()
