@@ -25,7 +25,8 @@ THEME_CHOICES = {"system": "Match Windows", "light": "Light", "dark": "Dark"}
 
 def saved_theme() -> str:
     try:
-        choice = THEME_FILE.read_text(encoding="utf-8").strip().lower()
+        # utf-8-sig: a BOM from Notepad or PowerShell would otherwise make the choice compare as "\ufeffdark"
+        choice = THEME_FILE.read_text(encoding="utf-8-sig").strip().lower()
     except OSError:
         return "system"
     return choice if choice in THEME_CHOICES else "system"

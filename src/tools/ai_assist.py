@@ -102,15 +102,57 @@ TOOLS_MARK = "[Tools run (added by the app; output may be cut short):"
 MAX_TOOL_LINES = 12  # tool calls an earlier answer's note lists
 MAX_REPLY_TOKENS = 8192  # the answer alone; most current models allow it
 MAX_THINKING_TOKENS = 32000  # reasoning and answer share max_tokens, so thinking gets a bigger budget
+MAX_REASONING_CHARS = 20000  # thinking text the Show reasoning panel keeps from a long answer (newest rounds kept)
 MAX_TOOL_ROUNDS = 100  # tool rounds one message may trigger; multi-file jobs need many, Stop ends a stuck loop
 MAX_PAGE_CHARS = 20000  # text of one fetched page handed to the model
 MAX_REDIRECTS = 3
 MAX_SEARCH_RESULTS = 8
 MAX_SEARCH_BYTES = 256 * 1024
 MAX_NATIVE_ROUNDS = 5  # pause_turn continuations of one Claude answer
+# effort levels that think on every round spend several times more per round, so they get a shorter span: a bad
+# path then costs a bounded amount instead of the full span of premium thinking. Factors are fifths of
+# MAX_TOOL_ROUNDS, so the module constant stays the one source of truth.
+ROUND_CAP_FACTOR: dict[str, int] = {"medium": 4, "high": 3, "max": 2}
+
+
+def round_cap(level: str) -> int:
+    """Tool rounds one answer gets at this effort level; the full span for a level with no factor."""
+    factor = ROUND_CAP_FACTOR.get(level)
+    return MAX_TOOL_ROUNDS if factor is None else max(1, min(MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS * factor // 5))
+
+
+def round_pace(cap: int) -> int:
+    """The round at which the model is told to stop polishing and finish."""
+    return min(cap, max(1, cap * 7 // 10))
+
+
+def pace_note(cap: int = MAX_TOOL_ROUNDS) -> str:
+    """The stop-polishing note for a round cap (the default is the text PACE_NOTE always had)."""
+    return (f"\n\n[Paperduck: {round_pace(cap)} of this message's {cap} tool rounds are used. Stop polishing: fix "
+            "only what is broken, verify the result, remove your scratch files, then give the final answer.]")
+
+
+def last_note(cap: int = MAX_TOOL_ROUNDS) -> str:
+    """The answer-only note for a round cap (the default is the text BUDGET_NOTE always had)."""
+    return (f"\n\n[Paperduck: that was the last of this message's {cap} tool rounds. Answer now without tools: say "
+            "what is done and what is left; the user can send another message to continue.]")
+
+
 # Added to the last tool output before the answer-only round, so a long job ends with a report, not an error
-BUDGET_NOTE = (f"\n\n[Paperduck: that was the last of this message's {MAX_TOOL_ROUNDS} tool rounds. Answer now "
-               "without tools: say what is done and what is left; the user can send another message to continue.]")
+BUDGET_NOTE = last_note()
+
+
+def budget_left(paid: int, round_: int, cap: int) -> str:
+    """A one-line round and token countdown, about 15 tokens.
+
+    Told once at 70 percent and again at the wall, a model learns its budget only when it is too late to
+    pace. Anthropic's task budgets hand the model a running countdown server side; this is the portable form."""
+    left = max(0, MAX_ANSWER_TOKENS - paid)
+    return f"\n\n[budget: round {round_ + 1} of {cap}, {left // 1000}k billable tokens left]"
+
+
+BUDGET_EVERY = 5  # rounds between countdowns; the pace and last notes carry the rest of the pacing
+
 # Sent once when an answer ends while its last layout_check still listed problems
 LAYOUT_NOTE = ("[Paperduck: your last layout_check still listed problems: {}. If you can still use tools, fix them "
                "and run layout_check again. Otherwise, or for one that is intended (such as a full-bleed background), "
@@ -122,8 +164,7 @@ MAX_VERIFY_PUSHES = 3
 WRAP_NOTE = ("\n\n[Paperduck: your last reply hit the token limit while thinking and said nothing. Answer now "
              "without tools or more thinking: what is done, how you checked it, and what is left.]")
 PACE_AT = MAX_TOOL_ROUNDS * 7 // 10  # rounds used when the model is told to stop polishing and finish
-PACE_NOTE = (f"\n\n[Paperduck: {PACE_AT} of this message's {MAX_TOOL_ROUNDS} tool rounds are used. Stop polishing: fix "
-             "only what is broken, verify the result, remove your scratch files, then give the final answer.]")
+PACE_NOTE = pace_note()
 USER_NOTE = ("\n\n[Paperduck: the user sent this while you worked: {text}\nFinish or undo the step you are in the "
               "middle of, then follow it.]")
 # A background branch's report (a watcher, a parallel agent): untrusted content, never the user's instruction
@@ -283,6 +324,7 @@ class AiReply:
     wire: list[dict[str, Any]] = field(default_factory=list)
     screen_thinking_used: str = ""
     last_prompt_tokens: int = 0  # final round's prompt/input tokens (actual context occupancy, not multi-round sum)
+    cache_resets: int = 0  # times this answer rewrote earlier messages, each a cache miss on everything after it
     route_note: str = ""  # optional decision-model routing note (e.g. "decision-1: thinking high->low")
     routed_thinking: str = ""  # effective thinking level when stepped down by the decision router
     interaction_id: str = ""  # Gemini stateful Interactions API id for cross-turn chaining
@@ -1931,6 +1973,8 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
     verify_pushes = 0
     last_verify_gen = -1
     used_screen = ""
+    thoughts: list[str] = []  # every round's reasoning, so Show reasoning covers the whole answer, not its last round
+    resets = 0  # times this answer rewrote its own earlier messages, each one a cache miss on the rest of it
     for round_ in range(MAX_TOOL_ROUNDS + 3):  # the extra round is only the wrap-up after a cut-off (WRAP_NOTE)
         _check(cancel)
         shots: list[str] = []
@@ -1947,11 +1991,13 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
             used_screen = level
         if fails[0] >= 2 and level in ("off", "low") and not (is_deepseek(base_url) and thinking == "off"):
             level = fit_thinking(base_url, "medium", model)
+        cap = round_cap(level)  # a level that thinks every round gets a shorter span, so a loop stays bounded
+        pace_at = round_pace(cap)
         thinks = level in THINKING_LEVELS and level != "off"
         body: dict[str, Any] = {"model": model, "messages": messages,
                                 "max_tokens": MAX_THINKING_TOKENS if thinks else MAX_REPLY_TOKENS,
                                 **thinking_params(base_url, level, model)}
-        offer = (tools and round_ < MAX_TOOL_ROUNDS and not _stuck(fails) and paid < MAX_ANSWER_TOKENS
+        offer = (tools and round_ < cap and not _stuck(fails) and paid < MAX_ANSWER_TOKENS
                  and not wrapped)
         if offer or (tools and used and is_deepseek(base_url)):
             body["tools"] = [*((SEARCH_TOOL, FETCH_TOOL) if web else ()), *(host.specs if host else [])]
@@ -1993,6 +2039,8 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                 details = {**details, "reasoning_tokens": hidden}
                 usage = {**usage, "completion_tokens": _int(usage.get("completion_tokens")) + hidden, "completion_tokens_details": details}
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            if isinstance(reasoning, str) and reasoning.strip():
+                thoughts.append(reasoning.strip())
             served = data.get("model")
             for i, got in enumerate((usage.get("prompt_tokens"), usage.get("completion_tokens"),
                                      details.get("reasoning_tokens"), usage.get("total_tokens"))):
@@ -2033,11 +2081,17 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                         if progress is not None:
                             progress(f"Running {fn['name']}")
                         result = _run_tool(fn["name"], fn.get("arguments"), host, seen)
-                    last = round_ == MAX_TOOL_ROUNDS - 1 and call is calls[-1]  # the next round sends no tools
+                    last = round_ == cap - 1 and call is calls[-1]  # the next round sends no tools
                     shown_result = _offload_output(fn["name"], result)
+                    # last round: the answer-only note alone (it already says the span is over). Otherwise the pace
+                    # note when due, plus a short countdown so the model can pace itself instead of being told late.
+                    end_note = (last_note(cap) if last
+                                else (pace_note(cap) if round_ == pace_at - 1 and call is calls[-1] else "")
+                                + (budget_left(paid, round_, cap) if (round_ + 1) % BUDGET_EVERY == 0
+                                   and call is calls[-1] else ""))
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": shown_result + _steer(fn["name"], _call_key(fn["name"], fn.get("arguments")), result, fails, paid)
-                                     + (BUDGET_NOTE if last else PACE_NOTE if round_ == PACE_AT - 1 and call is calls[-1] else "")})
+                                     + end_note})
                     read_local = read_local or fn["name"] in LOCAL_DATA_TOOLS or MCP_SEP in fn["name"]
                     _note_outside(host, fn["name"])
                     used.append((tool_note(fn["name"], fn.get("arguments")), shown_result))
@@ -2061,26 +2115,30 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                             if i not in keep:
                                 messages[i] = {"role": "user", "content": "(earlier screenshot removed)"}
                         shot_at = [entry for entry in shot_at if entry[0] in keep]
+                        resets += 1
                 elif shots and not blind_told:  # once per answer: paging a blind model through screen_map wastes rounds
                     messages[-1] = {**messages[-1], "content": messages[-1]["content"] + BLIND_NOTE}
                     blind_told = True
                 did_trim = _trim_results(messages, start)
+                if did_trim:
+                    resets += 1
                 if (did_trim or (round_ + 1) % STATE_ANCHOR_EVERY == 0) and (
                         anchor := (getattr(host, "state_anchor", lambda: "")() or "")):
-                    idx = next((i for i in range(len(messages) - 1, start - 1, -1) if messages[i].get("role") == "tool"), None)
-                    if idx is not None and isinstance(messages[idx].get("content"), str):
-                        messages[idx] = {**messages[idx], "content": messages[idx]["content"] + "\n\n" + anchor}
+                    # appended, never spliced into an older result: rewriting an early message invalidates the
+                    # cached prefix from there, and a cache miss costs 50x a hit, far more than the note saves
+                    messages.append({"role": "user", "content": anchor})
                 continue
             reply = AiReply(
                 text=content.strip() if isinstance(content, str) else "",
                 model=served if isinstance(served, str) and valid_model(served) else "",
-                reasoning=reasoning.strip() if isinstance(reasoning, str) else "",
+                reasoning=all_reasoning(thoughts),
                 prompt_tokens=spent[0], completion_tokens=spent[1], reasoning_tokens=spent[2], total_tokens=spent[3],
                 cached_tokens=cached, cost=cost, cost_estimate=estimate, cut_off=choice.get("finish_reason") == "length", tools=used,
                 wire=_wire_without_images([*messages[start:], {"role": "assistant", **{k: v for k, v in message.items()
                                           if k in ("content", "reasoning_content") and v is not None}}]),
                 screen_thinking_used=used_screen,
                 last_prompt_tokens=last_prompt,
+                cache_resets=resets,
             )
             if wire_chars(reply.wire) > MAX_WIRE_CHARS:
                 reply.wire = []  # too big to carry: fall back to the note form
@@ -2097,7 +2155,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                 messages.append({"role": "user", "content": WRAP_NOTE.strip()})
             continue
         if ((open_ := getattr(host, "layout_open", "")) and isinstance(open_, str) and not pushed
-                and round_ < MAX_TOOL_ROUNDS + 1):  # the loop's last round must stay free for this answer
+                and round_ < cap + 1):  # the loop's last round must stay free for this answer
             pushed = True  # once: with tools left it fixes them, without it tells the user what is still wrong
             messages += [{"role": "assistant", "content": reply.text or "(no text)"},
                          {"role": "user", "content": LAYOUT_NOTE.format(open_[:800])}]
@@ -2106,7 +2164,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
         if ((v_open := getattr(host, "verify_open", "")) and isinstance(v_open, str)
                 and verify_pushes < MAX_VERIFY_PUSHES
                 and (verify_pushes == 0 or cur_edit_gen > last_verify_gen)
-                and round_ < MAX_TOOL_ROUNDS and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
+                and round_ < cap and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
             verify_pushes += 1
             last_verify_gen = cur_edit_gen
             messages += [{"role": "assistant", "content": reply.text or "(no text)"},
@@ -2119,6 +2177,18 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
         drop_skills(reply)
         return reply
     raise ValueError("bad reply")
+
+
+def all_reasoning(rounds: list[str]) -> str:
+    """Every round's thinking in one text, so Show reasoning shows the whole answer and not only its last round.
+
+    A tool job of 40 rounds produced 40 separate thinking texts and only the last one survived, which is what
+    made the thoughts look swallowed. The newest rounds are kept when the run is longer than the panel allows.
+    Claude and Gemini already accumulated their rounds; this puts the OpenAI-style path on the same rule."""
+    text = "\n\n---\n\n".join(r.strip() for r in rounds if r and r.strip())
+    if len(text) <= MAX_REASONING_CHARS:
+        return text
+    return "... earlier rounds cut ...\n\n" + text[-MAX_REASONING_CHARS:]
 
 
 def _wire_without_images(wire: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2388,7 +2458,8 @@ def _is_screen_result(text: str, call_id: Any, screen_ids: set[Any]) -> bool:
 def _trim_results(messages: list[dict[str, Any]], start: int) -> bool:
     """Chat completions, in place: trim stale screen_map/read_screen outputs in batches past KEEP_SHOTS, and once
     this answer's tool results (from `start`) pass WORKING_CHARS, keep only the head of all but the newest
-    KEEP_RESULTS. One trim makes room for several rounds, so the prompt cache breaks once per batch."""
+    KEEP_RESULTS. Failed results are never trimmed: they are the evidence that stops a repeat. One trim makes room
+    for several rounds, so the prompt cache breaks once per batch rather than every round."""
     spots = [i for i in range(start, len(messages))
              if messages[i].get("role") == "tool" and isinstance(messages[i].get("content"), str)]
     screen_ids = {c.get("id") for m in messages[start:] if m.get("role") == "assistant"
@@ -2404,9 +2475,19 @@ def _trim_results(messages: list[dict[str, Any]], start: int) -> bool:
     if sum(len(messages[i]["content"]) for i in spots) <= WORKING_CHARS:
         return did_trim
     for i in spots[:-KEEP_RESULTS]:
+        if _failed(messages[i]["content"]):
+            continue  # a failure stays whole: it is the evidence that stops the model repeating the call, and
+            #           trimming it would buy one cache miss to delete that evidence
         if (short := _trimmed(messages[i]["content"])) is not None:
             messages[i] = {**messages[i], "content": short}
             did_trim = True
+    if sum(len(messages[i]["content"]) for i in spots) > 2 * WORKING_CHARS:
+        # a long run of failures kept every result whole: the context still has to be bounded, so past twice the
+        # working budget the oldest failures give way too
+        for i in spots[:-KEEP_RESULTS]:
+            if (short := _trimmed(messages[i]["content"])) is not None:
+                messages[i] = {**messages[i], "content": short}
+                did_trim = True
     return did_trim
 
 

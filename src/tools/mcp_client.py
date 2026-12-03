@@ -91,7 +91,8 @@ def safe_name(name: str) -> str:
 def load_config(path: Path = CONFIG_PATH) -> dict[str, dict[str, Any]]:
     """name -> {command, args, env} for each well-formed entry; a missing or broken file means no servers."""
     try:
-        servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers")
+        # utf-8-sig tolerates a byte order mark, which an editor or PowerShell may add to this hand-edited file
+        servers = json.loads(path.read_text(encoding="utf-8-sig")).get("mcpServers")
     except (OSError, ValueError, AttributeError):
         return {}
     out: dict[str, dict[str, Any]] = {}
@@ -558,7 +559,7 @@ def env_summary(env: dict[str, str]) -> str:
 def add_server(name: str, command: str, args: list[str], env: dict[str, str], path: Path = CONFIG_PATH) -> str:
     """Add one entry to mcp.json, keeping everything else; refuses to overwrite a server or a broken file."""
     try:
-        config = json.loads(ensure_config(path).read_text(encoding="utf-8"))
+        config = json.loads(ensure_config(path).read_text(encoding="utf-8-sig"))  # the user may have added a BOM
         servers = config.setdefault("mcpServers", {})
         if not isinstance(servers, dict):
             raise ValueError

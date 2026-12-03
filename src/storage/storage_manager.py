@@ -170,7 +170,9 @@ class StorageManager:
             return PetSaveData()
 
         try:
-            raw_text = self._state_path.read_text(encoding="utf-8")
+            # utf-8-sig, not utf-8: PowerShell's `Set-Content -Encoding utf8` and Notepad's "UTF-8 with BOM"
+            # both write a byte order mark, and json.loads rejects it, which used to throw away every setting
+            raw_text = self._state_path.read_text(encoding="utf-8-sig")
             payload = json.loads(raw_text)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             logger.warning(

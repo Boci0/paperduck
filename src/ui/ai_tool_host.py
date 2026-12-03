@@ -15,6 +15,7 @@ import ctypes
 import json
 import logging
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -39,8 +40,9 @@ from src.tools.ai_tools import (CORE_TOOL_NAMES, GROUP_GUIDANCE, TOOL_GROUPS, ca
                                 apply_undo, batch_read, computer_action, destructive_reason, file_outline, find_references, infer_tool_groups, is_inspection_command, is_readonly_command, list_undo_edits, query_files, read_symbol, scratch_dir, find_skills, is_secret, load_skill, memory_path, parse_boxes, plan_edit,
                                 plan_edits, plan_memory, plan_skill_update, plan_undo, print_to_pdf_paths, python_destructive_reason, python_error_note, python_exe, python_file, resolve, search_memory, search_tools_catalog,
                                 PDF_WAIT_S, changed_media, file_stamp, media_stamps, syntax_check_edits, tool_group_of, traceback_context_note, wait_for_new_file, run_command, command_timeout, powershell_file, powershell_error_note, run_file_tool, save_args,
-                                skill_text, skills_dir, task_list, write_memory, write_skill)
+                                skill_text, skills_dir, task_list, write_memory, write_skill, run_process, resolve_program)
 from src.tools.errands import describe as describe_errand
+from src.tools.archives import decoder_report, extract_archive, list_archive, plan_extract
 from src.tools.desktop_probes import MESSAGE_APPS, READERS, clipboard_is_private
 from src.tools.doc_preview import preview_document
 from src.tools.macros import parse_recipe
@@ -58,7 +60,7 @@ APPROVE_TIMEOUT_S = 300.0  # the user reads the MCP confirm, a diff or a command
 # instruction could use to act on the PC. MCP calls stay allowed (a browser server would ask on every click).
 # Apps whose window on screen shows content from outside the PC: a screen read with one visible arms the guard too
 OUTSIDE_APPS = READERS | MESSAGE_APPS
-OUTSIDE_GUARDED = frozenset({"run_command", "start_background", "computer", "edit_file", "edit_outside", "edit_scratch", "memory", "add_skill",
+OUTSIDE_GUARDED = frozenset({"run_command", "run_process", "extract_archive", "start_background", "computer", "edit_file", "edit_outside", "edit_scratch", "memory", "add_skill",
                              "update_skill", "add_mcp_server", "browser_cdp"})
 # Auto mode approves these at once (edits inside the Project Folder, memory notes) unless they look destructive or the
 # chat holds outside content; every other approval goes to the reviewer (`review_action`) first.
@@ -1330,6 +1332,12 @@ class AiToolHost(QObject):
             return f"task list shown ({sum(1 for _t, s in tasks if s == 'done')} of {len(tasks)} done)"
         if name in ("run_command", "run_powershell", "run_python"):
             return AiToolHost._run_exec(self, name, args)
+        if name == "run_process":
+            return self._run_process(args)
+        if name == "list_archive":
+            return self._list_archive(args)
+        if name == "extract_archive":
+            return self._extract_archive(args)
         if name == "start_background":
             command = args.get("command")
             if not isinstance(command, str) or not command.strip():
@@ -1797,6 +1805,104 @@ class AiToolHost(QObject):
             out += (f"\n[Paperduck: this made or changed {names}, which still carry metadata (author, creating app, "
                     "dates). Call clean_metadata on each one you hand to the user.]")
         return out
+
+    def _run_process(self, args: dict[str, Any]) -> str:
+        """run_process: one program with its own argument list, no shell, so nothing inside an argument can
+        split the line apart."""
+        cwd = self._project() or Path.home()
+        if isinstance(args.get("cwd"), str) and args["cwd"].strip():
+            try:
+                cwd = resolve(self._project(), args["cwd"])
+            except (OSError, ValueError):
+                return "error: bad cwd path"
+            if not cwd.is_dir():
+                return "error: cwd is not a folder"
+        exe = resolve_program(cwd, args.get("program"))
+        if exe is None:
+            return (f"error: no program named {str(args.get('program')).strip()!r} in {cwd} or on PATH. Give the "
+                    "full path of the .exe, or use run_command for a cmd.exe builtin.")
+        raw = args.get("args")
+        if raw is not None and not isinstance(raw, (list, tuple)):
+            return "error: args must be a list of strings, one per argument"
+        parts = [str(a) for a in raw] if raw else []
+        seconds = command_timeout(args.get("timeout_s"))
+        where = (str(cwd) if isinstance(args.get("cwd"), str) and args["cwd"].strip()
+                 else ("the Project Folder" if self._project() else f"your home folder ({cwd})"))
+        line = subprocess.list2cmdline([str(exe), *parts])
+        risk = destructive_reason(line)
+        fast_rev = ((True, "read-only command")
+                    if _host_auto_mode(self) and not risk and not self.outside
+                    and is_readonly_command(" ".join([exe.name, *parts])) else None)
+        allow_kw = {"fast_review": fast_rev} if fast_rev is not None else {}
+        if not self._allowed("run_command", f"The model wants to run this program in {where}{f' (up to {seconds:g} s)' if args.get('timeout_s') is not None else ''}. "
+                             f"Nothing goes through a shell, so the arguments arrive exactly as listed:\n\n{line}",
+                             "commands", risk, **allow_kw):
+            return "error: the user declined this command"
+        out = run_process(cwd, args.get("program"), parts, self.cancel, seconds)
+        failed = out.startswith(("error", "stopped after")) or (
+            out.startswith("exit code") and not out.startswith("exit code 0"))
+        if not failed and out.startswith("exit code 0") and hasattr(self, "verified_gen"):
+            if not is_inspection_command(line):
+                self.verified_gen = getattr(self, "edit_gen", 0)
+                self.last_verify_error = ""
+        elif failed and getattr(self, "edit_gen", 0) > getattr(self, "verified_gen", 0):
+            self.last_verify_error = out.splitlines()[0][:120]
+        return out
+
+    def _list_archive(self, args: dict[str, Any]) -> str:
+        """list_archive: a read, so no approval. It names the real format and the decoder that can read it."""
+        try:
+            path = resolve(self._project(), args.get("path"))
+        except (OSError, ValueError):
+            return "error: bad path"
+        if not path.is_file():
+            return f"error: no such file: {path}"
+        password = args.get("password") if isinstance(args.get("password"), str) else ""
+        out = list_archive(path, password)
+        return f"{out}\n(installed: {decoder_report()})" if out.startswith("error") else out
+
+    def _extract_archive(self, args: dict[str, Any]) -> str:
+        """extract_archive: the decoder is picked from what is installed, never guessed from the extension."""
+        try:
+            path = resolve(self._project(), args.get("path"))
+        except (OSError, ValueError):
+            return "error: bad path"
+        if not path.is_file():
+            return f"error: no such file: {path}"
+        dest_arg = args.get("dest")
+        try:
+            dest = (resolve(self._project(), dest_arg) if isinstance(dest_arg, str) and dest_arg.strip()
+                    else path.parent / path.stem)
+        except (OSError, ValueError):
+            return "error: bad dest path"
+        password = args.get("password") if isinstance(args.get("password"), str) else ""
+        busy = dest.is_dir() and next(dest.iterdir(), None) is not None
+        if args.get("background") is True:
+            plan = plan_extract(path, dest, password)
+            if isinstance(plan, str):
+                return plan
+            decoder, argv = plan
+            shown = " ".join(("-p***" if password and a.startswith("-p") else f'"{a}"' if " " in a else a)
+                             for a in argv)
+            if not self._allowed("extract_archive",
+                                 f"The model wants to extract this in the background, into {dest}, with "
+                                 f"{decoder.label}. It keeps running until you stop it"
+                                 f"{' and that folder already has files in it' if busy else ''}:\n\n{shown}",
+                                 "archive extraction"):
+                return "error: the user declined this extraction"
+            out = self.procs.start(path.parent, argv=argv)
+            if out.startswith("error"):
+                return out
+            self._on_gui(lambda done: done(_host_chat(self).watch_procs() or "ok"))
+            return (f"{decoder.label}: {out} (a big archive takes minutes; read_background shows progress, "
+                    f"and the files land in {dest})")
+        if not self._allowed("extract_archive",
+                             f"The model wants to extract {path.name} into {dest} with the best installed "
+                             f"decoder{' and the password it has' if password else ''}. It writes files there"
+                             f"{' and that folder already has files in it' if busy else ''}.",
+                             "archive extraction"):
+            return "error: the user declined this extraction"
+        return extract_archive(path, dest, password)
 
     def _errand(self, name: str, args: dict[str, Any]) -> str:
         """set_errand asks every time (it is an instruction that runs later, maybe while the user is away);

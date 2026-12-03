@@ -153,6 +153,10 @@ def reply_details(reply: AiReply, asked_model: str, thinking: str, name: str = "
         parts.append(f"${reply.cost:.4f}")
     elif reply.cost_estimate:
         parts.append(f"~${reply.cost_estimate:.4f}")
+    if getattr(reply, "cache_resets", 0):
+        # each reset is a cache miss on everything after it, so this is the number to keep at zero
+        resets = reply.cache_resets
+        parts.append(f"{resets} cache reset{'s' if resets != 1 else ''}")
     if reply.cut_off:
         parts.append("cut off at the limit")
     return "  -  ".join(parts)

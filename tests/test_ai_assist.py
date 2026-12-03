@@ -2033,3 +2033,15 @@ def test_gemini_native_stream_and_tool_loop_preserves_thought_signatures(monkeyp
     assert trimmed is not None and trimmed[1] == {"type": "thought", "signature": "sig_keep"}
     assert trimmed[3]["result"].endswith(ai_assist.TRIMMED) and trimmed[5]["result"].endswith(ai_assist.TRIMMED)
     assert trimmed[9]["result"] == big_map
+
+
+def test_all_reasoning_keeps_every_round_in_order() -> None:
+    assert ai_assist.all_reasoning(["first", "  ", "second"]) == "first\n\n---\n\nsecond"
+    assert ai_assist.all_reasoning([]) == ""
+
+
+def test_all_reasoning_keeps_the_newest_rounds_when_the_run_is_long() -> None:
+    out = ai_assist.all_reasoning(["old" * 10000, "new" * 10000])
+    assert out.startswith("... earlier rounds cut ...")
+    assert out.endswith("new")
+    assert len(out) <= ai_assist.MAX_REASONING_CHARS + len("... earlier rounds cut ...\n\n")

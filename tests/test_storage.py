@@ -118,3 +118,22 @@ class TestStorageManager:
         assert loaded.stats.experience == 50
         leftover_temps = list(tmp_path.glob("*.tmp"))
         assert leftover_temps == []
+
+
+def test_a_byte_order_mark_does_not_throw_away_the_settings(tmp_path: Path) -> None:
+    """PowerShell's Set-Content -Encoding utf8 and Notepad both write a BOM, and json.loads rejects it.
+
+    Live bug: a BOM in ~/.paperduck/state.json made the app log "Corrupt state file", rename it to
+    state.json.corrupt and start from defaults, losing window position, hotkeys and macros.
+    """
+    from src.storage.storage_manager import PetSaveData  # noqa: F401  (documents what a real file holds)
+
+    state_file = tmp_path / "state.json"
+    payload = {"version": 2, "state": "idle", "tools": {},
+               "window": {"x": 300, "y": 200, "always_on_top": False, "auto_wander": False}}
+    state_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+
+    loaded = StorageManager(state_file).load()
+    assert loaded.position == (300, 200)
+    assert loaded.always_on_top is False and loaded.auto_wander is False
+    assert not state_file.with_suffix(".json.corrupt").exists()

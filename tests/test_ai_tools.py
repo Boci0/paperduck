@@ -553,8 +553,9 @@ def test_both_loops_end_with_an_answer_when_the_tool_budget_runs_out(monkeypatch
     reply = ai_assist._post("https://api.example/v1", "k", "m", [{"role": "user", "content": "big job"}], "off", 5,
                             True, host)
     assert reply.text == "Done so far: 3 files." and len(host.calls) == 3 and "tools" not in sent[3]
-    assert sent[3]["messages"][-1]["content"] == "ok" + ai_assist.BUDGET_NOTE
-    assert sent[2]["messages"][-1]["content"] == "ok"
+    # the notes name the span actually in force (3 here), not the 100 the constant was built with
+    assert sent[3]["messages"][-1]["content"] == "ok" + ai_assist.last_note(3)
+    assert sent[2]["messages"][-1]["content"] == "ok" + ai_assist.pace_note(3)
 
     def deepseek(body):  # DeepSeek keeps the tool list (cached prefix) and gets tool_choice none instead
         if body.get("tool_choice") == "none":

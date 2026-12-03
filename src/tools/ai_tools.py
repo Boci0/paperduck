@@ -395,6 +395,18 @@ TOOL_SPECS: list[dict[str, Any]] = [
          "cwd": _PATH,
          "timeout_s": {"type": "integer", "description": f"Seconds to allow, default {COMMAND_TIMEOUT_S}, most "
                        f"{MAX_COMMAND_TIMEOUT_S}. Shown to the user with the command."}}, ("command",)),
+    _fn("run_process", f"Run one program with its own argument list and no shell, and get its exit code and "
+        f"output. Use this instead of run_command whenever you know the program's name (unrar, 7z, adb, ffmpeg, "
+        f"git, python): nothing goes through a shell, so a path with spaces, quotes, $, &, | or Chinese "
+        f"characters reaches the program exactly as written and cannot break the line apart. 'program' is a name "
+        f"on PATH or a full path; 'args' is one string per argument. The user allows each run first; stopped after "
+        f"{COMMAND_TIMEOUT_S} s, like run_command.",
+        {"program": {"type": "string", "description": "e.g. unrar, 7z, adb, ffmpeg, or C:\\Tools\\x.exe"},
+         "args": {"type": "array", "items": {"type": "string"},
+                  "description": "One entry per argument, no quoting needed: [\"x\", \"-o+\", \"C:\\\\My Files\\\\a.rar\"]"},
+         "cwd": _PATH,
+         "timeout_s": {"type": "integer", "description": f"Seconds to allow, default {COMMAND_TIMEOUT_S}, most "
+                       f"{MAX_COMMAND_TIMEOUT_S}."}}, ("program",)),
     _fn("run_powershell", f"Run a PowerShell script (Windows PowerShell 5.1) in the Project Folder or the user's home "
         f"folder and get its exit code and output. Prefer this over run_command whenever the work is more than one "
         f"simple command: the script is saved to a file and run with -File, so quotes, $variables, pipes and "
@@ -417,6 +429,24 @@ TOOL_SPECS: list[dict[str, Any]] = [
          "cwd": _PATH,
          "timeout_s": {"type": "integer", "description": f"Seconds to allow, default {COMMAND_TIMEOUT_S}, most "
                        f"{MAX_COMMAND_TIMEOUT_S}."}}, ()),
+    _fn("list_archive", "Look inside an archive before touching it: names what the file really is by its first "
+        "bytes (RAR5, RAR4, ZIP, 7-Zip) and which installed decoder can read it, then shows the entry count and the "
+        "first names. A read, so it needs no approval. When no installed decoder can read it, it says exactly that "
+        "and names what to install; that is not the same as a corrupt file, so never call an archive corrupt, or "
+        "blame its upload, on the strength of one failed tool.",
+        {"path": _PATH,
+         "password": {"type": "string", "description": "Only when the archive needs one just to list it"}},
+        ("path",)),
+    _fn("extract_archive", "Extract an archive into a folder with the best installed decoder (UnRAR and WinRAR "
+        "before 7-Zip for RAR) and report how many files and how much data landed there, so the claim comes with "
+        "fresh evidence. Takes a password. For a big archive (a few GB or more) set background true: it starts at "
+        "once, returns an id, and read_background shows progress, so nothing times out. The user allows each "
+        "extraction first.",
+        {"path": _PATH,
+         "dest": {"type": "string", "description": "Folder to extract into; defaults to a folder named after the archive"},
+         "password": {"type": "string", "description": "Archive password when it has one"},
+         "background": {"type": "boolean", "description": "Start it in the background and return at once"}},
+        ("path",)),
     _fn("start_background", f"Start a long-running cmd.exe command (dev server, watcher, long test run) in the Project "
         f"Folder and return at once with its id. At most {MAX_BACKGROUND} run at a time. The user allows each "
         f"command first and can stop it in the chat. Read its output with read_background.",
@@ -515,7 +545,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
 CORE_TOOL_NAMES = frozenset({
     "list_files", "read_file", "file_outline", "read_symbol", "find_references", "batch_read", "query_files",
     "find_files", "search_text", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command",
-    "run_powershell", "run_python", "plan_tasks", "calculate", "find_skill", "load_skill", "search_tools",
+    "run_powershell", "run_python", "run_process", "list_archive", "extract_archive", "plan_tasks", "calculate",
+    "find_skill", "load_skill", "search_tools",
 })
 TOOL_GROUPS: dict[str, frozenset[str]] = {
     "screen_inspect": frozenset({"read_screen", "screen_map", "list_windows", "view_image"}),
@@ -575,7 +606,7 @@ GROUP_GUIDANCE: dict[str, str] = {
 # the user allows each call in the chat (or all of them for a chat)
 COMPUTER_TOOLS = {"mouse_click", "mouse_hover", "mouse_drag", "mouse_path", "type_text", "paste_text", "press_key", "scroll", "focus_window", "ui_action"}  # computer_batch runs these as its steps
 SCREEN_TOOLS = COMPUTER_TOOLS | {"screen_map", "peek_region", "sample_colors", "computer_batch", "layout_check", "wait_for_ui"}  # an answer using these gets screen_thinking
-APPROVED_TOOLS = COMPUTER_TOOLS | {"computer_batch", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command", "run_powershell", "run_python", "start_background", "send_background_input", "add_mcp_server", "add_skill", "update_skill", "crystallize_skill", "remember", "forget", "set_errand", "browser_navigate", "browser_click", "browser_type", "browser_eval"}
+APPROVED_TOOLS = COMPUTER_TOOLS | {"computer_batch", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command", "run_powershell", "run_python", "run_process", "extract_archive", "start_background", "send_background_input", "add_mcp_server", "add_skill", "update_skill", "crystallize_skill", "remember", "forget", "set_errand", "browser_navigate", "browser_click", "browser_type", "browser_eval"}
 FILE_TOOLS = {"list_files", "read_file", "find_files", "search_text"}
 
 
@@ -2602,6 +2633,45 @@ def command_timeout(value: Any) -> float:
     return float(min(max(value, 10), MAX_COMMAND_TIMEOUT_S))
 
 
+def _spawn(cwd: Path, target: str | list[str], timeout: float, cancel: threading.Event | None,
+           *, shell: bool) -> tuple[str, str, int | None]:
+    """State line, cleaned output and exit code (None when it was stopped) of one run.
+
+    The state line starts with "error:" when the program could not start or the user stopped it. The whole
+    process tree dies after `timeout` seconds or once `cancel` is set."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    # Output goes to a file, not a pipe: an app started with `start` inherits a pipe and would hold
+    # communicate() open until it quits (the chat stalled that long); a file lets the shell's exit end the call.
+    with tempfile.TemporaryFile() as sink:
+        try:
+            proc = subprocess.Popen(target, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink,
+                                    stderr=subprocess.STDOUT, creationflags=flags)
+        except OSError as exc:
+            return f"error: could not start ({exc.strerror or 'failed'})", "", None
+        end = time.monotonic() + timeout
+        while proc.poll() is None and time.monotonic() < end and not (cancel is not None and cancel.is_set()):
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+        stopped = proc.poll() is None
+        if stopped:
+            _kill_tree(proc.pid)
+            proc.wait()
+            if cancel is not None and cancel.is_set():
+                return "error: stopped by the user", "", None
+            head = f"stopped after {timeout:g} s"
+        else:
+            head = f"exit code {proc.returncode}"
+        sink.seek(0)
+        raw = sink.read()
+    out = clean_output(console_text(raw)).strip()
+    if len(out) > MAX_COMMAND_CHARS:  # the end usually holds the verdict (test summary, error)
+        half = MAX_COMMAND_CHARS // 2
+        out = f"{out[:half]}\n... {len(out) - MAX_COMMAND_CHARS} characters cut ...\n{out[-half:]}"
+    return head, out, (None if stopped else proc.returncode)
+
+
 def run_command(root: Path | None, command: Any, cancel: threading.Event | None = None,
                 timeout: float | None = None) -> str:
     """Exit code and output of an allowed cmd.exe command in `root` (the Project Folder, or the host's fallback
@@ -2614,47 +2684,70 @@ def run_command(root: Path | None, command: Any, cancel: threading.Event | None 
         return f"error: {exc}"
     if not isinstance(command, str) or not command.strip():
         return "error: give a command"
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    # Output goes to a file, not a pipe: an app started with `start` inherits a pipe and would hold
-    # communicate() open until it quits (the chat stalled that long); a file lets the shell's exit end the call.
-    with tempfile.TemporaryFile() as sink:
-        try:
-            proc = subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink,
-                                    stderr=subprocess.STDOUT, creationflags=flags)
-        except OSError as exc:
-            return f"error: could not start ({exc.strerror or 'failed'})"
-        end = time.monotonic() + timeout
-        while proc.poll() is None and time.monotonic() < end and not (cancel is not None and cancel.is_set()):
-            try:
-                proc.wait(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                pass
-        if proc.poll() is not None:
-            head = f"exit code {proc.returncode}"
-            if proc.returncode and _probe_chain(command):
-                head += f" {CHAIN_NOTE}"
-        else:
-            _kill_tree(proc.pid)
-            proc.wait()
-            if cancel is not None and cancel.is_set():
-                return "error: stopped by the user"
-            head = f"stopped after {timeout:g} s"
-            if timeout < MAX_COMMAND_TIMEOUT_S:
-                head += (" (still running, so it may just be slow: run it again with a larger timeout_s up to "
-                         f"{MAX_COMMAND_TIMEOUT_S}, or with start_background and check read_background)")
-            if re.search(r"GetActiveObject|Application|Word|Excel|PowerPoint", command, re.I):
-                head += " (an Office app is probably waiting on an open dialog: read_screen, press esc, retry)"
-        sink.seek(0)
-        raw = sink.read()
-    out = clean_output(console_text(raw)).strip()
-    if len(out) > MAX_COMMAND_CHARS:  # the end usually holds the verdict (test summary, error)
-        half = MAX_COMMAND_CHARS // 2
-        out = f"{out[:half]}\n... {len(out) - MAX_COMMAND_CHARS} characters cut ...\n{out[-half:]}"
-    if re.match(r"\s*start\b", command, re.I) and proc.returncode == 0:  # exit 0 only says the shell handed it off
+    head, out, code = _spawn(cwd, command, timeout, cancel, shell=True)
+    if head.startswith("error"):
+        return head
+    if code is None:  # stopped after the timeout, so say how to give it longer
+        if timeout < MAX_COMMAND_TIMEOUT_S:
+            head += (" (still running, so it may just be slow: run it again with a larger timeout_s up to "
+                     f"{MAX_COMMAND_TIMEOUT_S}, or with start_background and check read_background)")
+        if re.search(r"GetActiveObject|Application|Word|Excel|PowerPoint", command, re.I):
+            head += " (an Office app is probably waiting on an open dialog: read_screen, press esc, retry)"
+    elif code and _probe_chain(command):
+        head += f" {CHAIN_NOTE}"
+    if re.match(r"\s*start\b", command, re.I) and code == 0:  # exit 0 only says the shell handed it off
         out += "\n(launched; the app may still show an error dialog, so check with read_screen)"
     if CHAIN_NOTE in head and (not out or _ERROR_LINE.search(out.splitlines()[-1])):
         head = head.replace(f" {CHAIN_NOTE}", "")  # nothing useful came back, or it ended on an error: a real failure
-    hint = shell_hint(command, out) if proc.returncode else ""
+    hint = shell_hint(command, out) if code else ""
+    return f"{head}\n{out or '(no output)'}" + (f"\nhint: {hint}" if hint else "")
+
+
+def resolve_program(cwd: Path, program: Any) -> Path | None:
+    """The exe `program` names: a path taken as given (or relative to `cwd`), else a name looked up on PATH
+    and then in `cwd`."""
+    if not isinstance(program, str) or not program.strip():
+        return None
+    name = program.strip().strip('"')
+    if os.sep in name or "/" in name or (os.altsep and os.altsep in name):
+        path = Path(name)
+        path = path if path.is_absolute() else cwd / path
+        return path if path.is_file() else None
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    local = cwd / name
+    return local if local.is_file() else None
+
+
+def run_process(root: Path | None, program: Any, argv: Any, cancel: threading.Event | None = None,
+                timeout: float | None = None) -> str:
+    """Exit code and output of one program run with its own argument list and no shell.
+
+    Nothing is re-parsed: quotes, `$`, `&`, `|` and non-ASCII characters inside an argument reach the program
+    as written, which is the whole point next to `run_command`'s cmd.exe line."""
+    timeout = timeout or COMMAND_TIMEOUT_S
+    try:
+        cwd = resolve(root, "")
+    except ValueError as exc:
+        return f"error: {exc}"
+    exe = resolve_program(cwd, program)
+    if exe is None:
+        return (f"error: no program named {str(program).strip()!r} in {cwd} or on PATH. Give the full path of "
+                "the .exe, or use run_command when it is a cmd.exe builtin instead of a program.")
+    if isinstance(argv, (list, tuple)):
+        args = [str(a) for a in argv]
+    elif argv is None:
+        args = []
+    else:
+        return "error: args must be a list of strings, one per argument"
+    head, out, code = _spawn(cwd, [str(exe), *args], timeout, cancel, shell=False)
+    if head.startswith("error"):
+        return head
+    if code is None and timeout < MAX_COMMAND_TIMEOUT_S:
+        head += (" (still running, so it may just be slow: run it again with a larger timeout_s up to "
+                 f"{MAX_COMMAND_TIMEOUT_S}, or with start_background and check read_background)")
+    hint = shell_hint(" ".join([exe.name, *args]), out) if code else ""
     return f"{head}\n{out or '(no output)'}" + (f"\nhint: {hint}" if hint else "")
 
 
@@ -2866,9 +2959,18 @@ class BackgroundProcs:
         self._lock = threading.Lock()
         self._count = 0
 
-    def start(self, cwd: Path, command: Any) -> str:
-        if not isinstance(command, str) or not command.strip():
-            return "error: give a command"
+    def start(self, cwd: Path, command: Any = None, *, argv: list[str] | None = None) -> str:
+        """Start `command` through cmd.exe, or `argv` as one program with no shell, and return its id."""
+        target: str | list[str]
+        label: str
+        if argv is not None:
+            if not argv:
+                return "error: give a program"
+            target, label = [str(a) for a in argv], subprocess.list2cmdline([str(a) for a in argv])
+        else:
+            if not isinstance(command, str) or not command.strip():
+                return "error: give a command"
+            target, label = command, command.strip()
         with self._lock:
             if sum(p.running for p in self._procs.values()) >= MAX_BACKGROUND:
                 return f"error: {MAX_BACKGROUND} background processes are already running; stop one first"
@@ -2878,8 +2980,8 @@ class BackgroundProcs:
             if os.name == "nt":
                 flags |= 0x4  # CREATE_SUSPENDED: joins its job before it can start anything
             try:
-                proc = subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, creationflags=flags)
+                proc = subprocess.Popen(target, shell=argv is None, cwd=cwd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
             except OSError as exc:
                 return f"error: could not start ({exc.strerror or 'failed'})"
             job = _kill_on_close_job(proc.pid)
@@ -2890,7 +2992,7 @@ class BackgroundProcs:
                 return "error: could not start (resume failed)"
             self._count += 1
             name = f"bg{self._count}"
-            self._procs[name] = _Background(name, command.strip(), proc, job)
+            self._procs[name] = _Background(name, label, proc, job)
         return f"started {name}; read its output with read_background"
 
     def read(self, name: Any) -> str:
