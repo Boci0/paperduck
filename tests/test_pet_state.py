@@ -96,7 +96,7 @@ class TestMultiToolEngine:
     def test_default_registry_contains_ai_project_errands(self) -> None:
         sm = PetStateMachine()
         ids = [p.tool_id for p in sm.registry.plugins]
-        assert ids == ["ai", "project", "errands"]
+        assert ids == ["ai", "project", "deadlines", "growth", "errands"]
         assert sm.active_tool_id == "ai"
 
     def test_cycle_tool_and_custom_plugin_registration(self) -> None:

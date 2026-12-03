@@ -11,6 +11,7 @@ PINNABLE_ACTIONS: tuple[tuple[str, str], ...] = (
     ("Snip Region -> OCR", "snip:text"),
     ("Pick Screen Color", "snip:color"),
     ("Open Project in VS Code", "project:code"),
+    ("Add Deadline", "deadlines:add"),
     ("Toggle Phone Bridge", "remote:toggle"),
     ("Hide / Show Pet", "pet:toggle_hidden"),
 )
@@ -21,6 +22,8 @@ HIDEABLE_SECTIONS: tuple[str, ...] = (
     "Macros",
     "Recent Files",
     "Project",
+    "Deadlines",
+    "Dev Growth",
     "Errands",
     "Phone Control",
 )

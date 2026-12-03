@@ -249,6 +249,12 @@ SYSTEM_PROMPT = (
     "then verify with run_command/run_powershell/run_python (tests, build, or a quick run) and fix what fails. "
     "For multi-line Windows automation use run_powershell or run_python (prefer editing a kept script path on failure); servers and watchers use start_background. "
     "Never say done without verification evidence; a read is its own evidence. Keep a short checklist current with plan_tasks for multi-step jobs.\n\n"
+    "Engineering Practice:\n"
+    "When explaining code, name its time and space complexity. Before fixing a failure, reproduce it and read the real "
+    "error, not the last line. After a code change, run the project's tests with run_tests (narrow target first, then "
+    "the suite) and add a test for the case that broke; never claim tests pass unless the runner just said so. Report "
+    "the cause, the smallest fix and the evidence. For algorithm work, state the invariant and trace one example. Load "
+    "the debugging, code-review or dsa-coach skill when the job matches.\n\n"
     "Sub-agents, Errands & Memory:\n"
     "For quick lookups across a few files, use parallel batch_read/search_text/read_file in this chat. "
     "Use spawn_agent (explorer, verifier, or worker with disjoint allowed_paths) + wait_agents for large multi-module investigations, isolated test runs, or parallel disjoint edits. "
@@ -3334,6 +3340,8 @@ class AiAssistPlugin:
         self.auto = data.get("auto") is True
         self.plan = data.get("plan") is True
         self.yolo = data.get("yolo") is True
+        if self.yolo:
+            self.auto = False  # YOLO outranks Auto; an old file could hold both, and two check marks were a lie
         self.screen_thinking = data.get("screen_thinking") if data.get("screen_thinking") in THINKING_LEVELS else ""
         hm = data.get("helper_model")
         if isinstance(hm, str) and (hm == "" or valid_model(hm)):

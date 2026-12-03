@@ -75,6 +75,56 @@ def test_yolo_without_the_flag_still_asks() -> None:
         answer(None)
 
 
+def test_auto_and_yolo_are_one_choice() -> None:
+    both = ai_assist.AiAssistPlugin()
+    both.load_dict({"auto": True, "yolo": True})
+    assert both.yolo is True and both.auto is False  # YOLO outranks Auto, so the saved pair cannot draw two checks
+
+    chat = _chat(yolo=True)
+    chat._pick(auto=True)
+    assert chat._plugin.auto is True and chat._plugin.yolo is False
+    chat._pick(yolo=True)
+    assert chat._plugin.yolo is True and chat._plugin.auto is False
+    chat._pick(auto=False, yolo=False)
+    assert chat._plugin.auto is False and chat._plugin.yolo is False
+
+
+def test_the_menu_draws_one_model_and_one_approvals_check() -> None:
+    chat = _chat(yolo=True)
+    chat._plugin.model = "deepseek-flash"
+    menu = chat._build_model_menu([
+        ai_assist.ModelInfo(id="deepseek-flash", name="DeepSeek-V4.1-Flash", vision=True),
+        ai_assist.ModelInfo(id="deepseek-v4-pro", name="DeepSeek-V4-Pro"),
+    ])
+    checked = [a.text() for a in menu.actions() if a.isCheckable() and a.isChecked()]
+    assert sum(1 for text in checked if text.startswith("DeepSeek")) == 1
+    assert "YOLO mode (never ask, no reviewer)" in checked
+    assert "Auto mode (hands-free, reviewed)" not in checked
+    assert "Ask each time" not in checked
+    menu.deleteLater()
+
+
+def test_a_second_menu_open_is_refused() -> None:
+    chat = _chat(yolo=False)
+    opened: list[str] = []
+
+    class FakeMenu:
+        def exec(self, *_a) -> None:
+            opened.append("exec")
+
+        def deleteLater(self) -> None:
+            pass
+
+    def build(models, error="") -> FakeMenu:
+        opened.append("build")
+        chat._show_model_menu(models, error)  # a second click while the first menu is up
+        return FakeMenu()
+
+    chat._build_model_menu = build  # type: ignore[method-assign]
+    chat._show_model_menu([])
+    assert opened == ["build", "exec"]  # the nested open returned without building a second menu
+
+
 def test_yolo_persists_and_shows_in_the_title() -> None:
     plugin = ai_assist.AiAssistPlugin()
     plugin.yolo = True

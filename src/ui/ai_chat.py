@@ -1525,7 +1525,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             if not isinstance(auto, bool):
                 return False, "invalid auto setting"
             new_auto = auto
-        self._pick(model=new_model, thinking=new_thinking, auto=new_auto, screen_thinking=new_screen)
+        self._pick(model=new_model, thinking=new_thinking, auto=new_auto, screen_thinking=new_screen,
+                   yolo=False if new_auto is False else None)  # the phone's Auto switch also leaves YOLO
         return True, "updated"
 
     def remote_refresh_models(self) -> tuple[bool, str]:

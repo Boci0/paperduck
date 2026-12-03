@@ -513,6 +513,87 @@ New-GridSlots 120 140 1000 600 3 2 24 16
 4. **Squint Test + Fresh Critic Sub-Agent**: Run `peek_region(region=..., grayscale=True)` to judge tonal/value hierarchy and silhouette clarity (and `layout_check` for text/card layouts). For major deliverables, save/capture a clean view and `spawn_agent` as a fresh read-only Critic (`view_image`) to score composition, alignment, contrast, and stray artifacts and list the top 3 pixel-level fixes; apply one focused polish pass and stop.
 """
 
+DEBUGGING = r"""Debugging a failure without guessing.
+
+## 1. Reproduce before reading code
+- Run the exact failing command (run_tests, or run_command for the project's own runner) and copy the first real
+  error line, not the last one.
+- Confirm it fails the same way twice. A flaky failure needs a repeat loop (five runs) before any fix.
+- If it only fails inside an app, capture its console or log and read that; never infer the cause from a screenshot.
+
+## 2. Locate, do not rewrite
+- file_outline, read_symbol and find_references for the functions on the stack and every caller.
+- Read the traceback bottom-up: the deepest frame in the project is the suspect, not the library line below it.
+- State one hypothesis and the cheapest test for it. Change one thing at a time and keep the result of each test.
+- When it used to work, bisect: git log --oneline -- <file>, git diff, then a temporary log at the boundary.
+
+## 3. Fix the cause
+- Prefer the smallest edit at the point where the wrong value is made over a guard at the call site.
+- Update every caller and any test whose expectation encoded the old behaviour.
+- Keep types honest: None/undefined, empty list, 0, "", timezone, encoding, integer division.
+
+## 4. Verify and report
+- run_tests on the narrowest target first, then the whole suite. A fix with a red suite is not a fix.
+- Add or update one test that would have caught exactly this failure.
+- Answer shape: the cause in the first sentence, then the fix, then the command that proves it.
+
+## Traps seen most often
+off-by-one in ranges and slices; mutable default arguments; a local module shadowing a library name (json.py,
+test.py); running the wrong interpreter (print sys.executable); Windows paths differing only by case or separator;
+CRLF mixed with LF; utf-8 vs cp1252; float equality; stale caches; async work never awaited; a bare except hiding
+the real error.
+"""
+
+CODE_REVIEW = r"""Reviewing code or a diff for correctness, not style.
+
+## First pass: behaviour
+1. Read the diff and the functions it touches (file_outline, read_symbol, find_references), not the diff alone.
+2. Trace every changed value: where it comes from, what can be None or empty, what the caller assumes.
+3. Hunt for: an unhandled error path, a file/process/handle left open, shared state or a race, an unbounded loop or
+   growth, a silent except, a wrong default, a missing await, a list or dict mutated through another name.
+4. Check the edges: empty, one item, very large, duplicate, unicode, timezone, negative, concurrent.
+5. Check security: a secret in a log or error message, path traversal, a command built by string concatenation,
+   TLS verification disabled, permissive CORS or file permissions.
+
+## Second pass: cost
+- Give the time and space complexity of each changed loop or query in Big-O, and name the input size that matters.
+- Call out an N+1 query, a nested scan over the same collection, string concatenation in a loop, or a full sort
+  where a heap or a top-k would do.
+- Separate what was measured from what was estimated.
+
+## Report
+- Severity order: breaks (wrong result, crash, data loss), then risks, then cost, then style.
+- Each finding: file and line, what goes wrong, a concrete input that triggers it, the smallest fix.
+- Propose the smallest diff; do not rewrite the file around the change. Say plainly when nothing is wrong.
+"""
+
+DSA_COACH = r"""Designing, explaining or checking an algorithm or data structure.
+
+## 1. Pin the constraints
+Input size and value range, time limit, memory limit, sorted or not, duplicates, online or offline, expected
+output. The constraints choose the algorithm; when they are missing, say which assumption you are using.
+
+## 2. Move from brute force to the target
+State the brute force and its complexity, then name the waste being removed: repeated work (memoisation, DP,
+prefix sums), search over sorted data (binary search), order (sort, heap), connectivity (BFS/DFS, union-find),
+contiguous ranges (two pointers, sliding window), lookups (hash map/set).
+
+## 3. Prove the invariant
+Write the loop invariant or the recurrence in one line each, then trace the sample in three to five steps and one
+edge case (empty, one element, duplicates, negative numbers, a cycle).
+
+## 4. Report
+- Exact time and space complexity.
+- A short, runnable implementation in the project's language, with the tests from the trace.
+- Trade-offs when a second approach is close (memory vs time, recursion depth vs an explicit stack).
+- Run the sample with run_python or run_tests; never claim a result the code did not print.
+
+## Patterns worth naming
+two pointers, sliding window, prefix sums, binary search on the answer, heap for top-k, monotonic stack, union-find,
+BFS/DFS on grids and graphs, topological sort, DP over index plus state, interval sorting, backtracking with
+pruning, trie, bitset. Name the one that fits and why, rather than listing several.
+"""
+
 BUILTIN = {
     "word-docs": ("Load before building or styling a Word document through COM: tested helper functions, the COM "
                   "traps that waste runs, and the build, preview, fix loop", WORD_DOCS, WORD_HELPERS_PS,
@@ -526,12 +607,24 @@ BUILTIN = {
     "visual-design": ("Load before visual design, layout, illustration or painting on screen: execution hierarchy, "
                       "geometry helpers for mouse_path, coarse-to-fine workflow, undo discipline and critic review",
                       VISUAL_DESIGN, DESIGN_HELPERS_PS, "design_helpers.ps1"),
+    "debugging": ("Load when a test, build, program or page fails and the cause is not obvious: reproduce, locate, "
+                  "fix the cause, verify, and the traps that cost the most time", DEBUGGING),
+    "code-review": ("Load when reviewing a diff, a pull request or a file: correctness and edge cases first, then "
+                    "cost and complexity, reported by severity", CODE_REVIEW),
+    "dsa-coach": ("Load when designing, explaining or checking an algorithm or data structure: constraints, brute "
+                  "force to target, invariant and trace, exact complexity, runnable code", DSA_COACH),
 }
 
 
 def helpers_path(name: str) -> Path:
-    """A built-in skill's helper script in the scratch folder, (re)written when missing or out of date."""
-    _desc, _body, script, file_name = BUILTIN[name]
+    """A built-in skill's helper script in the scratch folder, (re)written when missing or out of date.
+
+    A skill without a helper script returns an empty path; its body never names `{helpers}`."""
+    entry = BUILTIN[name]
+    script = entry[2] if len(entry) > 2 else ""
+    file_name = entry[3] if len(entry) > 3 else ""
+    if not script or not file_name:
+        return Path()
     path = scratch_dir() / file_name
     try:
         if not path.is_file() or path.read_text(encoding="utf-8-sig") != script:

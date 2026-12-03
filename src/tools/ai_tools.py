@@ -119,7 +119,7 @@ PET_ACTIONS: dict[str, str] = {
 }
 # Tools whose output is the user's own data; after one runs, fetch_page may only open links already in the chat
 LOCAL_DATA_TOOLS = {"list_files", "read_file", "find_files", "search_text", "batch_read", "query_files", "read_symbol", "find_references", "read_clipboard", "read_screen", "screen_map", "peek_region", "sample_colors", "layout_check", "preview_document", "view_image", "mouse_click", "mouse_hover", "mouse_drag", "mouse_path", "computer_batch", "pet_status",
-                    "run_command", "run_powershell", "run_python", "read_background", "list_windows", "wait_for_ui", "file_outline", "search_sessions", "browser_tabs", "browser_read"}
+                    "run_command", "run_powershell", "run_python", "run_tests", "deadlines", "read_background", "list_windows", "wait_for_ui", "file_outline", "search_sessions", "browser_tabs", "browser_read"}
 
 
 def _fn(name: str, description: str, props: dict[str, Any] | None = None, required: tuple[str, ...] = ()) -> dict:
@@ -130,6 +130,22 @@ def _fn(name: str, description: str, props: dict[str, Any] | None = None, requir
 _PATH = {"type": "string", "description": "Any absolute path on the PC, or a path relative to the Project Folder "
          "(the home folder when none is set); empty for that folder itself. ~ is the home folder."}
 TOOL_SPECS: list[dict[str, Any]] = [
+    _fn("run_tests", "Run the project's own test suite and get compact results: how many passed, failed and were "
+        "skipped, plus the failing test names. The runner is detected from what the project already configures "
+        "(pytest, npm/vitest/jest, cargo, go, dotnet, gradle, maven), so nothing new is installed. Use it after "
+        "every code change instead of a hand-written test command; 'target' narrows a Python run to one file or "
+        "test. The user allows it first.",
+        {"target": {"type": "string", "description": "Optional pytest file or test id, e.g. tests/test_api.py"},
+         "timeout_s": {"type": "integer", "description": f"Seconds to allow, default 300, most {MAX_COMMAND_TIMEOUT_S}."}}),
+    _fn("deadlines", "See and change the user's dated deadline list (project dates, renewals, bills, releases, "
+        "anything with a date). action=list (default) shows pending items with their id and time left; action=add "
+        "takes a title and due date; action=done or action=remove takes an id. Dates are local time, 'YYYY-MM-DD' or "
+        "'YYYY-MM-DD HH:MM'. Changes the user allows are saved for the pet's Deadlines card.",
+        {"action": {"type": "string", "enum": ["list", "add", "done", "remove"]},
+         "title": {"type": "string", "description": "For add: what is due"},
+         "due": {"type": "string", "description": "For add: local date or date and time, e.g. 2026-12-10 14:00"},
+         "tag": {"type": "string", "description": "For add: optional short label, e.g. Work or Home"},
+         "id": {"type": "string", "description": "For done or remove: the id list showed"}}),
     _fn("list_files", "List a folder anywhere on the user's PC (folders end with /).", {"path": _PATH}),
     _fn("read_file", "Read a text file anywhere on the PC, with line numbers (also Word, PowerPoint, Excel and text PDF files, as text). Secret-looking files (.env, keys) "
         "ask the user first.",
@@ -546,8 +562,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
 CORE_TOOL_NAMES = frozenset({
     "list_files", "read_file", "file_outline", "read_symbol", "find_references", "batch_read", "query_files",
     "find_files", "search_text", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command",
-    "run_powershell", "run_python", "run_process", "list_archive", "extract_archive", "plan_tasks", "calculate",
-    "find_skill", "load_skill", "search_tools",
+    "run_powershell", "run_python", "run_process", "run_tests", "list_archive", "extract_archive", "deadlines",
+    "plan_tasks", "calculate", "find_skill", "load_skill", "search_tools",
 })
 TOOL_GROUPS: dict[str, frozenset[str]] = {
     "screen_inspect": frozenset({"read_screen", "screen_map", "list_windows", "view_image"}),

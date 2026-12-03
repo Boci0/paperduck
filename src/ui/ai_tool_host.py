@@ -44,6 +44,8 @@ from src.tools.ai_tools import (CORE_TOOL_NAMES, GROUP_GUIDANCE, TOOL_GROUPS, ca
                                 skill_text, skills_dir, task_list, write_memory, write_skill, run_process, resolve_program)
 from src.tools.errands import describe as describe_errand
 from src.tools.archives import decoder_report, extract_archive, list_archive, plan_extract
+from src.tools import deadlines as deadline_store
+from src.tools.test_runner import detect as detect_tests, sentence as tests_sentence, summarize as tests_summarize
 from src.tools.desktop_probes import MESSAGE_APPS, READERS, clipboard_is_private
 from src.tools.doc_preview import preview_document
 from src.tools.macros import parse_recipe
@@ -1303,6 +1305,7 @@ class AiToolHost(QObject):
                     if touched:
                         self.edit_gen += 1
                         self.edited_code_files.extend(touched)
+                self._award("edit", len(edits))
                 return res + syntax_check_edits(edits)
             return res
         if name == "undo_edits":
@@ -1387,6 +1390,10 @@ class AiToolHost(QObject):
             return AiToolHost._run_exec(self, name, args)
         if name == "run_process":
             return self._run_process(args)
+        if name == "run_tests":
+            return self._run_tests(args)
+        if name == "deadlines":
+            return self._deadlines(args)
         if name == "list_archive":
             return self._list_archive(args)
         if name == "extract_archive":
@@ -1901,6 +1908,105 @@ class AiToolHost(QObject):
         elif failed and getattr(self, "edit_gen", 0) > getattr(self, "verified_gen", 0):
             self.last_verify_error = out.splitlines()[0][:120]
         return out
+
+    def _growth_plugin(self) -> Any:
+        """The Dev Growth plugin, when this window has one (test hosts often do not)."""
+        registry = getattr(getattr(self._win, "_state_machine", None), "registry", None)
+        getter = getattr(registry, "get_plugin", None)
+        return getter("growth") if callable(getter) else None
+
+    def _award(self, kind: str, amount: int = 1) -> None:
+        """Count a real coding event for Dev Growth; a missing plugin or a bad award changes nothing."""
+        plugin = self._growth_plugin()
+        if plugin is None:
+            return
+        try:
+            plugin.award(kind, amount)
+        except Exception:  # noqa: BLE001 - growth bookkeeping must never fail a tool call
+            pass
+
+    def _run_tests(self, args: dict[str, Any]) -> str:
+        """`run_tests`: the project's own test runner, detected rather than supplied by the model."""
+        root = self._project() or Path.home()
+        target = args.get("target")
+        plan = detect_tests(root, target)
+        if plan is None:
+            return (f"error: no test command is configured under {root}. Looked for pytest, npm test/vitest/jest, "
+                    "cargo, go, dotnet, gradle and maven. Run the project's own test command with run_command, or "
+                    "say which runner it uses.")
+        line = subprocess.list2cmdline(list(plan.command))
+        seconds = (command_timeout(args.get("timeout_s")) if args.get("timeout_s") is not None else 300.0)
+        where = "the Project Folder" if self._project() else f"your home folder ({root})"
+        limit = f" (up to {seconds:g} s)" if args.get("timeout_s") is not None else ""
+        if not self._allowed("run_command", f"The model wants to run the project's tests ({plan.label}) in "
+                             f"{where}{limit}:\n\n{line}", "commands", destructive_reason(line)):
+            return "error: the user declined running the tests"
+        out = run_command(root, line, self.cancel, seconds)
+        result = tests_summarize(out)
+        summary = tests_sentence(result)
+        if summary:
+            out += "\n\n" + summary
+        counts = result.get("counts") or {}
+        passed, failed = int(counts.get("passed") or 0), int(counts.get("failed") or 0) + int(counts.get("errors") or 0)
+        code_ok = out.startswith("exit code 0")
+        broke = failed > 0 or out.startswith(("error", "stopped after")) or (out.startswith("exit code") and not code_ok)
+        if not broke and (code_ok or passed > 0):
+            self._award("test_pass", min(passed, 100) if passed else 1)
+            if hasattr(self, "verified_gen"):
+                self.verified_gen = getattr(self, "edit_gen", 0)
+                self.last_verify_error = ""
+        elif broke:
+            if failed > 0:
+                self._award("test_fail", min(failed, 100))
+            if getattr(self, "edit_gen", 0) > getattr(self, "verified_gen", 0):
+                self.last_verify_error = "tests failed"
+        return out
+
+    def _deadlines(self, args: dict[str, Any]) -> str:
+        """`deadlines`: list, add, done or remove one item in the user's dated list."""
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            return deadline_store.list_text(deadline_store.load())
+        if action == "add":
+            title, due = args.get("title"), args.get("due")
+            try:
+                stamp = deadline_store.parse_due(due)
+            except ValueError as exc:
+                return f"error: {exc}"
+            name = deadline_store.clean_text(title, deadline_store.MAX_TITLE)
+            if not name:
+                return "error: give the deadline a title"
+            tag = deadline_store.clean_text(args.get("tag"), deadline_store.MAX_TAG)
+            when = deadline_store.human_due(stamp)
+            if not self._allowed("deadlines", f"The model wants to add this deadline:\n\n{name}"
+                                 f"{f'  [{tag}]' if tag else ''}  {when}", "deadlines"):
+                return "error: the user declined adding this deadline"
+            try:
+                item = deadline_store.add(name, stamp, tag)
+            except (ValueError, OSError) as exc:
+                return f"error: could not save the deadline ({exc})"
+            return f"added deadline {item.id}: {item.line()}"
+        if action in ("done", "remove"):
+            items = deadline_store.load()
+            wanted = deadline_store.clean_text(args.get("id"), 40)
+            found = next((d for d in items if d.id == wanted), None)
+            if found is None:
+                open_items = deadline_store.pending(items)
+                ids = ", ".join(d.id for d in open_items[:10]) or "none"
+                return f"error: no deadline with id {wanted!r}. Pending ids: {ids}"
+            verb = "mark done" if action == "done" else "delete"
+            if not self._allowed("deadlines", f"The model wants to {verb} this deadline:\n\n{found.line()}",
+                                 "deadlines"):
+                return f"error: the user declined to {verb} this deadline"
+            try:
+                changed = (deadline_store.complete(found.id) if action == "done"
+                           else deadline_store.remove(found.id))
+            except OSError as exc:
+                return f"error: could not update the deadline list ({exc})"
+            if changed is None:
+                return f"error: no deadline with id {wanted!r}"
+            return f"{'marked done' if action == 'done' else 'removed'} deadline {found.id}: {found.title}"
+        return "error: action must be list, add, done or remove"
 
     def _list_archive(self, args: dict[str, Any]) -> str:
         """list_archive: a read, so no approval. It names the real format and the decoder that can read it."""

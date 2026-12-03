@@ -7,7 +7,9 @@ from collections.abc import Callable
 from src.engine.models import CompanionState, HudData, PetState, PetStats, ToolMenuItem
 from src.tools.base import ToolPlugin, ToolRegistry
 from src.tools.ai_assist import AiAssistPlugin
+from src.tools.deadlines import DeadlinesPlugin
 from src.tools.errands import ErrandsPlugin
+from src.tools.growth import DevGrowthPlugin
 from src.tools.project import ProjectPlugin
 
 StateChangeCallback = Callable[[PetState, PetState, PetStats], None]
@@ -34,7 +36,8 @@ class PetStateMachine:
         if registry is not None:
             self._registry = registry
         else:
-            self._registry = ToolRegistry([AiAssistPlugin(), ProjectPlugin(), ErrandsPlugin()])
+            self._registry = ToolRegistry([AiAssistPlugin(), ProjectPlugin(), DeadlinesPlugin(),
+                                           DevGrowthPlugin(), ErrandsPlugin()])
 
         self._sync_stats_from_tools()
 

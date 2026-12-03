@@ -11,11 +11,16 @@ from src.tools.builtin_skills import BUILTIN, helpers_path
 def test_every_builtin_is_listed_and_loads_with_a_real_helpers_path(tmp_path: Path) -> None:
     root = tmp_path / "skills"
     prompt = skills_prompt(root)
-    for name, (desc, _body, script, _file) in BUILTIN.items():
+    for name, entry in BUILTIN.items():
+        desc, script = entry[0], (entry[2] if len(entry) > 2 else "")
         assert f"- {name}: {desc}" in prompt
         body = load_skill(root, name)
-        assert f'. "{helpers_path(name)}"' in body and "{helpers}" not in body
-        assert helpers_path(name).read_text(encoding="utf-8-sig") == script
+        assert "{helpers}" not in body
+        if script:  # a skill with no helper script simply carries no path
+            assert f'. "{helpers_path(name)}"' in body
+            assert helpers_path(name).read_text(encoding="utf-8-sig") == script
+        else:
+            assert helpers_path(name) == Path()
 
 
 def test_a_user_folder_overrides_a_builtin(tmp_path: Path) -> None:

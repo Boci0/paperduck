@@ -74,6 +74,7 @@ class ProjectPlugin:
         self._next_run: float = 0.0
         self._git = shutil.which("git")
         self._notice: tuple[str, str] | None = None
+        self.on_commit: Any = None  # set by the app: called after a commit is seen (dev growth counts it)
 
     @property
     def tool_id(self) -> str:
@@ -139,7 +140,14 @@ class ProjectPlugin:
             self._proc = None
             if code == 0:
                 old, self._status, self._error = self._status, parse_git_status(out), ""
-                self._notice = git_notice(old, self._status) or self._notice
+                notice = git_notice(old, self._status)
+                if notice:
+                    self._notice = notice
+                    if notice[0] == "COMMITTED" and callable(self.on_commit):
+                        try:
+                            self.on_commit(self._status)
+                        except Exception:  # noqa: BLE001 - a growth hook must never break the poll
+                            pass
             else:
                 self._status, self._error = None, "Not a git repo"
             return True

@@ -9,8 +9,9 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
-from PyQt6.QtCore import QRect, QUrl
+from PyQt6.QtCore import QRect, Qt, QUrl
 from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication
 from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog
 
@@ -384,6 +385,14 @@ class AiMixin:
             self._sync_animation_to_pet_state(self._state_machine.state)
             self._schedule_next_anim_tick()
 
+    def _exec_dialog(self, dialog: Any) -> None:
+        """Run a dialog above the pet. The pet is WS_EX_TOPMOST, and a parented dialog without that bit opens
+        underneath it, so the duck would otherwise sit on top of its own manager."""
+        if getattr(self, "_always_on_top", False):
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        dialog.exec()
+        dialog.deleteLater()
+
     def trigger_tool_action(self, callback_id: str) -> None:
         if callback_id.startswith("hotkey:"):
             self._edit_hotkey(callback_id.removeprefix("hotkey:"))
@@ -415,7 +424,7 @@ class AiMixin:
         if callback_id == "ai:logins":
             from src.ui.saved_logins import SavedLoginsDialog
 
-            SavedLoginsDialog(self).exec()
+            self._exec_dialog(SavedLoginsDialog(self))
             return
         if callback_id == "ai:skills":
             self.open_output_folder(skills_dir())
@@ -495,7 +504,22 @@ class AiMixin:
         if callback_id == "pet:customize":
             from src.ui.customize_dialog import CustomizeDialog
 
-            CustomizeDialog(self).exec()
+            self._exec_dialog(CustomizeDialog(self))
+            return
+        if callback_id in ("deadlines:add", "deadlines:manage"):
+            from src.ui.deadline_dialog import DeadlinesDialog
+
+            self._exec_dialog(DeadlinesDialog(self, add_now=callback_id == "deadlines:add"))
+            plugin = self._state_machine.registry.get_plugin("deadlines")
+            if plugin is not None:
+                plugin.reload()
+            return
+        if callback_id == "growth:profile":
+            from src.ui.dev_profile import DevProfileDialog
+
+            plugin = self._state_machine.registry.get_plugin("growth")
+            if plugin is not None:
+                self._exec_dialog(DevProfileDialog(plugin, self))
             return
         if callback_id == "pet:toggle_hidden":
             self.set_hidden_to_tray(not self._hidden_to_tray)

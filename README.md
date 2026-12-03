@@ -79,6 +79,12 @@ OpenRouter, Google Gemini, Claude, or any OpenAI-compatible URL), a model and yo
 in Windows Credential Manager, never in the settings file. Nothing is sent until you press Enter, and
 nothing runs in the background unless you schedule an errand.
 
+For coding work it reads the project's structure (`file_outline`, `read_symbol`, `find_references`), runs the
+project's own test suite with `run_tests` (pytest, npm/vitest/jest, cargo, go, dotnet, gradle or maven, detected
+from what the project already configures), and loads built-in `debugging`, `code-review` and `dsa-coach` skills
+when a task matches. Answers name time and space complexity, reproduce a failure before fixing it, and only
+claim tests pass when the runner just said so.
+
 Attach with `+`, paste, or drag-and-drop files or browser images straight onto the pet or chat: text
 files and Office/PDF documents are read as text, and images are read with local OCR or vision when
 supported.
@@ -99,7 +105,7 @@ or screen, a link it made up itself shows you the full address first before it c
 
 ## What else it does
 
-- **Click** cycles the HUD: AI Assist, Project (git status), and Errands.
+- **Click** cycles the HUD: AI Assist, Project (git status), Deadlines, Dev Growth, and Errands.
 - **Double-click** snips a screen region to the clipboard (or runs your chosen macro).
 - **Hold** opens a tool wheel: OCR, Ask AI, Quick Bar, Mute, and web shortcuts.
   Drag onto a slice and release to run it; release over the center or off the ring to close it.
@@ -108,6 +114,10 @@ or screen, a link it made up itself shows you the full address first before it c
   decoded in memory and saved as a clean PNG with metadata stripped).
 - **Hide Pet to Tray** hides the duck while keeping AI Chat, Quick Bar, Errands, and Phone Control active;
   **Phone Control** lets you pair a phone over Tailscale or your local network with a QR code.
+- **Deadlines** watches dated items (submissions, renewals, bills, releases): it shows the nearest one on the
+  HUD, reminds you a day and two hours ahead, and the AI can add or finish one from the chat.
+- **Dev Growth** levels the duck up from real coding: tracked editor minutes, file edits, commits and passing
+  tests earn XP, a streak and achievements; **Dev Profile** shows the totals.
 - **Hotkeys:** `Ctrl+Shift+Alt+S` snip image, `T` snip text (OCR), `C` pick a color, `A` AI chat,
   `Q` Quick Bar, `Y` approve action, `N` deny action.
 

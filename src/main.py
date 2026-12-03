@@ -75,6 +75,12 @@ class PaperduckApp:
                 plugin.load_dict(plugin_data)
         self.state_machine.select_tool(saved.active_tool)
 
+        # A commit in the Project Folder is a real coding event, so Dev Growth counts it
+        project = self.state_machine.registry.get_plugin("project")
+        growth = self.state_machine.registry.get_plugin("growth")
+        if project is not None and growth is not None:
+            project.on_commit = lambda _status: growth.award("commit")
+
         self.animation_controller = AnimationController(size=32)
         self.window = PetWindow(
             state_machine=self.state_machine,
