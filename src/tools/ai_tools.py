@@ -259,8 +259,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         ("field",)),
     _fn("paste_text", "Paste text into whatever has keyboard focus (puts it on the clipboard, then ctrl+v): "
         "much faster than type_text for more than a line, and keeps line breaks inside one text box. With html "
-        "true the text is simple HTML (<b>, <i>, <br>, <ul><li>): apps with rich paste (Canva, Word, Docs, mail) keep "
-        "the bold and bullets, others get the plain text.",
+        "true the text is simple HTML (<b>, <i>, <br>, <ul><li>): apps with rich paste (Canva, Word, mail) keep "
+        "the bold and bullets, others get the plain text. Google Docs keeps bold and bullets but imports a table as "
+        "plain lines, so give Docs a table with its own Insert > Table.",
         {"text": {"type": "string"}, "html": {"type": "boolean"}}, ("text",)),
     _fn("press_key", "Press a key or shortcut such as enter, tab, esc, ctrl+s, alt+tab, ctrl+shift+t, f5.",
         {"keys": {"type": "string"}}, ("keys",)),
@@ -596,7 +597,10 @@ GROUP_GUIDANCE: dict[str, str] = {
         "[Documents & Handouts Rules: For Word, PowerPoint, or Excel, load word-docs, slides, or excel-sheets first "
         "and drive them in one PowerShell COM script checked with preview_document (never click an Office window while "
         "COM runs). Use make_sheet only for plain text-only cheat sheets; match layout and visuals to what the user "
-        "asked for. Always run clean_metadata on every PDF/PNG/JPEG you create for the user.]"
+        "asked for. Google Docs tables: Docs imports a clipboard HTML table as plain lines (tested live), so build "
+        "one with Insert > Table, pick rows and columns, and Tab through the cells to fill them; a range pasted from "
+        "Google Sheets also arrives as a real table. Always run clean_metadata on every PDF/PNG/JPEG you create for "
+        "the user.]"
     ),
     "browser_cdp": (
         "[Browser CDP Rules: When a debuggable Chrome/Edge tab is attached, prefer browser_tabs, browser_read, "
@@ -607,6 +611,17 @@ GROUP_GUIDANCE: dict[str, str] = {
 COMPUTER_TOOLS = {"mouse_click", "mouse_hover", "mouse_drag", "mouse_path", "type_text", "paste_text", "press_key", "scroll", "focus_window", "ui_action"}  # computer_batch runs these as its steps
 SCREEN_TOOLS = COMPUTER_TOOLS | {"screen_map", "peek_region", "sample_colors", "computer_batch", "layout_check", "wait_for_ui"}  # an answer using these gets screen_thinking
 APPROVED_TOOLS = COMPUTER_TOOLS | {"computer_batch", "edit_file", "edit_files", "undo_edits", "revert_checkpoint", "run_command", "run_powershell", "run_python", "run_process", "extract_archive", "start_background", "send_background_input", "add_mcp_server", "add_skill", "update_skill", "crystallize_skill", "remember", "forget", "set_errand", "browser_navigate", "browser_click", "browser_type", "browser_eval"}
+# Plan mode: research first, change nothing. These stay callable while a plan is being written; every other tool is
+# refused at dispatch, so the pet can read files, the screen and the web (and navigate a browser tab to reach a page)
+# but cannot edit, run, click, type, save, remember or change a setting until the user leaves plan mode.
+PLAN_SAFE = frozenset({
+    "read_file", "batch_read", "query_files", "find_files", "list_files", "search_text", "file_outline",
+    "read_symbol", "find_references", "list_windows", "preview_document", "view_image", "list_archive",
+    "search_memory", "search_sessions", "calculate", "pet_status", "read_clipboard", "read_screen",
+    "screen_map", "peek_region", "sample_colors", "layout_check", "wait_for_ui",
+    "browser_tabs", "browser_read", "browser_navigate",
+    "load_skill", "find_skill", "search_tools", "find_mcp_servers", "plan_tasks",
+})
 FILE_TOOLS = {"list_files", "read_file", "find_files", "search_text"}
 
 

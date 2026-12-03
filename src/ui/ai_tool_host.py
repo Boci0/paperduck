@@ -33,10 +33,11 @@ from src.tools import computer, login_vault
 from src.tools.ai_assist import ask, fit_thinking, is_gemini, load_key, review_action, tool_note
 from src.tools.decision_model import review_action_decision
 from src.tools.ai_sessions import _clean as _clean_secrets
-from src.tools.agents import AGENT_PROMPT, AGENT_SPECS, MAX_AGENT_CALLS, Agents, ReadOnlyHost
+from src.tools.agents import (AGENT_PROMPT, AGENT_SPECS, MAP_REPORT_CHARS, MAX_AGENT_CALLS, MAX_MAP_CHARS,
+                              MAX_MAP_ITEMS, MAX_RUNNING, Agents, ReadOnlyHost)
 from src.tools.checkpoints import LedgerEntry, TaskCheckpoint, create_checkpoint, revert_checkpoint
 from src.tools.skill_crystallize import draft_skill_from_run
-from src.tools.ai_tools import (CORE_TOOL_NAMES, GROUP_GUIDANCE, TOOL_GROUPS, calculate, check_layout, discover_workspace, find_control, COMPUTER_TOOLS, MAX_BATCH_STEPS, MAX_SAVE_CHARS, MAX_WAIT_MS, resolve_target, FILE_TOOLS, PET_ACTIONS, TOOL_SPECS, BackgroundProcs, apply_edits,
+from src.tools.ai_tools import (CORE_TOOL_NAMES, GROUP_GUIDANCE, TOOL_GROUPS, calculate, check_layout, discover_workspace, find_control, COMPUTER_TOOLS, MAX_BATCH_STEPS, MAX_SAVE_CHARS, MAX_WAIT_MS, resolve_target, FILE_TOOLS, PET_ACTIONS, PLAN_SAFE, TOOL_SPECS, BackgroundProcs, apply_edits,
                                 apply_undo, batch_read, computer_action, destructive_reason, file_outline, find_references, infer_tool_groups, is_inspection_command, is_readonly_command, list_undo_edits, query_files, read_symbol, scratch_dir, find_skills, is_secret, load_skill, memory_path, parse_boxes, plan_edit,
                                 plan_edits, plan_memory, plan_skill_update, plan_undo, print_to_pdf_paths, python_destructive_reason, python_error_note, python_exe, python_file, resolve, search_memory, search_tools_catalog,
                                 PDF_WAIT_S, changed_media, file_stamp, media_stamps, syntax_check_edits, tool_group_of, traceback_context_note, wait_for_new_file, run_command, command_timeout, powershell_file, powershell_error_note, run_file_tool, save_args,
@@ -85,6 +86,20 @@ LAPTOP_CHAT_SPEC: dict[str, Any] = {
 
 def auto_mode(win: Any) -> bool:
     return bool(getattr(getattr(getattr(win, "_ai_chat", None), "_plugin", None), "auto", False))
+
+
+PLAN_NOTE = (
+    "[Paperduck: PLAN MODE is on. Nothing may change yet: edits, commands, saves, macros, memory writes, clicks, "
+    "typing and settings are refused. Research with reads only: files and search, screen_map, read_screen, "
+    "peek_region, list_windows, read_clipboard, browser_tabs, browser_read, browser_navigate, web_search, "
+    "fetch_page and read-only MCP tools. When the user steers you to look somewhere, look there. Then answer with "
+    "the plan and nothing else: the goal in one line, numbered steps, every file or window each step touches, the "
+    "risks, and how each step is verified. Never claim a step was done.]"
+)
+
+
+def plan_mode(win: Any) -> bool:
+    return bool(getattr(getattr(getattr(win, "_ai_chat", None), "_plugin", None), "plan", False))
 
 
 _CODE_EXTS = frozenset({
@@ -887,6 +902,21 @@ class AiToolHost(QObject):
     def _auto_mode(self) -> bool:
         return _host_auto_mode(self)
 
+    def _plan_mode(self) -> bool:
+        return plan_mode(self._win)
+
+    def _plan_allows(self, name: str) -> bool:
+        """Plan mode keeps the read tools (and read-only MCP tools) callable; everything else is refused."""
+        if name in PLAN_SAFE:
+            return True
+        return self.mcp.server_of(name) is not None and self.mcp.is_readonly(name)
+
+    def _plan_refusal(self, name: str) -> str:
+        if not self._plan_mode() or self._plan_allows(name):
+            return ""
+        return (f"error: plan mode is on, so {name} did not run. Nothing on this PC may change until the plan is "
+                "approved. Keep researching with read-only tools, and say in the plan what you would run.")
+
     def _close_idle_mcp(self) -> None:
         if getattr(_host_chat(self), "_job", None) is None:  # never mid-answer
             threading.Thread(target=self.mcp.close_idle, daemon=True).start()  # taskkill blocks briefly
@@ -937,6 +967,8 @@ class AiToolHost(QObject):
                 if text not in seen_text:
                     seen_text.add(text)
                     blocks.append(text)
+        if self._plan_mode() and PLAN_NOTE not in seen_text:
+            blocks.append(PLAN_NOTE)
         return "\n".join(blocks)
 
     def state_anchor(self) -> str:
@@ -1063,20 +1095,34 @@ class AiToolHost(QObject):
         for srv in ordered_servers:
             shown.extend(mcp_by_server.get(srv, []))
         if not waiting:
-            return base + deferred + shown
+            return self._plan_specs(base + deferred + shown)
         listed = "; ".join(f"{server} ({', '.join(tools)})" for server, tools in waiting.items())
         loader = {"type": "function", "function": {
             "name": "load_mcp_tools", "description": "Add an MCP server's tools to this answer, then call them as "
             f"server{SEP}tool. Servers and their tools: {listed}.",
             "parameters": {"type": "object", "properties": {"server": {"type": "string", "enum": list(waiting)}},
                            "required": ["server"]}}}
-        return base + deferred + shown + [loader]
+        return self._plan_specs(base + deferred + shown + [loader])
+
+    def _plan_specs(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Plan mode offers only what cannot change the PC, and offers all of it: a planning chat may not have
+        activated the screen or browser groups yet, and reading them is exactly what a plan needs."""
+        if not self._plan_mode():
+            return specs
+        kept = [s for s in specs if self._plan_allows(s["function"]["name"])]
+        seen = {s["function"]["name"] for s in kept}
+        for spec in TOOL_SPECS:
+            name = spec["function"]["name"]
+            if name in PLAN_SAFE and name not in seen:
+                kept.append(spec)
+                seen.add(name)
+        return kept
 
     @property
     def all_specs(self) -> list[dict[str, Any]]:
         """Every tool with every MCP schema: Claude's tool list is fixed for a whole answer."""
         base = TOOL_SPECS + AGENT_SPECS + ([LAPTOP_CHAT_SPEC] if getattr(_host_chat(self), "_remote_only", False) else [])
-        return base + self.mcp.specs()
+        return self._plan_specs(base + self.mcp.specs())
 
     def blocked(self, name: str) -> str | None:
         """ask() refuses a research tool while this chat's sub-agents still run (see Agents.blocked)."""
@@ -1098,6 +1144,11 @@ class AiToolHost(QObject):
         """One tool call; the pet acts it out meanwhile (`activity`)."""
         self._tool = name  # what the pet goes back to acting out after an approval
         self.activity.emit(name)
+        refusal = self._plan_refusal(name)
+        if refusal:
+            self.ran.append((tool_note(name, args), refusal))  # still in this answer's log: the model must see it
+            self.activity.emit("")
+            return refusal
         mutating = name in ("edit_file", "edit_files", "run_command", "run_powershell", "run_python")
         if mutating and not getattr(self, "_checkpoint_tried", False):
             self._checkpoint_tried = True
@@ -1301,6 +1352,8 @@ class AiToolHost(QObject):
                 role=args.get("role"), allowed_paths=args.get("allowed_paths"),
                 agent_id=args.get("agent_id"), cmd_runner=self._agent_run_command,
             )
+        if name == "map_agents":
+            return self._map_agents(args)
         if name == "wait_agents":
             summary = self.agents.wait(args.get("timeout_s"), self.cancel)
             staged = self.agents.pop_staged()
@@ -2670,6 +2723,36 @@ class AiToolHost(QObject):
             out += traceback_context_note(out, root or cwd)
         return out
 
+    def _map_agents(self, args: dict[str, Any]) -> str:
+        """Fan one task template over a list, MAX_RUNNING explorers at a time, and hand every report back together."""
+        items, template = args.get("items"), args.get("task")
+        if not isinstance(items, list) or not items or not all(isinstance(i, str) and i.strip() for i in items):
+            return "error: give map_agents a non-empty list of items"
+        if not isinstance(template, str) or "{item}" not in template:
+            return "error: the task must be a template containing {item}"
+        role = args.get("role") if args.get("role") in ("explorer", "verifier") else "explorer"
+        items = [i.strip()[:200] for i in items][:MAX_MAP_ITEMS]
+        root = self._project()
+        blocks: list[str] = []
+        for start in range(0, len(items), MAX_RUNNING):
+            wave = items[start:start + MAX_RUNNING]
+            mark = self.agents.count()
+            for item in wave:
+                started = self.agents.spawn(template.replace("{item}", item), args.get("effort"), root,
+                                            self.cancel, role=role)
+                if started.startswith("error"):
+                    blocks.append(f"### {item}\n{started}")
+            self.agents.wait(None, self.cancel)  # this wave only, so its reports are in hand before the next starts
+            for (task, report), item in zip(self.agents.reports_since(mark), wave):
+                body = (report or "(no report)").strip()
+                if len(body) > MAP_REPORT_CHARS:
+                    body = body[:MAP_REPORT_CHARS].rstrip() + "\n[...cut...]"
+                blocks.append(f"### {item}\n{body}")
+        digest = "\n\n".join(blocks)
+        if len(digest) > MAX_MAP_CHARS:
+            digest = digest[:MAX_MAP_CHARS].rstrip() + "\n[...map cut; each agent's full report is in its sheet...]"
+        return f"{len(items)} item(s) mapped by {role} sub-agents:\n\n{digest}"
+
     def _run_agent(self, task: str, effort: str, host: ReadOnlyHost, cancel: threading.Event) -> str:
         """A sub-agent's thread: one ask() with the chat's provider and model at the agent's own thinking level."""
         plugin = _host_chat(self)._plugin
@@ -2831,6 +2914,8 @@ class AiToolHost(QObject):
         On Gemini with a decision safeguard enabled, runs the 3-band calibrated Decisions API
         check first (direct ALLOW / direct ASK / ESCALATE to the full reasoning reviewer).
         """
+        if getattr(_host_chat(self)._plugin, "yolo", False):
+            return True, "yolo mode: nothing is reviewed"
         chat = _host_chat(self)
         p = chat._plugin
         key = load_key(p.base_url)

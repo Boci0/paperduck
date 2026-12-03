@@ -26,6 +26,9 @@ MAX_TASK_CHARS = 4000
 MAX_REPORT_CHARS = 8000
 REPORT_HEAD, REPORT_TAIL = 5500, 2400  # a cut report keeps both ends; with the marker it stays within MAX_REPORT_CHARS
 MAX_WAIT_S = 600.0
+MAX_MAP_ITEMS = 12  # one map_agents call fans out to at most this many items
+MAP_REPORT_CHARS = 1400  # each item's report in the digest; the full text stays in the agent sheet
+MAX_MAP_CHARS = 9000  # whole digest cap, so a 12-item map cannot flood the answer's context
 MAX_AGENT_CALLS = 20  # tool calls per sub-agent (live: open questions use them all); after that each says "report now"
 READ_TOOLS = FILE_TOOLS | {"calculate"}  # plus view_image when the host can show pictures (ReadOnlyHost)
 EXPLORER_TOOLS = READ_TOOLS | {"file_outline", "read_symbol", "find_references", "batch_read", "query_files"}
@@ -76,7 +79,23 @@ SPAWN_SPEC = _fn(
 WAIT_SPEC = _fn(
     "wait_agents", f"Wait until your running sub-agents finish (at most {MAX_WAIT_S:g} s); their reports arrive "
     "with this tool's result.", {"timeout_s": {"type": "number", "description": f"Most seconds to wait, default {MAX_WAIT_S:g}"}})
-AGENT_SPECS = [SPAWN_SPEC, WAIT_SPEC]
+MAP_SPEC = _fn(
+    "map_agents",
+    "Run the same focused task over a list of items with one sub-agent per item and get every report back in this "
+    "one result (it waits for them, so do not call wait_agents afterwards). Use it for a checklist of files, "
+    "folders, pages or modules instead of spawning agents one by one: up to "
+    f"{MAX_MAP_ITEMS} items, {MAX_RUNNING} at a time. Explorers and verifiers only; workers stage edits and are not "
+    "part of a map.",
+    {"items": {"type": "array", "items": {"type": "string"},
+               "description": "One line per item: a file path, URL, module or folder (max "
+                              f"{MAX_MAP_ITEMS})"},
+     "task": {"type": "string", "description": "Template for each item's task; {item} is replaced with the item"},
+     "role": {"type": "string", "enum": ["explorer", "verifier"],
+              "description": "explorer (default) reads and searches; verifier may also run commands in the Project Folder"},
+     "effort": {"type": "string", "enum": list(THINKING_LEVELS),
+                "description": "Thinking level for every agent in the map; off or low by default"}},
+    ("items", "task"))
+AGENT_SPECS = [SPAWN_SPEC, WAIT_SPEC, MAP_SPEC]
 
 
 class ReadOnlyHost:
@@ -352,6 +371,16 @@ class Agents:
             self._all = []
             self._staged = []
             self._histories.clear()
+
+    def count(self) -> int:
+        """How many agents this answer has started so far (map_agents marks a wave with it)."""
+        with self._lock:
+            return len(self._all)
+
+    def reports_since(self, mark: int) -> list[tuple[str, str]]:
+        """(task, report) for the finished agents started at or after index `mark`, in start order."""
+        with self._lock:
+            return [(a.task, a.report) for a in self._all[max(0, mark):] if a.done.is_set()]
 
     def wait(self, timeout_s: Any, cancel: threading.Event) -> str:
         try:

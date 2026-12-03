@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Paperduck for students</title>
+<style>
+  @page { size: 1240px 1754px; margin: 0 }
+  * { margin: 0; padding: 0; box-sizing: border-box }
+  html, body { width: 1240px; height: 1754px }
+  body {
+    background: #F4F0E8; color: #1B1915;
+    font-family: "Segoe UI", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { width: 1240px; height: 1754px; padding: 74px 96px 56px; display: flex; flex-direction: column; position: relative }
+  .duck { position: absolute; top: 70px; right: 96px; width: 152px; height: 152px }
+
+  h1 { font-size: 80px; line-height: 0.94; letter-spacing: -0.035em; font-weight: 900 }
+  .rule { width: 104px; height: 7px; background: #B8402A; margin: 26px 0 22px }
+  .deck { font-family: Georgia, serif; font-size: 19.5px; line-height: 1.52; color: #4B463C; max-width: 780px }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 30px; margin: 40px 0 0 }
+  .stat { border-top: 1px solid #C9C1B2; padding-top: 12px }
+  .stat b { display: block; font-size: 46px; line-height: 1; font-weight: 600; letter-spacing: -0.03em }
+  .stat span { display: block; font-size: 12.5px; line-height: 1.4; color: #6B655A; margin-top: 9px }
+
+  .split { display: grid; grid-template-columns: 1fr 1fr; column-gap: 52px; margin-top: 44px; position: relative }
+  .split::before { content: ""; position: absolute; left: 50%; top: 2px; bottom: 4px; width: 1px; background: #DCD5C6 }
+  .colhead { display: flex; align-items: baseline; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid #1B1915; margin-bottom: 18px }
+  .colhead h2 { font-size: 15px; letter-spacing: 0.02em; font-weight: 700 }
+  .colhead em { font-family: Georgia, serif; font-style: italic; font-size: 13.5px; color: #6B655A }
+  .cost .colhead { border-bottom-color: #B8402A }
+  .cost .colhead h2 { color: #B8402A }
+
+  .item { display: grid; grid-template-columns: 26px 1fr; gap: 2px 10px; margin-bottom: 16px }
+  .item .n { font-size: 13px; font-weight: 700; color: #9A9285; padding-top: 4px }
+  .item h3 { font-size: 18.5px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2 }
+  .item p { font-size: 14px; line-height: 1.46; color: #4B463C; margin-top: 4px; grid-column: 2 }
+  .cost .item .n { color: #B8402A }
+  .cost .item h3 { color: #1B1915 }
+  .tag { font-size: 11.5px; color: #8C8477; letter-spacing: 0.01em }
+
+  .switch { background: #1B1915; color: #F0EADD; padding: 30px 34px 28px; margin-top: 30px }
+  .switchtop { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; border-bottom: 1px solid #4A443A; padding-bottom: 12px }
+  .switch h2 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em }
+  .switch .sub { font-family: Georgia, serif; font-style: italic; font-size: 13.5px; color: #B7AF9F }
+  .grid6 { display: grid; grid-template-columns: 1fr 1fr; column-gap: 40px; row-gap: 15px; margin-top: 18px }
+  .ctl { display: grid; grid-template-columns: 9px 1fr; gap: 0 12px }
+  .ctl .dot { width: 5px; height: 5px; background: #C9654B; margin-top: 8px }
+  .ctl h4 { font-size: 15.5px; font-weight: 700; line-height: 1.25; color: #F3EEE2 }
+  .ctl p { font-size: 12.8px; line-height: 1.42; color: #B7AF9F; margin-top: 2px; grid-column: 2 }
+  .declare { margin-top: 18px; padding-top: 14px; border-top: 1px solid #4A443A; font-size: 13.5px; color: #DCD5C5 }
+  .declare b { color: #F3EEE2 }
+
+  .foot { margin-top: auto; padding-top: 22px; border-top: 1px solid #C9C1B2; display: grid; grid-template-columns: 1fr 1fr; gap: 34px }
+  .foot h5 { font-size: 11px; letter-spacing: 0.06em; font-weight: 700; color: #6B655A; margin-bottom: 6px }
+  .foot p { font-size: 10.8px; line-height: 1.5; color: #6B655A }
+  .foot .caveat { font-family: Georgia, serif; font-style: italic; color: #4B463C; font-size: 11.4px }
+</style>
+</head>
+<body>
+<div class="page">
+  <img class="duck" src="docs/images/idle.png" alt="Paperduck, the origami duck">
+
+  <h1>An assistant<br>with hands</h1>
+  <div class="rule"></div>
+  <p class="deck">Paperduck is a free, open-source desktop AI for Windows: a duck perched on your screen that reads your course files, edits drafts, clicks and types, and remembers your conventions. That reach is the point, and the risk. Six gains, six costs, and the switch that answers each one.</p>
+
+  <div class="stats">
+    <div class="stat"><b>94%</b><span>of UK undergraduates used generative AI for assessed work in 2026</span></div>
+    <div class="stat"><b>12%</b><span>put AI-written text straight into submissions, up from 3% in 2024</span></div>
+    <div class="stat"><b>61%</b><span>of genuine essays by non-native English writers were flagged as AI by seven detectors</span></div>
+    <div class="stat"><b>0.58 to 1.14</b><span>pooled learning gain in two meta-analyses, largest when use is guided</span></div>
+  </div>
+
+  <div class="split">
+    <div class="gain">
+      <div class="colhead"><h2>What it gives</h2><em>read, compress, recall, delegate</em></div>
+
+      <div class="item"><div class="n">1.</div><h3>Reads the set text</h3>
+        <p>Opens the PDF, Word file or slide deck and quotes from it, so a summary starts at the reading list instead of the model's memory.</p></div>
+
+      <div class="item"><div class="n">2.</div><h3>Builds the revision sheet</h3>
+        <p>One A4 page, ruled columns, type that shrinks to fit, saved as a printable PDF. Compressing the term into one page is the studying.</p></div>
+
+      <div class="item"><div class="n">3.</div><h3>Remembers your course</h3>
+        <p>Short scoped notes and corrections, searched locally in every later chat: your citation style, your lab's units, your tutor's marking rules.</p></div>
+
+      <div class="item"><div class="n">4.</div><h3>Fans out the reading</h3>
+        <p>Up to twelve read-only sub-agents work through a reading list, four at a time, and report back with links for the main chat to check.</p></div>
+
+      <div class="item"><div class="n">5.</div><h3>Absorbs the drudgery</h3>
+        <p>Watches a long download, renames files, queries the data CSV, keeps a git status HUD, fires a standing errand when the render finishes.</p></div>
+
+      <div class="item"><div class="n">6.</div><h3>Reaches your phone</h3>
+        <p>Paired over Tailscale, bound to the local machine: ask from the bus, peek at a screen, approve an action from bed.</p></div>
+    </div>
+
+    <div class="cost">
+      <div class="colhead"><h2>What it takes</h2><em>integrity, skill, trust, privacy</em></div>
+
+      <div class="item"><div class="n">1.</div><h3>Integrity, by accident</h3>
+        <p>The helper drafts in your voice. Undeclared use is misconduct almost everywhere, and 41% of one 733-student sample had already used AI in ways their rules banned.</p></div>
+
+      <div class="item"><div class="n">2.</div><h3>The skill you skip</h3>
+        <p>Delegation saves effort and can cost the skill: AI dependency is linked to weaker critical thinking, and students describe atrophy in code and maths.</p></div>
+
+      <div class="item"><div class="n">3.</div><h3>The accusation you did not earn</h3>
+        <p>Detectors misread careful, plain, non-native writing as machine text. A polished assisted draft is exactly what gets a second look.</p></div>
+
+      <div class="item"><div class="n">4.</div><h3>Hands that can be moved</h3>
+        <p>The agent edits files and runs commands. A hostile PDF or web page can carry instructions to those tools, and prompt injection is the top LLM risk.</p></div>
+
+      <div class="item"><div class="n">5.</div><h3>Your data leaves the PC</h3>
+        <p>Notes, timetables and placement records go to the model provider under their retention terms. If they name a patient or a pupil, that record just left your school's system.</p></div>
+
+      <div class="item"><div class="n">6.</div><h3>Money, setup, Windows</h3>
+        <p>You buy the API key, you pick a provider, you need Windows. Surveys already see the student digital divide widening, and this sits on the paid side of it.</p></div>
+    </div>
+  </div>
+
+  <div class="switch">
+    <div class="switchtop">
+      <h2>The switch for each cost</h2>
+      <span class="sub">all of these ship in the app today</span>
+    </div>
+    <div class="grid6">
+      <div class="ctl"><div class="dot"></div><h4>Plan mode</h4><p>Reads files and screens, refuses every edit, command, click and save. Turn it on for anything that will be marked.</p></div>
+      <div class="ctl"><div class="dot"></div><h4>Allow once, not always</h4><p>Every command shows its exact line and every edit shows its diff. Destructive ones are allow-once, never blanket.</p></div>
+      <div class="ctl"><div class="dot"></div><h4>Link guard</h4><p>Once it has read your files, a URL it invents needs your yes. Make it print the source before it fetches.</p></div>
+      <div class="ctl"><div class="dot"></div><h4>Secret files stay shut</h4><p>Key files need per-file approval and values are never repeated. Do not paste patient or participant data at all.</p></div>
+      <div class="ctl"><div class="dot"></div><h4>Local sessions, no telemetry</h4><p>Chats sit in your own AppData folder. Read them, purge them on a shared PC, and read your provider's retention terms.</p></div>
+      <div class="ctl"><div class="dot"></div><h4>Budget countdown</h4><p>Rounds and tokens are capped and counted in the chat. Cheap model for reading, best model for the final check.</p></div>
+    </div>
+    <p class="declare"><b>Then declare it.</b> The saved session is already a log of prompts, sources and edits. Quote from it in your AI-use statement.</p>
+  </div>
+
+  <div class="foot">
+    <div>
+      <h5>EVIDENCE</h5>
+      <p>HEPI Student Generative AI Surveys 2025, 2026 (Freeman) &middot; Liang et al., Patterns, 2023 &middot; Stone, Teaching of Psychology, 2025 &middot; Liu, Zuo and Lu, JCAL, 2025 &middot; Mo et al., Computers and Education: AI, 2026 &middot; Tian and Zhang, Nature HSSC, 2026 &middot; Ming and Li, Interactive Technology and Smart Education, 2026 &middot; OWASP Top 10 for LLM Applications, 2025 &middot; FERPA, GDPR and university GenAI guidance, 2025 to 2026</p>
+    </div>
+    <div>
+      <h5>HOW TO READ THIS</h5>
+      <p class="caveat">None of these studies tested Paperduck. They test chatbots, detectors and student samples; the agent-specific risks come from OWASP's threat model, and the pooled learning gains are the authors' own, with publication bias flagged by them. Feature claims were checked against the app's source at version 3.2.9.</p>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

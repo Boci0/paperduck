@@ -271,6 +271,13 @@ def stop_tailscale_serve() -> None:
     _run_tailscale(["serve", "reset"], timeout_s=4.0)
 
 
+# A start can beat Tailscale's own node: a wake from sleep, a service restart or a slow first `status` used to
+# leave the bridge on loopback for the rest of the session, while the persisted `tailscale serve` config kept
+# pointing the MagicDNS name at it and every phone request got a 421. Probe again on this schedule (about ten
+# minutes) and upgrade to Serve as soon as the node answers; the Phone Control toggle stays the manual retry.
+TAILNET_RETRY_S: tuple[float, ...] = (2.0, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0)
+
+
 # ---------------------------------------------------------------------------
 # Mobile HTML UI (Paper-and-Ink palette, CSP nonces, zero innerHTML)
 # ---------------------------------------------------------------------------
@@ -4097,6 +4104,7 @@ class PhoneBridge:
         self.last_error = ""
         self.status_note = ""
         self._serve_owned = False
+        self._retry_cancel: threading.Event | None = None
         self._load_revoked()
 
     @property
@@ -4358,11 +4366,49 @@ class PhoneBridge:
             self.public_url = f"http://127.0.0.1:{local_port}"
             self.mode = "loopback"
             if self._manage_tailscale:
-                self.last_error = "Tailscale is offline; listening on localhost only"
+                self.last_error = "Tailscale not detected; listening on localhost only (retrying in the background)"
 
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
         self._thread.start()
+        if self.mode == "loopback" and self._manage_tailscale:
+            self._start_tailnet_retry()
         return True, self.public_url
+
+    def _start_tailnet_retry(self) -> None:
+        """Re-probe Tailscale after a loopback start. The probe helpers are captured now, so a test's fakes stay
+        in force and a thread outliving its test can never run the real CLI."""
+        cancel = threading.Event()
+        self._retry_cancel = cancel
+        threading.Thread(target=self._retry_tailnet,
+                         args=(cancel, tailscale_info, serve_status_empty, start_tailscale_serve),
+                         name="paperduck-tailnet-retry", daemon=True).start()
+
+    def _retry_tailnet(self, cancel: threading.Event, probe, serve_empty, serve) -> None:
+        for delay in TAILNET_RETRY_S:
+            if cancel.wait(delay):
+                return
+            srv = self._server
+            if srv is None or self.mode != "loopback":
+                return
+            port = int(srv.server_address[1])
+            info = probe()
+            if info is None or not info.dns_name or not info.serve_enabled:
+                continue
+            owned = bool(serve_empty())  # a Serve config that was already there is the user's, not ours
+            ok, res = serve(port, info)
+            if not ok:
+                continue
+            with self._lock:
+                if self._server is None or self.mode != "loopback":
+                    return
+                self.public_url = res
+                self.mode = "tailscale_serve"
+                self._alias_hosts = frozenset(h.lower().rstrip(".")
+                                              for h in (info.ip, info.dns_name, info.host_name) if h)
+                self._serve_owned = owned
+                self.last_error = ""
+                self.status_note = ""
+            return
 
     def _bind_server(self, host: str, port: int) -> _BridgeHTTPServer:
         try:
@@ -4374,6 +4420,9 @@ class PhoneBridge:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._retry_cancel is not None:
+            self._retry_cancel.set()
+            self._retry_cancel = None
         with self._snap_lock:
             self._snap_cache = None
         with self._ver_cond:

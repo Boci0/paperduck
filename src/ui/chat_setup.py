@@ -354,6 +354,13 @@ class ChatSetupMixin:
                         "else is first checked by a reviewer call that sees only what you typed and the action, and "
                         "asks you when it does not plainly match your request. Stop cancels at any time.")
         auto.triggered.connect(lambda checked=False: self._pick(auto=checked))
+        yolo = menu.addAction("YOLO mode (never ask, no reviewer)")
+        yolo.setCheckable(True)
+        yolo.setChecked(getattr(p, "yolo", False))
+        yolo.setToolTip("Every approval is granted at once: edits, commands, clicks, MCP, secrets, links, installs. "
+                        "No reviewer runs, so nothing double-checks an action against what you asked. Destructive "
+                        "and untrusted actions still leave a card in the chat; everything else runs silently.")
+        yolo.triggered.connect(lambda checked=False: self._pick(yolo=checked))
         if is_gemini(p.base_url):
             dec_menu = style_menu(QMenu("Decision safeguard", menu))
             menu.addMenu(dec_menu)
@@ -416,7 +423,8 @@ class ChatSetupMixin:
     def _pick(self, model: str | None = None, thinking: str | None = None, auto: bool | None = None,
               screen_thinking: str | None = None, helper_model: str | None = None,
               decision_mode: str | None = None, decision_model: str | None = None,
-              gemini_tier: str | None = None, gemini_stateful: bool | None = None) -> None:
+              gemini_tier: str | None = None, gemini_stateful: bool | None = None,
+              yolo: bool | None = None) -> None:
         p = self._plugin
         if model is not None and valid_model(model):
             p.model = model
@@ -425,6 +433,8 @@ class ChatSetupMixin:
             p.thinking = thinking
         if auto is not None:
             p.auto = auto
+        if yolo is not None:
+            p.yolo = bool(yolo)
         if screen_thinking == "" or screen_thinking in THINKING_LEVELS:
             p.screen_thinking = screen_thinking
         if helper_model == "" or (helper_model is not None and valid_model(helper_model)):

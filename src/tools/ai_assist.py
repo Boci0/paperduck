@@ -240,7 +240,7 @@ SYSTEM_PROMPT = (
     "Search the web for anything recent, factual or uncertain, and fetch a page when its snippet is not enough.\n\n"
     "Core Workflow:\n"
     "(1) Know what done looks like; ask one question only when the answer changes the result and looking cannot settle it, otherwise decide and go. "
-    "(2) Look before acting: inspect files, symbols, clipboard, or screen first; never guess paths, names, or versions. "
+    "(2) Look before acting: inspect files, symbols, clipboard, or screen first; never guess paths, names, versions or limits, and search the whole project, not just one folder, before saying something does not exist. "
     "(3) Use the most precise tool: files, CLIs, APIs, and COM beat clicking. Use search_tools to activate deferred tool groups or MCP servers when needed. "
     "(4) Batch independent searches and reads together in one turn (they run concurrently), and use batch_read/query_files/edit_files to save rounds. Delete scratch files you created.\n\n"
     "Coding & Verification:\n"
@@ -3167,6 +3167,8 @@ class AiAssistPlugin:
         self.model = PRESETS["deepseek"][2]
         self.thinking = "off"
         self.auto = False  # auto mode: all chat confirmations in ai_chat answer themselves without asking
+        self.plan = False  # plan mode: research and answer with a plan; every PC-changing tool is refused
+        self.yolo = False  # yolo mode: every approval is granted at once, with no reviewer call and no card
         self.screen_thinking = ""  # thinking once an answer drives the screen; "" keeps `thinking`
         self.helper_model = ""  # optional faster/cheaper model for review, compaction, and low-effort sub-agents
         self.decision_mode = "balanced"  # Gemini Decisions API safeguard: off, strict, balanced, autonomous
@@ -3306,7 +3308,7 @@ class AiAssistPlugin:
     def to_dict(self) -> dict[str, Any]:
         return {"provider": self.provider, "base_url": self.base_url, "model": self.model,
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
-                "helper_model": self.helper_model, "auto": self.auto,
+                "helper_model": self.helper_model, "auto": self.auto, "plan": self.plan, "yolo": self.yolo,
                 "decision_mode": self.decision_mode, "decision_model": self.decision_model,
                 "gemini_tier": self.gemini_tier, "gemini_stateful_chain": self.gemini_stateful}
 
@@ -3330,6 +3332,8 @@ class AiAssistPlugin:
         elif data.get("low_effort") is True:  # before thinking levels: a checkbox for reasoning_effort low
             self.thinking = "low"
         self.auto = data.get("auto") is True
+        self.plan = data.get("plan") is True
+        self.yolo = data.get("yolo") is True
         self.screen_thinking = data.get("screen_thinking") if data.get("screen_thinking") in THINKING_LEVELS else ""
         hm = data.get("helper_model")
         if isinstance(hm, str) and (hm == "" or valid_model(hm)):

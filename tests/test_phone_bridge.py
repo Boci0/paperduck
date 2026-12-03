@@ -220,6 +220,33 @@ def test_tailscale_serve_and_fallback_selection(monkeypatch: pytest.MonkeyPatch)
     bridge.stop()
 
 
+def test_loopback_start_upgrades_when_tailscale_appears_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A start that beats Tailscale must not stay on localhost: the background probe upgrades it to Serve."""
+    info = TailscaleInfo(dns_name="duckbox.tail123.ts.net", ip="10.0.0.5", backend_state="Running", host_name="duckbox")
+    answers: list[Any] = [None, info]
+    monkeypatch.setattr(phone_bridge, "TAILNET_RETRY_S", (0.01, 0.02, 0.05, 0.2, 1.0))
+    monkeypatch.setattr(phone_bridge, "tailscale_info", lambda: answers.pop(0) if answers else info)
+    monkeypatch.setattr(phone_bridge, "serve_status_empty", lambda: True)
+    served: list[int] = []
+    monkeypatch.setattr(phone_bridge, "start_tailscale_serve",
+                        lambda port, _i=None: served.append(port) or (True, f"https://{info.dns_name}"))
+
+    bridge = PhoneBridge(_dummy_handlers({}, []), port=0, token="retry_tok_123456", manage_tailscale=True)
+    try:
+        ok, url = bridge.start()
+        assert ok and bridge.mode == "loopback" and url.startswith("http://127.0.0.1:")
+        assert not bridge._host_allowed(info.dns_name)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and bridge.mode != "tailscale_serve":
+            time.sleep(0.02)
+        assert bridge.mode == "tailscale_serve" and bridge.public_url == f"https://{info.dns_name}"
+        assert served == [bridge.bound_port]
+        assert bridge._host_allowed(info.dns_name) and bridge._host_allowed("127.0.0.1")
+        assert bridge.last_error == ""
+    finally:
+        bridge.stop()
+
+
 def test_qt_chat_remote_send_steer_approve_and_menu() -> None:
     from PyQt6.QtWidgets import QApplication
     from src.ui.ai_chat import AiChat

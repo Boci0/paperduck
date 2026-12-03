@@ -180,6 +180,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._job: AiJob | None = None
         self._auto_send = False  # a macro's `ask` step: send once images are read and no reply is pending
         self._allowed: set[str] = set()  # what the user allowed for this chat: "mcp:<server>", "edit_file", ...
+        self._answered_in_plan = False  # the answer now on screen was produced in plan mode (it offers Execute)
         self._pending: list[Callable[[str | None], None]] = []  # open Allow/Deny prompts (parallel calls can ask at once)
         self._remote_approvals: list[dict[str, Any]] = []
         self._approval_answers: dict[str, Callable[[str | None], None]] = {}
@@ -255,9 +256,22 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._title.clicked.connect(self._open_model_menu)
         self._title.setFont(ui_font(8.5))
         self._title.setStyleSheet(f"color: {TEXT_DIM_HEX};")
-        titles.addWidget(self._name)
+        names = QHBoxLayout()
+        names.setContentsMargins(0, 0, 0, 0)
+        names.setSpacing(2)
+        names.addWidget(self._name, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._plan_chip = _ClickLabel("\u00b7 plan")
+        self._plan_chip.setFont(ui_font(9))  # same size and weight as the Ready text it sits beside
+        self._plan_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._plan_chip.setToolTip("Plan mode: read and research only. Nothing on the PC changes until you turn it "
+                                   "off; the answer is a plan you can approve.")
+        self._plan_chip.clicked.connect(self.toggle_plan)
+        names.addWidget(self._plan_chip, 0, Qt.AlignmentFlag.AlignVCenter)  # on the name line, never stealing
+        names.addStretch(1)  # width from the model line below
+        titles.addLayout(names)
         titles.addWidget(self._title)
         header.addLayout(titles, 1)
+        self._sync_plan_chip()
         self._width_btn = IconButton("wide", "Widen chat", size=28)
         self._width_btn.clicked.connect(self.toggle_width)
         self._history_btn = IconButton("history", "Saved chats", size=28)
@@ -531,6 +545,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         """Ask with fixed `messages`, or with a chat `history`, summarizing its older turns first once it passes
         COMPACT_AT (auto-compact; `_on_done` swaps the summary into the chat's own history)."""
         p = self._plugin
+        self._answered_in_plan = bool(getattr(p, "plan", False))  # this answer plans, so it offers Execute
         url, key, model, thinking = p.base_url, load_key(p.base_url), p.model, p.thinking
         screen = p.screen_thinking
         self._asked = (model, thinking)
@@ -799,6 +814,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._save_session()
         row, _label = self._add_row("assistant", reply.text, markdown=True)
         self._add_details(row, reply)
+        if getattr(self, "_answered_in_plan", False) and not self._remote_only:
+            self._add_execute_row(row)  # a plan the user can start with one click
+        if not self._remote_only and getattr(self._tool_host, "checkpoint", None) is not None:
+            self._add_undo_row(row)  # this answer changed files: one click puts them back
         self._scroll_target = row
         if not self._remote_only:
             play_cue("reply")
@@ -815,6 +834,63 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if self._auto_send and self._job is None and not any(a.pending for a in self._attachments):
             self._auto_send = False
             self.send()
+
+    def _add_execute_row(self, row: QWidget) -> None:
+        """Under a plan-mode answer: one click leaves plan mode and starts the work in this chat."""
+        go = _ClickLabel("Execute this plan")
+        go.setFont(ui_font(8))
+        go.setStyleSheet(f"color: {ACCENT_HEX}; padding: 0 2px; text-decoration: underline;")
+        go.setCursor(Qt.CursorShape.PointingHandCursor)
+        go.setToolTip("Turn plan mode off and start executing this plan here")
+        go.clicked.connect(self._execute_plan)
+        row.layout().addWidget(go, 0, Qt.AlignmentFlag.AlignLeft)
+        go.show()  # a widget added to a row already on screen stays hidden until Qt's queued show
+
+    def _execute_plan(self) -> None:
+        """The plan was approved: plan mode off, then the same chat runs it."""
+        if self._job is not None:
+            return
+        self._answered_in_plan = False
+        self._plugin.plan = False
+        self._sync_plan_chip()
+        self._refresh_title()
+        self.send_prompt("Proceed with the plan above.")
+        self.remote_changed.emit()
+
+    def _add_undo_row(self, row: QWidget) -> None:
+        """Under an answer that changed files: the snapshot taken before its first edit, one click away."""
+        checkpoint = getattr(self._tool_host, "checkpoint", None)
+        root = getattr(checkpoint, "root", None)
+        link = _ClickLabel("Undo file changes")
+        link.setFont(ui_font(8))
+        link.setStyleSheet(f"color: {TEXT_HEX}; padding: 0 2px; text-decoration: underline;")
+        link.setCursor(Qt.CursorShape.PointingHandCursor)
+        link.setToolTip(f"Restore files in {root} to how they were before this answer. Nothing outside that folder "
+                        "is changed: a message sent, an upload or a pushed commit cannot be undone."
+                        if root else "Restore the files this answer changed. Nothing outside the Project Folder is "
+                                      "changed: a message sent, an upload or a pushed commit cannot be undone.")
+        link.clicked.connect(lambda: self._undo_answer(link))
+        row.layout().addWidget(link, 0, Qt.AlignmentFlag.AlignLeft)
+        link.show()
+
+    def _undo_answer(self, link: _ClickLabel) -> None:
+        """Roll this answer's edits back through the checkpoint the host took before its first mutation."""
+        host = self._tool_host
+        checkpoint = getattr(host, "checkpoint", None)
+        if checkpoint is None or self._job is not None:
+            return
+        from src.tools.checkpoints import revert_checkpoint
+
+        link.setText("Undoing...")
+        try:
+            out = revert_checkpoint(checkpoint)
+        except Exception as exc:  # a broken repo must not take the chat down with it
+            out = f"error: undo failed ({exc})"
+        host.checkpoint = None  # one undo per answer: a second click cannot roll back someone else's work
+        self.add_note(out if out.startswith("error") else f"Undid this answer's file changes. {out}")
+        link.setText("Undo failed" if out.startswith("error") else "Undone")
+        link.setStyleSheet(f"color: {TEXT_DIM_HEX}; padding: 0 2px;")
+        self._refresh_title()
 
     def _add_details(self, row: QWidget, reply: AiReply) -> None:
         """Dim line under a reply, plus a Show reasoning toggle when the model returned its thinking."""
@@ -1107,6 +1183,21 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             return
         intro, _sep, detail = text.partition("\n\n")  # the command, diff or note is shown apart from the question
         card = _Card("Permission needed", ACCENT_HEX)
+        if getattr(self._plugin, "yolo", False):
+            # YOLO: nothing is asked and no reviewer runs. Only a destructive or untrusted action leaves a trace.
+            if danger or untrusted:
+                card.set_header(f"YOLO-approved  -  {what}", DANGER_HEX if danger or untrusted else TEXT_DIM_HEX)
+                card.body.addWidget(ChatText(intro, pt=9))
+                if detail:
+                    code = ChatText(detail, pt=8.5)
+                    code.setFont(QFont("Consolas", 9))
+                    code.document().setDocumentMargin(6)
+                    code.setStyleSheet(f"QTextBrowser {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX}; }}")
+                    card.body.addWidget(code)
+                self._append(card)
+                self.remote_changed.emit()
+            done(True)
+            return
         if danger:
             card.set_header(f'Destructive command ("{danger[:30]}") - check it', DANGER_HEX)
         elif untrusted:
@@ -1652,12 +1743,32 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         scr = f", screen {scr_level}" if scr_level else ""
         name = self._model_name(p.model)
         host = f" @ {p.host}" if p.provider == "custom" else ""  # a preset's host is in the tooltip; it cut the line
-        self._title.setText(f"{name or p.model or 'No model'}{thinking}{scr}{', auto' if p.auto else ''}{host}  \u25BE")
+        self._title.setText(f"{name or p.model or 'No model'}{thinking}{scr}"
+                            f"{', yolo' if getattr(p, 'yolo', False) else ', auto' if p.auto else ''}"
+                            f"{host}  \u25BE")  # plan state lives on the chip, not here: the line is narrow
         self._title.setToolTip((f"{name}, requested as {p.model}" if name and name != p.model else p.model)
                                + f" @ {p.host}."
                                + (f" Balance {self._balance[1]:,.2f} {self._balance[0]}."
                                   if self._balance and is_deepseek(p.base_url) else "")
                                + " Switch model or thinking level")
+
+    def _sync_plan_chip(self) -> None:
+        """PLAN chip: dim when off, accent and bold while plan mode holds every mutating tool back."""
+        on = bool(getattr(self._plugin, "plan", False))
+        chip = getattr(self, "_plan_chip", None)
+        if chip is None:
+            return
+        chip.setText("\u00b7 plan")  # constant width: only the colour changes, so the name line never reflows
+        chip.setStyleSheet(f"color: {ACCENT_HEX if on else TEXT_DIM_HEX}; padding: 0;")
+
+    def toggle_plan(self) -> None:
+        p = self._plugin
+        p.plan = not bool(getattr(p, "plan", False))
+        self._sync_plan_chip()
+        self._refresh_title()
+        self._set_status("Plan mode on: reading and researching only, nothing changes" if p.plan
+                         else "Plan mode off: tools can change the PC again")
+        self.remote_changed.emit()
 
     def show_setup(self, message: str = "") -> None:
         self._load_setup()
