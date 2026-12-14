@@ -228,7 +228,7 @@ def verified_bundle(data: bytes, sig_text: bytes, tag: str, public: bytes | None
     if not verify(public or RELEASE_PUBLIC_KEY, data, signature):
         raise ValueError("bad signature")
     version = zip_version(data)
-    if not version or parse_version(version) != parse_version(tag) or not is_newer(version, current):
+    if not version or version.removeprefix("v") != tag.removeprefix("v") or not is_newer(version, current):
         raise ValueError("version mismatch")
     return data
 

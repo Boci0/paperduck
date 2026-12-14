@@ -141,11 +141,12 @@ class VoiceBar(QWidget):
         self._complete_seconds: float | None = None
         self._served = ""
         self._levels: dict[str, int] = {}
+        self._test_peaks: dict[str, int] = {}
         self._failed_sources: set[str] = set()
         self._checking = False
         self._check_timer = QTimer(self)
         self._check_timer.setSingleShot(True)
-        self._check_timer.timeout.connect(self.stop_listening)
+        self._check_timer.timeout.connect(self._finish_audio_test)
         self._watchdog = QTimer(self)
         self._watchdog.setInterval(500)
         self._watchdog.timeout.connect(self._check_timeout)
@@ -194,7 +195,7 @@ class VoiceBar(QWidget):
         top.setSpacing(4)
 
         self._listen_btn = QPushButton("Listen", self)
-        self._listen_btn.setToolTip("Listen sends selected audio to your transcription provider. Stop ends capture.")
+        self._listen_btn.setToolTip("Listen sends selected audio to your transcription provider.")
         self._listen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._listen_btn.setStyleSheet(self._btn_idle_css)
         self._listen_btn.clicked.connect(self.toggle_listening)
@@ -581,9 +582,25 @@ class VoiceBar(QWidget):
             self.stop_listening()
         super().hideEvent(event)
 
+    def _finish_audio_test(self) -> None:
+        if not self._checking:
+            return
+        results = []
+        for who in self._levels:
+            peak = self._test_peaks.get(who)
+            if who in self._failed_sources:
+                result = "unavailable"
+            elif peak is None:
+                result = "no data"
+            else:
+                result = f"{peak}%" if peak else "quiet"
+            results.append(f"{who}: {result}")
+        self.stop_listening()
+        self._set_status("Test peaks: " + "  |  ".join(results))
+
     def _test_audio(self) -> None:
         if self._checking:
-            self.stop_listening()
+            self._finish_audio_test()
             return
         if self._listening:
             return
@@ -773,6 +790,7 @@ class VoiceBar(QWidget):
         self._mode = "Paused"
         self._active_ids.clear()
         self._levels.clear()
+        self._test_peaks.clear()
         self._failed_sources.clear()
         self._render_stats()
         self._check.setText("Test audio")
@@ -852,8 +870,9 @@ class VoiceBar(QWidget):
                 self.add_transcript(ready.speaker, ready.text)
 
     def clear_transcript(self) -> None:
-        restart = self._listening
-        if restart:
+        # Clearing text must not activate a source that came back after a disconnect.
+        active = self._active_ids.copy() if self._listening else None
+        if active is not None:
             self.stop_listening()
         self.dismiss_offer()
         self._entries.clear()
@@ -869,8 +888,8 @@ class VoiceBar(QWidget):
         self._ask_btn.setEnabled(False)
         self._clear_btn.setEnabled(False)
         self._edit_btn.setEnabled(False)
-        if restart:
-            self.start_listening()
+        if active is not None:
+            self.start_listening(selected=active)
         else:
             self._toggle.setChecked(False)
             self.resized.emit()
@@ -983,6 +1002,8 @@ class VoiceBar(QWidget):
                 self._set_status("Audio disconnected. Check Devices and retry.", error=True)
         elif kind == "level" and isinstance(value, (float, int)):
             level = max(0, min(100, round(100 * value)))
+            if self._checking:
+                self._test_peaks[speaker] = max(level, self._test_peaks.get(speaker, 0))
             if self._levels.get(speaker) == level:
                 return
             self._levels[speaker] = level

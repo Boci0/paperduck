@@ -105,10 +105,25 @@ or screen, a link it made up itself shows you the full address first before it c
 
 ### Interview Mode
 
-Enable **Settings > Interview Mode**, then open AI Chat. Choose your audio source and click
-**Listen** to start transcription. Only use meeting audio with permission. **Pause** stops capture
-and keeps the transcript. **Transcript** expands the conversation. Turn **Auto** off to send
-questions manually with **Ask**.
+Enable **Settings > Interview Mode**, then open AI Chat. Use meeting audio only with permission.
+
+1. Choose **Meeting only** for speaker audio, **Mic only** for your voice, or **Other + You**
+   for both. Use **Devices** to select a specific output or microphone.
+2. Click **Test audio** and speak or play a sample. The ten-second check stays on your PC.
+   It reports the highest level for each source. If a source is quiet, check its volume.
+   If it's unavailable, reconnect it or choose another device.
+3. Click **Listen** to send audio to your transcription provider. **Auto** answers questions
+   from the meeting. For manual control, turn it off and click **Ask** when ready.
+4. **Pause** stops capture and keeps the transcript. **Transcript** expands the conversation.
+   **Clear** removes local transcript entries and queued questions. Listening continues if active.
+
+Open **Stats** to check devices, transcription mode and response times. If Gemini Live drops,
+Paperduck can transcribe short clips while it retries. If a microphone reconnects during a
+meeting, pause and resume to use it again.
+
+**Window** asks for permission to share the visible app for questions about the screen.
+Overlapping windows may appear in the image. Pause to stop sharing. For spoken tasks, **Draft**
+puts the request in chat for review and **Use cursor** asks for confirmation before acting.
 
 Paperduck displays silent key points. **Shorter**, **Explain** and **Example** request another
 version without a new screenshot. With Gemini 4 Hydrogen selected, leave the helper model unset

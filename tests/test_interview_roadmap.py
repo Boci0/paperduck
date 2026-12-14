@@ -352,6 +352,35 @@ def audio_session(chat, monkeypatch):
     bar.stop_listening()
 
 
+def test_clear_keeps_reconnected_mic_off_until_resume(audio_session):
+    bar, devices, starts = audio_session
+    bar.start_listening()
+    devices["You"][1].pop("mic")
+    bar._devices_changed()
+    devices["You"][1]["mic"] = "Desk mic"
+    bar._devices_changed()
+    bar.clear_transcript()
+    assert bar.listening and starts[-1][0] == "meeting"
+    bar.stop_listening()
+    bar.start_listening()
+    assert starts[-1][1]["mic_id"] == "mic"
+
+
+def test_audio_test_reports_highest_levels_and_resets(audio_session):
+    bar, devices, _ = audio_session
+    bar._test_audio()
+    bar._capture._on_level("You", .27)
+    bar._capture._on_level("You", .02)
+    bar._capture._on_level("Other", 0)
+    bar._check_timer.timeout.emit()
+    assert "You: 27%" in bar._status.text() and "Other: quiet" in bar._status.text()
+    devices["Other"][1].clear()
+    bar._test_audio()
+    bar._check.click()
+    assert "Other: unavailable" in bar._status.text() and "You: no data" in bar._status.text()
+    assert not bar._checking and not bar._test_peaks
+
+
 def test_headphones_and_default_mic_pin(audio_session):
     bar, devices, starts = audio_session
     assert bar.start_listening()

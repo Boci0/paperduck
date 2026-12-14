@@ -117,6 +117,20 @@ def _sig(data: bytes, secret: bytes = _TEST_SECRET) -> bytes:
     return signing.sign(secret, data).hex().encode() + b"\n"
 
 
+def test_stable_release_upgrades_beta_and_requires_matching_tag(tmp_path) -> None:
+    from scripts.release import sign_bundle
+
+    stable = _bundle("3.3.2")
+    assert updater.verified_bundle(stable, _sig(stable), "v3.3.2", _TEST_PUBLIC, "3.3.2-beta.4") == stable
+    beta = _bundle("3.3.2-beta.4")
+    with pytest.raises(ValueError, match="version mismatch"):
+        updater.verified_bundle(beta, _sig(beta), "v3.3.2", _TEST_PUBLIC, "3.3.1")
+    path = tmp_path / "paperduck.zip"
+    path.write_bytes(beta)
+    with pytest.raises(SystemExit, match="declares version"):
+        sign_bundle(_TEST_SECRET, path, "v3.3.2")
+
+
 def test_verified_bundle_rejects_tampering_wrong_key_and_replays() -> None:
     data = _bundle("1.0.0")
     assert updater.verified_bundle(data, _sig(data), "v1.0.0", _TEST_PUBLIC, "0.9.2") == data

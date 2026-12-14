@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.signing import public_key, sign, verify  # noqa: E402
-from src.updater import FROZEN_ASSET, FROZEN_EXE, RELEASE_PUBLIC_KEY, SOURCE_ASSET, parse_version, zip_version  # noqa: E402
+from src.updater import FROZEN_ASSET, FROZEN_EXE, RELEASE_PUBLIC_KEY, SOURCE_ASSET, zip_version  # noqa: E402
 
 KEY_FILE = Path.home() / ".paperduck-signing" / "release_ed25519.key"
 DIST = ROOT / "dist"
@@ -66,7 +66,7 @@ def sign_bundle(secret: bytes, zip_path: Path, tag: str) -> Path:
     data = zip_path.read_bytes()
     declared = zip_version(data).lstrip("v")
     expected = tag.lstrip("v")
-    if parse_version(declared) != parse_version(expected) or ("-" in expected and declared != expected):
+    if declared != expected:
         sys.exit(f"{zip_path.name} declares version {zip_version(data)!r}, not {tag}")
     signature = sign(secret, data)
     if not verify(RELEASE_PUBLIC_KEY, data, signature):
