@@ -44,7 +44,7 @@ QMenu {{
     font-size: 10pt;
 }}
 QMenu::item {{
-    padding: 5px 30px 5px 12px;
+    padding: 6px 30px 6px 13px;
     margin: 0;
     border-radius: 6px;
     background: transparent;
@@ -59,7 +59,7 @@ QMenu::item:disabled {{
 QMenu::separator {{
     height: 1px;
     background: {rgba_css(HAIRLINE_RGBA)};
-    margin: 5px 10px;
+    margin: 5px 12px;
 }}
 QMenu::indicator {{
     width: 14px;
@@ -459,6 +459,11 @@ class PetContextMenu(QMenu):
                 act.triggered.connect(lambda _checked=False, c=f"theme:{key}": on_tool_action(c))
                 self.theme_menu.addAction(act)
             self.settings_menu.addMenu(self.theme_menu)
+
+        if on_tool_action is not None:
+            gallery = self.settings_menu.addAction("Paperduck Gallery...")
+            connect(gallery, "pet:gallery")
+            self.plugin_actions["pet:gallery"] = gallery
 
         # Shortcut hints elsewhere in the menu follow rebound hotkeys (snip:<mode>, ai:chat, pet:toggle_capture_hide)
         for _label, combo, mode in hotkeys:

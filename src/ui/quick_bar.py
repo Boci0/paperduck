@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QWidget
 from src.ui.theme import (
     ACCENT_HEX,
     HOVER_RGBA,
-    OUTLINE_RGBA,
     SHADOW,
     TEXT_DIM_HEX,
     TEXT_HEX,
@@ -45,16 +44,16 @@ class QuickCommandBar(QWidget):
         self._ctx.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._ctx.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._ctx.setStyleSheet(
-            f"color: {ACCENT_HEX}; background: {rgba_css(OUTLINE_RGBA)}; "
+            f"color: {ACCENT_HEX}; background: {rgba_css(HOVER_RGBA)}; "
             "border-radius: 6px; padding: 0 8px;"
         )
         self._ctx.hide()
         layout.addWidget(self._ctx, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._input = QLineEdit(self)
-        self._input.setFont(ui_font(10))
+        self._input.setFont(ui_font(11))
         self._input.setFixedHeight(26)
-        self._input.setPlaceholderText("Ask Paperduck...")
+        self._input.setPlaceholderText("Ask Paperduck")
         self._input.setStyleSheet(
             f"QLineEdit {{ border: none; background: transparent; color: {TEXT_HEX}; padding: 0; }}"
         )

@@ -12,8 +12,10 @@ import sys
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF
-from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
+from PyQt6.QtWidgets import QComboBox, QWidget
+
+from src.graphics.palette import DARK, LIGHT, ON_YOLK, YOLK
 
 RGBA = tuple[int, int, int, int]
 
@@ -59,39 +61,22 @@ def _system_is_light() -> bool:
 IS_LIGHT: bool = _system_is_light()
 
 # Opaque panels: Qt has no backdrop blur and translucent menus let busy windows bleed through text
-if IS_LIGHT:
-    GLASS_RGBA: RGBA = (250, 248, 243, 255)  # warm paper
-    GLASS_RAISED_RGBA: RGBA = (240, 236, 227, 255)  # a sheet underneath
-    OUTLINE_RGBA: RGBA = (222, 215, 201, 255)  # paper edge
-    SHINE_RGBA: RGBA = (255, 255, 255, 200)  # top edge catching the light
-    HAIRLINE_RGBA: RGBA = (60, 50, 30, 30)  # separators
-    HOVER_RGBA: RGBA = (196, 140, 10, 34)  # yolk wash
-    FOLD_RGBA: RGBA = (226, 216, 196, 255)  # the dog-eared corner's underside
-    BUBBLE_RGBA: RGBA = (240, 233, 214, 255)  # your chat messages
-    SHADOW_RGBA: RGBA = (60, 45, 20, 22)
-    TEXT_HEX, TEXT_DIM_HEX = "#1D1C22", "#77736B"
-    ACCENT_HEX = "#A86F00"  # yolk, deepened for contrast on paper
-    DANGER_HEX = "#C9472C"  # the duck's vermilion beak
-    SLEEP_HEX = "#6E6C93"  # dusk ink
-    ON_ACCENT_HEX = "#FFFFFF"
-else:
-    GLASS_RGBA = (28, 27, 32, 255)  # ink
-    GLASS_RAISED_RGBA = (38, 37, 44, 255)
-    OUTLINE_RGBA = (54, 52, 61, 255)
-    SHINE_RGBA = (255, 255, 255, 18)
-    HAIRLINE_RGBA = (255, 255, 255, 22)
-    HOVER_RGBA = (242, 190, 58, 30)
-    FOLD_RGBA = (68, 65, 76, 255)
-    BUBBLE_RGBA = (52, 49, 44, 255)
-    SHADOW_RGBA = (0, 0, 0, 40)
-    TEXT_HEX, TEXT_DIM_HEX = "#EFECE5", "#9B978E"
-    ACCENT_HEX = "#F2BE3A"  # the duck's yolk yellow: the one accent
-    DANGER_HEX = "#EE7A5C"  # vermilion, lifted for text on ink
-    SLEEP_HEX = "#A3A1C4"
-    ON_ACCENT_HEX = "#1D1C22"
+COLORS = LIGHT if IS_LIGHT else DARK
+GLASS_RGBA: RGBA = QColor(COLORS["paper"]).getRgb()
+GLASS_RAISED_RGBA: RGBA = QColor(COLORS["raised"]).getRgb()
+OUTLINE_RGBA: RGBA = QColor(COLORS["line"]).getRgb()
+BUBBLE_RGBA: RGBA = QColor(COLORS["bubble"]).getRgb()
+HAIRLINE_RGBA: RGBA = (36, 33, 24, 32) if IS_LIGHT else (255, 255, 255, 27)
+HOVER_RGBA: RGBA = (184, 119, 0, 25) if IS_LIGHT else (255, 203, 83, 29)
+FOLD_RGBA: RGBA = (235, 223, 197, 255) if IS_LIGHT else (80, 76, 65, 255)
+SHADOW_RGBA: RGBA = (42, 34, 20, 22) if IS_LIGHT else (0, 0, 0, 48)
+TEXT_HEX, TEXT_DIM_HEX = COLORS["ink"], COLORS["dim"]
+ACCENT_HEX, ON_ACCENT_HEX = COLORS["accent"], COLORS["on-accent"]
+DANGER_HEX = COLORS["danger"]
+SLEEP_HEX = "#656287" if IS_LIGHT else "#B6B6E2"
 
 FONT_FAMILY: str = "Segoe UI Variable Text" if os.path.exists(r"C:\Windows\Fonts\SegUIVar.ttf") else "Segoe UI"
-RADIUS: int = 10  # panel corners
+RADIUS: int = 12  # panel corners
 FOLD: int = 12  # dog-ear size on panels
 SHADOW: int = 4  # soft shadow margin reserved inside menu widgets
 PIXEL: int = 2  # small stroke / gap unit kept for HUD bars and markers
@@ -146,8 +131,8 @@ def panel_path(rect: QRectF, radius: float = RADIUS, fold: float = 0.0) -> QPain
 
 def paint_panel(painter: QPainter, rect: QRect, fill: QColor | None = None, border: QColor | None = None, *,
                 radius: float = RADIUS, fold: bool = True, shadow: int = 0) -> None:
-    """Folded-paper panel: soft shadow (inside `shadow` px of margin), rounded body, hairline edge, a lit top
-    edge and a dog-eared top-right corner."""
+    """Folded-paper panel: soft shadow (inside `shadow` px of margin), rounded body, hairline edge and a dog-eared
+    top-right corner."""
     fill = fill or qcolor(GLASS_RGBA)
     border = border or qcolor(OUTLINE_RGBA)
     painter.save()
@@ -163,14 +148,9 @@ def paint_panel(painter: QPainter, rect: QRect, fill: QColor | None = None, bord
             painter.drawRoundedRect(body.adjusted(-i, -i + 2, i, i + 1), radius + i, radius + i)
     size = min(FOLD, body.width() / 4, body.height() / 3) if fold else 0.0
     path = panel_path(body, min(radius, body.height() / 2, body.width() / 2), size)
-    grad = QLinearGradient(body.topLeft(), body.bottomLeft())
-    grad.setColorAt(0, fill.lighter(104) if not IS_LIGHT else fill)
-    grad.setColorAt(1, fill)
     painter.setPen(QPen(border, 1.0))
-    painter.setBrush(grad)
+    painter.setBrush(fill)
     painter.drawPath(path)
-    painter.setPen(QPen(qcolor(SHINE_RGBA), 1.0))
-    painter.drawLine(QPointF(body.left() + radius, body.top() + 1), QPointF(body.right() - max(size, radius) - 1, body.top() + 1))
     if size:
         r, t = body.right(), body.top()
         painter.setPen(QPen(border, 1.0))
@@ -194,6 +174,27 @@ def install_panel_frame(widget: QWidget) -> None:
     widget.installEventFilter(_PanelFrame(widget))  # owned by the widget: a shared filter dies with its QApplication
 
 
+class PaperCombo(QComboBox):
+    """Native picker behavior with a small ink chevron on the paper surface."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(TEXT_HEX if self.isEnabled() else TEXT_DIM_HEX), 1.25))
+        x, y = self.width() - 12, self.height() / 2
+        painter.drawPolyline(QPolygonF([QPointF(x - 3.5, y - 1.5), QPointF(x, y + 2), QPointF(x + 3.5, y - 1.5)]))
+        painter.end()
+
+
+TAB_STYLESHEET = f"""
+QTabWidget::pane {{ border: none; border-top: 1px solid {rgba_css(OUTLINE_RGBA)}; padding: 6px 0; }}
+QTabBar::tab {{ color: {TEXT_DIM_HEX}; background: transparent; padding: 9px 13px;
+    border-bottom: 2px solid transparent; font-weight: 600; }}
+QTabBar::tab:hover {{ color: {TEXT_HEX}; }}
+QTabBar::tab:selected {{ color: {TEXT_HEX}; border-bottom-color: {YOLK}; }}
+"""
+
 # App-wide: Qt-owned popups and dialogs (tooltips, QInputDialog, combo lists, checkboxes, text selection)
 APP_STYLESHEET = f"""
 QToolTip {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX}; border: 1px solid {rgba_css(OUTLINE_RGBA)};
@@ -206,6 +207,7 @@ QInputDialog QLineEdit:focus {{ border-color: {ACCENT_HEX}; }}
 QInputDialog QPushButton {{ background: transparent; color: {TEXT_HEX}; border: 1px solid {rgba_css(OUTLINE_RGBA)};
     border-radius: 6px; padding: 5px 14px; min-width: 56px; }}
 QInputDialog QPushButton:hover {{ background: {rgba_css(HOVER_RGBA)}; color: {ACCENT_HEX}; }}
+PaperCombo::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX};
     border: 1px solid {rgba_css(OUTLINE_RGBA)}; outline: none; padding: 4px;
     selection-background-color: {rgba_css(HOVER_RGBA)}; selection-color: {ACCENT_HEX}; }}

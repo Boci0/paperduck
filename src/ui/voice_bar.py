@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import html
 import queue
 import re
 import threading
@@ -15,7 +14,6 @@ from dataclasses import dataclass
 from PyQt6.QtCore import QAbstractNativeEventFilter, QCoreApplication, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -37,16 +35,19 @@ from src.tools.voice_stt import (
     format_interview_prompt,
     latest_other_preview,
     resolve_stt_backend,
+    speech_label,
     stt_status_label,
     transcribe_wav,
 )
 from src.ui.theme import (
+    PaperCombo,
     ACCENT_HEX,
     DANGER_HEX,
     FONT_FAMILY,
     GLASS_RAISED_RGBA,
     HOVER_RGBA,
-    ON_ACCENT_HEX,
+    ON_YOLK,
+    YOLK,
     OUTLINE_RGBA,
     TEXT_DIM_HEX,
     TEXT_HEX,
@@ -98,7 +99,7 @@ class VoiceBar(QWidget):
     ask_requested = pyqtSignal(str, str)  # (short bubble label, full linked prompt)
     edit_requested = pyqtSignal(str)
     prompt_requested = pyqtSignal(str)
-    cursor_requested = pyqtSignal(str)
+    action_requested = pyqtSignal(str, str)  # reviewed request, scope
     new_question = pyqtSignal()
     settings_requested = pyqtSignal()
     resized = pyqtSignal()
@@ -111,6 +112,7 @@ class VoiceBar(QWidget):
         *,
         get_provider: Callable[[], tuple[str, str]],
         is_chat_busy: Callable[[], bool],
+        speech_provider: str = "auto",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -119,7 +121,8 @@ class VoiceBar(QWidget):
         self._entries: list[TranscriptEntry] = []
         self._offer = ""
         self._offer_speaker = ""
-        self._cursor_running = False
+        self._action_running = False
+        self._pressed_offer = None
         self._last_final: dict[str, tuple[str, float]] = {}
         self._answered_turn_id: int = 0
         self._turn_updates: int = 0
@@ -165,7 +168,9 @@ class VoiceBar(QWidget):
         self._event.connect(self._receive)
 
         self._build_ui()
-        self.refresh_status()
+        self._speech.setCurrentIndex(max(0, self._speech.findData(speech_provider)))
+        self._speech.currentIndexChanged.connect(self.refresh_status)
+        # Chat refreshes on open and when Setup changes. Hidden panels need no key lookup.
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -173,19 +178,23 @@ class VoiceBar(QWidget):
         root.setSpacing(4)
 
         btn_css = (
-            f"QPushButton {{ color: {TEXT_HEX}; background: transparent; border: 1px solid {rgba_css(OUTLINE_RGBA)};"
-            f" border-radius: 5px; padding: 3px 6px; font-family: \"{FONT_FAMILY}\"; font-size: 12px; }}"
+            f"QPushButton {{ color: {TEXT_HEX}; background: transparent; border: 1px solid transparent;"
+            f" border-radius: 6px; padding: 4px 5px; font-family: \"{FONT_FAMILY}\"; font-size: 12px; }}"
             f" QPushButton:hover {{ background: {rgba_css(HOVER_RGBA)}; color: {ACCENT_HEX}; }}"
+            f" QPushButton:focus {{ border-color: {ACCENT_HEX}; }}"
             f" QPushButton:disabled {{ color: {TEXT_DIM_HEX}; }}"
         )
         self._btn_idle_css = btn_css
         self._btn_live_css = (
-            f"QPushButton {{ color: {ON_ACCENT_HEX}; background: {ACCENT_HEX}; border: 1px solid {ACCENT_HEX};"
-            f" border-radius: 5px; padding: 3px 6px; font-family: \"{FONT_FAMILY}\"; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton {{ color: {ON_YOLK}; background: {YOLK}; border: 1px solid {YOLK};"
+            f" border-radius: 6px; padding: 4px 9px; font-family: \"{FONT_FAMILY}\"; font-size: 12px; font-weight: 600; }}"
+            f" QPushButton:hover {{ border-color: {TEXT_DIM_HEX}; }}"
+            f" QPushButton:focus {{ border-color: {TEXT_HEX}; }}"
+            f" QPushButton:pressed {{ background: {ON_YOLK}; color: {YOLK}; }}"
         )
         combo_css = (
             f"QComboBox {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX};"
-            f" border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 5px; padding: 2px 6px;"
+            f" border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 6px; padding: 4px 6px;"
             f" font-family: \"{FONT_FAMILY}\"; font-size: 12px; }}"
             f" QComboBox QAbstractItemView {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX}; }}"
         )
@@ -201,7 +210,7 @@ class VoiceBar(QWidget):
         self._listen_btn.clicked.connect(self.toggle_listening)
         top.addWidget(self._listen_btn)
 
-        self._source = QComboBox(self)
+        self._source = PaperCombo(self)
         self._source.addItem("Other + You", "both")
         self._source.addItem("Meeting only", "meeting")
         self._source.addItem("Mic only", "mic")
@@ -210,7 +219,7 @@ class VoiceBar(QWidget):
         self._source.currentIndexChanged.connect(self._on_source_changed)
         top.addWidget(self._source, 1)
 
-        self._auto_chk = QCheckBox("Auto", self)
+        self._auto_chk = QCheckBox("Auto reply", self)
         self._auto_chk.setChecked(True)
         self._auto_chk.setFont(ui_font(8.5))
         self._auto_chk.setStyleSheet(f"QCheckBox {{ color: {TEXT_HEX}; spacing: 4px; background: transparent; }}")
@@ -242,6 +251,7 @@ class VoiceBar(QWidget):
 
         audio = QHBoxLayout()
         audio.setContentsMargins(0, 0, 0, 0)
+        audio.setSpacing(2)
         self._devices = QPushButton("Devices", self)
         self._devices.setStyleSheet(btn_css)
         self._devices.clicked.connect(self._choose_devices)
@@ -305,6 +315,15 @@ class VoiceBar(QWidget):
         self._status.setTextFormat(Qt.TextFormat.PlainText)
         self._status.setFixedHeight(self._status.fontMetrics().lineSpacing() * 2 + 4)
         status_row = QHBoxLayout()
+        self._speech = PaperCombo(self)
+        self._speech.setAccessibleName("Transcription provider")
+        self._speech.setToolTip("Auto prefers the current provider with a speech key. Gemini offers live captions. "
+                                "Other providers transcribe each finished phrase.")
+        for name, code in (("Auto speech", "auto"), ("DeepSeek", "deepseek"), ("Gemini", "gemini"),
+                           ("Groq", "groq"), ("OpenAI", "openai")):
+            self._speech.addItem(name, code)
+        self._speech.setStyleSheet(combo_css)
+        status_row.addWidget(self._speech)
         status_row.addWidget(self._status, 1)
         self._details = QPushButton("Stats", self)
         self._details.setAccessibleName("Audio diagnostics")
@@ -326,28 +345,51 @@ class VoiceBar(QWidget):
         root.addWidget(self._stats)
 
         self._actions = QWidget(self)
-        actions = QHBoxLayout(self._actions)
-        actions.setContentsMargins(0, 0, 0, 0)
+        request = QVBoxLayout(self._actions)
+        request.setContentsMargins(0, 0, 0, 2)
+        request.setSpacing(4)
+        self._heard = QPlainTextEdit(self._actions)
+        self._heard.setReadOnly(True)
+        self._heard.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._heard.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._heard.setAccessibleName("Spoken request for review")
+        self._heard.setFont(ui_font(9.5))
+        self._heard.setFixedHeight(self._heard.fontMetrics().lineSpacing() * 2 + 15)
+        self._heard.setStyleSheet(
+            f"QPlainTextEdit {{ color: {TEXT_HEX}; background: {rgba_css(GLASS_RAISED_RGBA)};"
+            " border: none; border-radius: 7px; padding: 1px 4px; }"
+        )
+        request.addWidget(self._heard)
+        actions = QHBoxLayout()
         actions.setSpacing(4)
-        self._heard = QLabel(self._actions)
-        self._heard.setTextFormat(Qt.TextFormat.PlainText)
-        self._heard.setStyleSheet(f"color: {TEXT_HEX}; background: transparent;")
-        self._heard.setFont(ui_font(8.5))
-        self._heard.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        actions.addWidget(self._heard, 1)
+        request.addLayout(actions)
+        self._mode_picker = PaperCombo(self._actions)
+        self._mode_picker.setAccessibleName("Action scope")
+        self._mode_picker.addItem("Auto · All apps", "auto")
+        self._mode_picker.addItem("Window only", "window")
+        self._mode_picker.setStyleSheet(combo_css)
+        actions.addWidget(self._mode_picker)
+        self._running_label = QLabel(self._actions)
+        self._running_label.setStyleSheet(f"color: {TEXT_HEX};")
+        self._running_label.hide()
+        actions.addWidget(self._running_label)
+        actions.addStretch()
         self._prompt_btn = QPushButton("Draft", self._actions)
-        self._cursor_btn = QPushButton("Use cursor", self._actions)
+        self._run_btn = QPushButton(self._actions)
         self._dismiss_btn = QPushButton("×", self._actions)
         self._dismiss_btn.setAccessibleName("Dismiss spoken request")
         self._prompt_btn.setToolTip("Put this request in the chat box for review")
-        self._cursor_btn.setToolTip("Review this request and choose whether to control the current window")
-        for button in (self._prompt_btn, self._cursor_btn, self._dismiss_btn):
+        for button in (self._prompt_btn, self._run_btn, self._dismiss_btn):
             button.setStyleSheet(btn_css)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             actions.addWidget(button)
         self._prompt_btn.clicked.connect(lambda: self.prompt_requested.emit(self._offer))
-        self._cursor_btn.clicked.connect(lambda: self.cursor_requested.emit(self._offer))
+        self._run_btn.pressed.connect(self._remember_offer)
+        self._run_btn.clicked.connect(self._run_offer)
         self._dismiss_btn.clicked.connect(self.dismiss_offer)
-        self._cursor_btn.setStyleSheet(self._btn_live_css)
+        self._run_btn.setStyleSheet(self._btn_live_css)
+        self._mode_picker.currentIndexChanged.connect(self._render_offer)
+        self._render_offer()
         self._actions.hide()
         root.addWidget(self._actions)
 
@@ -383,7 +425,7 @@ class VoiceBar(QWidget):
         self._status.setToolTip("")
         url, model = self._get_provider()
         self._status.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
-        self._status.setText(stt_status_label(url, model))
+        self._status.setText(stt_status_label(url, model, self._speech.currentData()))
 
     def _toggle_details(self, show: bool) -> None:
         self._stats.setVisible(show)
@@ -424,30 +466,47 @@ class VoiceBar(QWidget):
         self._stats.setText("\n".join(metrics.elidedText(line, Qt.TextElideMode.ElideRight, width)
                                         for line in lines))
 
+    def _offer_key(self):
+        return self._session, self._offer_speaker, self._offer, self._mode_picker.currentData(), self._action_running
+
+    def _remember_offer(self) -> None:
+        self._pressed_offer = self._offer_key()
+
+    def _run_offer(self) -> None:
+        # A new final caption may arrive between mouse down and release.
+        if self._pressed_offer != self._offer_key():
+            self._set_status("Request changed. Review it again.")
+            return
+        self.action_requested.emit(self._offer, self._mode_picker.currentData())
+
     def _render_offer(self) -> None:
-        if self._cursor_running:
-            self._heard.setText("Cursor active")
-        elif self._offer:
-            text = f"{self._offer_speaker}: {self._offer}"
-            self._heard.setText(self._heard.fontMetrics().elidedText(
-                text, Qt.TextElideMode.ElideRight, max(1, self._heard.width())))
+        window = self._mode_picker.currentData() == "window"
+        tip = ("Confirm the current window and use only the mouse and keyboard there." if window else
+               "Run the displayed request with normal chat tools across apps. Approval settings stay the same.")
+        self._mode_picker.setToolTip(tip)
+        if self._action_running:
+            self._running_label.setText("Using current window" if window else "Working across apps")
+            self._run_btn.setText("Stop cursor" if window else "Stop")
+            self._run_btn.setToolTip("Stop this action")
+        else:
+            self._run_btn.setText("Use cursor" if window else "Run")
+            self._run_btn.setToolTip(tip + " Listening will pause.")
 
     def dismiss_offer(self) -> None:
         self._offer = self._offer_speaker = ""
         self._heard.clear()
-        self._heard.setToolTip("")
-        if not self._cursor_running and not self._actions.isHidden():
+        if not self._action_running and not self._actions.isHidden():
             self._actions.hide()
             self.resized.emit()
 
-    def cursor_running(self, active: bool) -> None:
-        self._cursor_running = active
+    def action_running(self, active: bool) -> None:
+        self._action_running = active
         self.dismiss_offer()
-        self._cursor_btn.setText("Stop cursor" if active else "Use cursor")
-        self._cursor_btn.setToolTip("Stop this action" if active else "Review and control the current window")
-        self._prompt_btn.setVisible(not active)
-        self._dismiss_btn.setVisible(not active)
+        for widget in (self._prompt_btn, self._dismiss_btn, self._mode_picker, self._heard):
+            widget.setVisible(not active)
+        self._running_label.setVisible(active)
         self._actions.setVisible(active)
+        self._speech.setVisible(not active)
         self._source.setEnabled(not active)
         self._listen_btn.setEnabled(not active)
         self._check.setEnabled(not active)
@@ -457,7 +516,6 @@ class VoiceBar(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._render_stats()
-        self._render_offer()
 
     def _inventory(self):
         from PyQt6.QtMultimedia import QMediaDevices
@@ -563,6 +621,7 @@ class VoiceBar(QWidget):
         self._check.setVisible(self._checking)
         self._devices.setEnabled(False)
         self._check.setEnabled(self._checking)
+        self._speech.hide()
         self._capture.start(src, streaming=streaming, output_id=selected.get("Other", ""),
                             mic_id=selected.get("You", ""))
 
@@ -662,16 +721,16 @@ class VoiceBar(QWidget):
         self._set_status("Audio unavailable. Reconnect or choose Devices, then retry.", error=True)
 
     def start_listening(self, *, selected: dict[str, str] | None = None) -> bool:
-        if self._cursor_running:
+        if self._action_running:
             return False
         if self._checking:
             self.stop_listening()
         if self._listening:
             return True
         url, model = self._get_provider()
-        backend = resolve_stt_backend(url, model)
+        backend = resolve_stt_backend(url, model, self._speech.currentData())
         if backend is None:
-            self._set_status("Save a Gemini, Groq or OpenAI key in Setup to transcribe voice.", error=True)
+            self._set_status("Speech key missing. Check Setup.", error=True)
             return False
         if selected is None:
             selected = self._selected()
@@ -680,7 +739,7 @@ class VoiceBar(QWidget):
             self._unavailable(selected)
             return False
         self.dismiss_offer()
-        self._mode = "Gemini Live" if backend[0] == "gemini" else "Whisper clips"
+        self._mode = speech_label(backend)
         self._reason = ""
         # Capture callbacks and queued Qt deliveries both belong to this Listen cycle.
         stop = threading.Event()
@@ -754,7 +813,7 @@ class VoiceBar(QWidget):
         self._listen_btn.setToolTip("Stop audio capture. The transcript remains available until you clear it.")
         self._listen_btn.setStyleSheet(self._btn_live_css)
         self._transcript.setVisible(self._toggle.isChecked())
-        self._set_status("Listening (live)..." if live else "Listening...", error=False)
+        self._set_status(f"Listening · {self._mode}", error=False)
         if self._failed_sources:
             self._set_status("Source unavailable. Pause and check Devices.", error=True)
         self.listening_changed.emit(True)
@@ -795,6 +854,7 @@ class VoiceBar(QWidget):
         self._render_stats()
         self._check.setText("Test audio")
         self._devices.show()
+        self._speech.show()
         self._check.show()
         self._check.setEnabled(True)
         self._devices.setEnabled(True)
@@ -1100,21 +1160,20 @@ class VoiceBar(QWidget):
             max_entries=MAX_TRANSCRIPT_ENTRIES,
             answered_turn_id=self._answered_turn_id,
         )
-        if not self._cursor_running:
+        if not self._action_running:
             continuing = merged and self._offer_speaker == speaker and bool(self._offer)
             if speaker == "You" or _ACTION.match(clean) or continuing:
                 self._offer_speaker = speaker
                 self._offer = f"{self._offer} {clean}" if continuing else clean
-                self._heard.setToolTip("<qt>" + html.escape(self._offer) + "</qt>")
+                self._heard.setPlainText(f"{speaker}: {self._offer}")
                 if self._actions.isHidden():
                     self._actions.show()
                     self.resized.emit()
-                self._render_offer()
             elif self._offer_speaker == "Other":
                 self.dismiss_offer()
         if self._toggle.isChecked():
             self._render_transcript()
-        if len(self._entries) == 1 and not merged and self._edit_btn.isHidden():
+        if len(self._entries) == 1 and not merged and not self._offer and self._edit_btn.isHidden():
             self._toggle.setChecked(True)
         self._ask_btn.setEnabled(True)
         self._clear_btn.setEnabled(True)

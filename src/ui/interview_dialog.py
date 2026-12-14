@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabe
 from src.tools.ai_assist import AiJob, ask, fit_thinking, load_key
 from src.tools.interview import LANGUAGES, LENGTHS, InterviewProfile, practice_messages
 from src.ui.chat_widgets import friendly_error
-from src.ui.theme import (ACCENT_HEX, APP_STYLESHEET, FONT_FAMILY, GLASS_RAISED_RGBA,
+from src.ui.theme import (ACCENT_HEX, APP_STYLESHEET, TAB_STYLESHEET, FONT_FAMILY, GLASS_RAISED_RGBA,
                           GLASS_RGBA, HOVER_RGBA, OUTLINE_RGBA, TEXT_HEX, TEXT_DIM_HEX, rgba_css)
 
 
@@ -28,12 +28,9 @@ class InterviewDialog(QDialog):
         self.chat = chat
         self.setWindowTitle("Interview")
         self.resize(480, 480)
-        self.setStyleSheet(APP_STYLESHEET + f"""
+        self.setStyleSheet(APP_STYLESHEET + TAB_STYLESHEET + f"""
             QDialog {{ background: {rgba_css(GLASS_RGBA)}; color: {TEXT_HEX}; font-family: "{FONT_FAMILY}"; }}
             QLabel {{ color: {TEXT_HEX}; background: transparent; }}
-            QTabWidget::pane {{ border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 6px; }}
-            QTabBar::tab {{ color: {TEXT_DIM_HEX}; padding: 8px 14px; background: transparent; }}
-            QTabBar::tab:selected {{ color: {ACCENT_HEX}; border-bottom: 2px solid {ACCENT_HEX}; }}
             QComboBox, QComboBox QAbstractItemView, QPlainTextEdit, QPushButton {{
                 color: {TEXT_HEX}; background: {rgba_css(GLASS_RAISED_RGBA)};
                 padding: 6px 9px; border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 6px; }}

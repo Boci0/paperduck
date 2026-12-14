@@ -405,6 +405,9 @@ class AiMixin:
             self._sync_animation_to_pet_state(self._state_machine.state)
             self._schedule_next_anim_tick()
 
+    def _forget_gallery(self) -> None:
+        self._gallery = None
+
     def _exec_dialog(self, dialog: Any) -> None:
         """Run a dialog above the pet. The pet is WS_EX_TOPMOST, and a parented dialog without that bit opens
         underneath it, so the duck would otherwise sit on top of its own manager."""
@@ -520,6 +523,16 @@ class AiMixin:
                 u32.keybd_event(VK_VOLUME_MUTE, 0, 0, 0)
                 u32.keybd_event(VK_VOLUME_MUTE, 0, KEYEVENTF_KEYUP, 0)
                 self._show_toast("MUTE", QColor("#8A9AF2"))
+            return
+        if callback_id == "pet:gallery":
+            from src.ui.gallery import PaperduckGallery
+
+            if getattr(self, "_gallery", None) is None:
+                self._gallery = PaperduckGallery()
+                self._gallery.destroyed.connect(self._forget_gallery)
+            self._gallery.showNormal()
+            self._gallery.raise_()
+            self._gallery.activateWindow()
             return
         if callback_id == "pet:customize":
             from src.ui.customize_dialog import CustomizeDialog

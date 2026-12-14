@@ -104,6 +104,8 @@ class InterviewUsage:
     tokens: int = 0
     usd: float = 0
     unpriced: int = 0
+    cache_hits: int = 0
+    cache_inputs: int = 0
 
     def add(self, reply: AiReply, elapsed: float, tier: str = "standard", *,
             first_text: float | None = None) -> None:
@@ -113,6 +115,10 @@ class InterviewUsage:
         self.completed += 1
         self.seconds += max(0, elapsed)
         self.tokens += reply.total_tokens or reply.prompt_tokens + reply.completion_tokens
+        if reply.cache_rate is not None:
+            measured = reply.cache_input_tokens or reply.prompt_tokens
+            self.cache_hits += min(reply.cached_tokens, measured)
+            self.cache_inputs += measured
         rates = _RATES.get(reply.model.removeprefix("models/"))
         if reply.cost or reply.cost_estimate:
             self.usd += reply.cost or reply.cost_estimate
@@ -127,7 +133,9 @@ class InterviewUsage:
         average = self.seconds / self.completed if self.completed else 0
         first = f"{self.first_seconds / self.streamed:.2f} s ({self.streamed} replies)" if self.streamed else "No streamed replies"
         cost = f"USD {self.usd:.5f}" if self.completed > self.unpriced else "Unavailable"
+        cache = (f"Prompt cache     {self.cache_hits * 100 // self.cache_inputs}% "
+                 f"({self.cache_hits:,} of {self.cache_inputs:,})\n") if self.cache_inputs else ""
         return (f"Completed replies     {self.completed}\nInterrupted replies     {self.interrupted}\n"
                 f"Mean time to first text     {first}\n"
                 f"Mean response time     {average:.2f} s\nReported tokens     {self.tokens:,}\n"
-                f"Estimated cost     {cost}\nUnpriced replies     {self.unpriced}")
+                f"{cache}Estimated cost     {cost}\nUnpriced replies     {self.unpriced}")

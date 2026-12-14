@@ -1543,6 +1543,78 @@ def _tool_then_answer(reply_text: str = "Fixed."):  # noqa: ANN202
     return fake, bodies
 
 
+def test_deepseek_flash_1214_measures_cache_across_tool_rounds(monkeypatch):
+    from src.tools.interview import InterviewUsage
+    from src.ui.chat_widgets import reply_details, usage_note
+
+    fake, bodies = _tool_then_answer()
+    model = "DeepSeek-V4.1-Flash-1214"
+    counters = iter([{"prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 100},
+                     {"prompt_tokens": 300, "prompt_tokens_details": {"cached_tokens": 240}}])
+
+    def request(*args, **kwargs):
+        return {**fake(*args, **kwargs), "model": model, "usage": {**next(counters), "completion_tokens": 5}}
+
+    monkeypatch.setattr(ai_assist, "_request", request)
+    _, url, alias = ai_assist.PRESETS["deepseek"]
+    assert alias == "deepseek-flash"
+    reply = ask(url, KEY, alias, [{"role": "user", "content": "read a.py"}],
+                thinking="low", host=_ReadHost(), web=False)
+    assert len(bodies) == 2 and bodies[1]["messages"][-2]["reasoning_content"] == "Read it first."
+    assert (reply.prompt_tokens, reply.cached_tokens, reply.cache_input_tokens) == (400, 240, 400)
+    assert reply.cache_rate == 60 and "60% cached" in reply_details(reply, alias, "low")
+    assert reply.cost_estimate > 0
+    assert reply.cost_estimate == pytest.approx(ai_assist.deepseek_cost(alias, 240, 160, 10))
+    assert usage_note(reply).startswith("60% cached")
+    cold = ai_assist.AiReply("cold", prompt_tokens=100, cache_input_tokens=100, total_tokens=102)
+    assert "0% cached" in reply_details(cold, alias, "low")
+    unknown = ai_assist.AiReply("unknown", prompt_tokens=500, total_tokens=505)
+    assert usage_note(unknown) == ""
+    interview = InterviewUsage()
+    for answer in (reply, cold, unknown):
+        interview.add(answer, 1)
+    assert "48% (240 of 500)" in interview.summary()
+
+
+def test_claude_cache_counts_writes_as_misses_and_voice_uses_same_cap(monkeypatch):
+    def request(url, key, path, body, *args):
+        assert body["max_tokens"] == 768
+        return {"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 50, "cache_read_input_tokens": 75, "cache_creation_input_tokens": 25}}
+
+    monkeypatch.setattr(ai_assist, "_request", request)
+    _, url, model = ai_assist.PRESETS["anthropic"]
+    reply = ask(url, KEY, model, [{"role": "user", "content": "why?"}], web=False, voice_budget=768)
+    assert reply.cache_input_tokens == 150 and reply.cache_rate == 50
+
+
+def test_stream_usage_only_event_cold_cache():
+    import io
+    events = (b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+              b'data: {"choices":[],"usage":{"prompt_tokens":120,"prompt_cache_hit_tokens":0}}\n\n'
+              b'data: [DONE]\n\n')
+    data = ai_assist._read_stream(io.BytesIO(events), lambda _: None)
+    assert ai_assist._prompt_usage(data["usage"]) == (120, 0, True)
+    assert ai_assist._prompt_usage({"prompt_tokens": 120}) == (120, 0, False)
+    assert ai_assist._prompt_usage({"prompt_tokens": 120, "prompt_cache_miss_tokens": 40}) == (120, 80, True)
+
+
+def test_unchanged_guidance_preserves_prefix_without_replaying_ambient_notes():
+    history = [{"role": "user", "content": "read a.py"}]
+    stable = "Workspace A"
+    first, digest = ai_assist.build_chat_prompt(history, wire=True, stable_context=stable)
+    assert digest and stable in first[-1]["content"]
+    history[0]["context_signature"] = digest
+    history += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "explain"}]
+    second, digest = ai_assist.build_chat_prompt(history, wire=True, stable_context=stable, dynamic_context="window X")
+    assert not digest and second[:len(first)] == first
+    assert "window X" in second[-1]["content"] and stable not in second[-1]["content"]
+    history += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "again"}]
+    changed, digest = ai_assist.build_chat_prompt(history, wire=True, stable_context="Workspace B")
+    assert digest and "Workspace B" in changed[-1]["content"]
+    assert "window X" not in str(changed) and stable not in str(changed)
+
+
 def test_answer_is_replayed_word_for_word_so_the_next_message_hits_the_prefix_cache(monkeypatch) -> None:
     fake, bodies = _tool_then_answer()
     monkeypatch.setattr(ai_assist, "_request", fake)
@@ -1902,6 +1974,7 @@ def test_gemini_native_routing_headers_and_list_models(monkeypatch: pytest.Monke
     reply = ask("https://generativelanguage.googleapis.com/v1beta/openai", KEY, "gemini-4-hydrogen", T,
                 thinking="max", web=False)
     assert reply.text == "ok"
+    assert reply.cache_rate == 0
     assert seen[0][0] == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
     assert "api-revision" not in seen[0][1]
     assert seen[1][0] == "https://generativelanguage.googleapis.com/v1beta/interactions"

@@ -33,6 +33,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from src.graphics.palette import DARK, LIGHT, ON_YOLK, YOLK
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORT = 48791
@@ -292,6 +294,27 @@ _MANIFEST = json.dumps({
 }).encode("utf-8")
 
 
+def _variables(palette: dict[str, str]) -> str:
+    return " ".join(f"--{key}: {value};" for key, value in palette.items())
+
+
+_PALETTE = f"""
+:root {{ color-scheme: light dark; --yolk: {YOLK}; --on-yolk: {ON_YOLK}; {_variables(LIGHT)} }}
+@media (prefers-color-scheme: dark) {{ :root {{ {_variables(DARK)} }} }}
+"""
+_MARK = """<svg class="duck-mark" viewBox="0 0 64 54" aria-hidden="true">
+  <path fill="#F2BD40" d="M3 19 30 27 39 10 49 11 50 34 40 48 17 46 7 35Z"/>
+  <path fill="#FFDF74" d="M3 19 25 25 46 22 34 36Z"/>
+  <path fill="#DA9725" d="M7 35 34 36 40 48 17 46Z"/>
+  <path fill="#FFE996" d="M30 27 32 10 42 3 53 7 56 18 46 28Z"/>
+  <path fill="#F9CE5A" d="M42 3 53 7 56 18 46 28 37 17Z"/>
+  <path fill="#ED704A" d="M52 15 64 19 52 22Z"/>
+  <path fill="#FAD868" d="M12 26 34 29 24 39Z"/>
+  <path fill="#D8962F" d="M24 39 34 29 33 37Z"/>
+  <circle cx="47" cy="13" r="2.25" fill="#211D13"/>
+</svg>"""
+
+
 def _app_html(nonce: str, csrf_token: str) -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -306,77 +329,8 @@ def _app_html(nonce: str, csrf_token: str) -> str:
 <meta name="csrf-token" content="{csrf_token}">
 <title>Paperduck</title>
 <style nonce="{nonce}">
-:root {{
-  color-scheme: light dark;
-  --target: 38px;
-  --bg-light: #f4f0e7;
-  --bg-dark: #151419;
-  --paper-light: #faf8f3;
-  --paper-dark: #1c1b20;
-  --raised-light: #f0ece3;
-  --raised-dark: #26252c;
-  --bubble-light: #f0e9d6;
-  --bubble-dark: #34312c;
-  --ink-light: #1d1c22;
-  --ink-dark: #efece5;
-  --dim-light: #77736b;
-  --dim-dark: #9b978e;
-  --line-light: #ded7c9;
-  --line-dark: #36343d;
-  --accent-light: #a86f00;
-  --accent-dark: #f2be3a;
-  --on-accent-light: #ffffff;
-  --on-accent-dark: #1d1c22;
-  --danger-light: #c9472c;
-  --danger-dark: #ee7a5c;
-  --ok-light: #1f8a4c;
-  --ok-dark: #38b764;
-  --bg: var(--bg-light);
-  --paper: var(--paper-light);
-  --raised: var(--raised-light);
-  --bubble: var(--bubble-light);
-  --ink: var(--ink-light);
-  --dim: var(--dim-light);
-  --line: var(--line-light);
-  --accent: var(--accent-light);
-  --on-accent: var(--on-accent-light);
-  --danger: var(--danger-light);
-  --ok: var(--ok-light);
-}}
-@media (prefers-color-scheme: dark) {{
-  :root {{
-    --bg: var(--bg-dark);
-    --paper: var(--paper-dark);
-    --raised: var(--raised-dark);
-    --bubble: var(--bubble-dark);
-    --ink: var(--ink-dark);
-    --dim: var(--dim-dark);
-    --line: var(--line-dark);
-    --accent: var(--accent-dark);
-    --on-accent: var(--on-accent-dark);
-    --danger: var(--danger-dark);
-    --ok: var(--ok-dark);
-  }}
-}}
-@supports (color: light-dark(white, black)) {{
-  :root {{
-    --bg: light-dark(var(--bg-light), var(--bg-dark));
-    --paper: light-dark(var(--paper-light), var(--paper-dark));
-    --raised: light-dark(var(--raised-light), var(--raised-dark));
-    --bubble: light-dark(var(--bubble-light), var(--bubble-dark));
-    --ink: light-dark(var(--ink-light), var(--ink-dark));
-    --dim: light-dark(var(--dim-light), var(--dim-dark));
-    --line: light-dark(var(--line-light), var(--line-dark));
-    --accent: light-dark(var(--accent-light), var(--accent-dark));
-    --on-accent: light-dark(var(--on-accent-light), var(--on-accent-dark));
-    --danger: light-dark(var(--danger-light), var(--danger-dark));
-    --ok: light-dark(var(--ok-light), var(--ok-dark));
-  }}
-}}
-@media (pointer: coarse) {{
-  :root {{ --target: 44px; }}
-  .select-sm {{ font-size: 16px; }}
-}}
+{_PALETTE}
+:root {{ --target: 44px; }}
 * {{ box-sizing: border-box; }}
 [hidden] {{ display: none !important; }}
 .visually-hidden {{
@@ -401,11 +355,14 @@ body {{
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }}
 .top-dock {{
   flex: none;
   z-index: 20;
+  max-height: calc(var(--app-h, 100dvh) * .65);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }}
 :where(button, input:not([type="checkbox"]), select, textarea, label:has(input[type="checkbox"])) {{
   min-block-size: var(--target);
@@ -419,13 +376,16 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
   font-variant-numeric: tabular-nums;
 }}
 header {{
+  position: sticky;
+  top: 0;
+  z-index: 1;
   background: var(--paper);
   border-bottom: 1px solid var(--line);
   padding: max(0.42rem, env(safe-area-inset-top, 0px)) max(0.75rem, env(safe-area-inset-right, 0px)) 0.38rem max(0.75rem, env(safe-area-inset-left, 0px));
 }}
 .sheet-w {{
   width: 100%;
-  max-width: 720px;
+  max-width: 680px;
   margin: 0 auto;
 }}
 .topbar {{
@@ -451,60 +411,53 @@ header {{
   gap: 0.36rem;
   min-width: 0;
 }}
-.duck-mark {{
-  width: 19px;
-  height: 19px;
-  flex: none;
-}}
+.duck-mark {{ width: 32px; height: 30px; flex: none; }}
 .meta-line {{
-  margin-top: 0.18rem;
-  font-size: 0.72rem;
+  margin: .24rem 0 .18rem;
+  font-size: .78rem;
   color: var(--dim);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.4rem;
-  white-space: nowrap;
-  overflow: hidden;
+  gap: .4rem;
 }}
 .target-bar {{
   display: inline-flex;
   align-items: center;
   background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 2px;
-  gap: 2px;
+  border-radius: 12px;
+  padding: 3px;
   min-width: 0;
 }}
 .btn.target-btn {{
-  min-block-size: 28px;
-  padding: 0 0.46rem;
-  font-size: 0.73rem;
+  min-block-size: 38px;
+  padding: 0 .68rem;
+  font-size: .82rem;
   border: none;
   background: transparent;
-  border-radius: 4px;
-}}
-@media (max-width: 420px) {{
-  .topbar {{ gap: 0.24rem; }}
-  .top-actions {{ gap: 0.22rem; }}
-  .top-actions .btn.sm {{
-    padding: 0 0.42rem;
-    font-size: 0.72rem;
-    min-block-size: 32px;
-  }}
-  .btn.target-btn {{
-    padding: 0 0.38rem;
-    font-size: 0.7rem;
-  }}
-}}
-@media (max-width: 340px) {{
-  .topbar {{ flex-wrap: wrap; }}
+  border-radius: 9px;
+  color: var(--dim);
 }}
 .btn.target-btn.active {{
   background: var(--paper);
   color: var(--ink);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 3px #0002;
+}}
+.top-actions .btn {{
+  background: transparent;
+  border-color: transparent;
+  min-width: var(--target);
+  padding: 0 .45rem;
+}}
+.top-actions .icon-btn {{ padding: 0; }}
+.top-actions .btn[aria-expanded=true] {{ background: var(--raised); color: var(--accent); }}
+@media (max-width: 385px) {{
+  .brand .duck-mark {{ display: none; }}
+  .btn.target-btn {{ padding: 0 .45rem; }}
+  .top-actions, .topbar {{ gap: 0; }}
+  .top-actions .btn {{ padding: 0 .2rem; }}
+}}
+@media (max-width: 335px) {{
+  .btn.target-btn {{ padding: 0 .3rem; font-size: .78rem; }}
 }}
 .target-badge {{
   font-size: 0.68rem;
@@ -537,6 +490,7 @@ header {{
   width: 6px;
   height: 6px;
   background: var(--ok);
+  border-radius: 50%;
   flex: none;
 }}
 .pip.busy {{ background: var(--accent); }}
@@ -546,7 +500,7 @@ header {{
   border: 1px solid var(--line);
   background: var(--paper);
   color: var(--ink);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0 0.68rem;
   font: inherit;
   font-size: 0.82rem;
@@ -562,15 +516,15 @@ header {{
 .btn:active:not(:disabled) {{ opacity: 0.72; }}
 .btn:disabled {{ opacity: 0.4; cursor: not-allowed; }}
 .btn.primary {{
-  background: var(--accent);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: var(--yolk);
+  color: var(--on-yolk);
+  border-color: var(--yolk);
 }}
-.btn.primary:hover:not(:disabled) {{ opacity: 0.9; background: var(--accent); }}
+.btn.primary:hover:not(:disabled) {{ background: var(--yolk); filter: brightness(.96); }}
 .btn.danger {{
-  background: var(--danger);
-  color: #ffffff;
-  border-color: var(--danger);
+  background: transparent;
+  color: var(--danger);
+  border-color: var(--line);
 }}
 .btn.active {{
   border-color: var(--accent);
@@ -578,12 +532,12 @@ header {{
   background: var(--raised);
 }}
 .btn.sm {{
-  min-block-size: 32px;
+  min-block-size: var(--target);
   padding: 0 0.52rem;
   font-size: 0.76rem;
 }}
 .btn.xs {{
-  min-block-size: 26px;
+  min-block-size: 38px;
   padding: 0 0.42rem;
   font-size: 0.72rem;
 }}
@@ -591,11 +545,11 @@ header {{
   border: 1px solid var(--line);
   background: var(--raised);
   color: var(--ink);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0 0.45rem;
   font: inherit;
   font-size: 0.76rem;
-  min-block-size: 32px;
+  min-block-size: var(--target);
   max-width: 100%;
 }}
 .icon-btn {{
@@ -698,8 +652,8 @@ header {{
   font-size: 0.76rem;
   color: var(--ink);
   padding: 0 0.48rem;
-  min-block-size: 32px;
-  border-radius: 6px;
+  min-block-size: var(--target);
+  border-radius: 10px;
   background: var(--raised);
   border: 1px solid var(--line);
   cursor: pointer;
@@ -717,7 +671,7 @@ header {{
 .screen-body[hidden] {{ display: none; }}
 .screen-frame {{
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   background: var(--raised);
   overflow: hidden;
   display: flex;
@@ -746,7 +700,7 @@ main {{
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   width: 100%;
-  max-width: 720px;
+  max-width: 680px;
   margin: 0 auto;
   padding: 0.85rem max(0.85rem, env(safe-area-inset-right, 0px)) 2.2rem max(0.85rem, env(safe-area-inset-left, 0px));
   display: flex;
@@ -757,16 +711,23 @@ main > * {{
   flex-shrink: 0;
 }}
 .empty-note {{
-  margin: 2.2rem 0 0.5rem;
+  margin: auto;
+  display: grid;
+  justify-items: center;
+  gap: .55rem;
+  max-width: 26ch;
+  line-height: 1.5;
   text-align: center;
   color: var(--dim);
   font-size: 0.84rem;
 }}
+.empty-note .duck-mark {{ width: 72px; height: auto; margin-bottom: .32rem; }}
+.empty-note strong {{ color: var(--ink); font-size: 1.25rem; letter-spacing: -.025em; }}
 .empty-note[hidden] {{ display: none; }}
 .strip {{
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0.55rem 0.72rem;
   font-size: 0.83rem;
 }}
@@ -791,12 +752,12 @@ main > * {{
 #thread {{
   display: flex;
   flex-direction: column;
-  gap: 0.82rem;
+  gap: 1.15rem;
 }}
 .msg-wrap {{
   display: flex;
   flex-direction: column;
-  gap: 0.28rem;
+  gap: 0.12rem;
   min-width: 0;
   max-width: 100%;
 }}
@@ -817,24 +778,23 @@ main > * {{
   gap: 0.3rem;
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0.18rem 0.45rem;
   font-size: 0.74rem;
   color: var(--dim);
 }}
 .msg {{
-  line-height: 1.52;
-  font-size: 0.94rem;
+  line-height: 1.54;
+  font-size: 1rem;
   color: var(--ink);
   min-width: 0;
   max-width: 100%;
 }}
 .msg-wrap.user .msg {{
   max-width: 86%;
-  padding: 0.54rem 0.78rem;
-  border-radius: 8px;
+  padding: .7rem .94rem;
+  border-radius: 16px 16px 4px 16px;
   background: var(--bubble);
-  border: 1px solid var(--line);
 }}
 .msg-wrap.assistant .msg {{
   width: 100%;
@@ -851,7 +811,7 @@ main > * {{
   background: var(--paper);
   border: 1px solid var(--danger);
   border-left: 3px solid var(--danger);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0.55rem 0.72rem;
 }}
 .msg h1, .msg h2, .msg h3 {{
@@ -873,7 +833,7 @@ main > * {{
 .spacer {{ height: 0.4rem; }}
 .code-wrap {{
   margin: 0.45rem 0;
-  border-radius: 6px;
+  border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--paper);
   overflow: hidden;
@@ -911,7 +871,7 @@ main > * {{
   overflow-x: auto;
   margin: 0.45rem 0;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   background: var(--paper);
 }}
 .msg table {{
@@ -964,7 +924,7 @@ main > * {{
 }}
 .agent-card {{
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   background: var(--raised);
   padding: 0.38rem 0.55rem;
   margin-top: 0.35rem;
@@ -1011,9 +971,10 @@ main > * {{
   border-top: 1px solid var(--line);
   font-size: 0.84rem;
 }}
+.turn-usage {{ color: var(--dim); font-size: .76rem; font-variant-numeric: tabular-nums; }}
 .msg-foot {{
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   flex-wrap: wrap;
   gap: 0.4rem 0.75rem;
 }}
@@ -1056,7 +1017,7 @@ main > * {{
   align-items: center;
   gap: 0.45rem;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   background: var(--raised);
   padding: 0.42rem 0.55rem;
 }}
@@ -1107,8 +1068,8 @@ main > * {{
   font-size: 0.75rem;
   padding: 0.16rem 0.2rem;
   cursor: pointer;
-  text-decoration: underline;
-  min-block-size: 28px;
+  text-decoration: none;
+  min-block-size: 36px;
 }}
 .copy-link:hover {{ color: var(--ink); }}
 .stream-status {{
@@ -1135,17 +1096,19 @@ main > * {{
   50% {{ opacity: 1; }}
 }}
 .stream-status[hidden] {{ display: none; }}
+#approvals {{ display: grid; gap: .75rem; grid-template-columns: minmax(0,1fr); }}
 .approval {{
   background: var(--paper);
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
-  border-radius: 6px;
-  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+  border-radius: 10px;
   padding: 0.72rem 0.8rem;
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
 }}
+.approval > * {{ min-width: 0; }}
+.approval-actions .btn {{ flex: 1 1 auto; }}
 .approval.danger {{ border-left-color: var(--danger); }}
 .approval-head {{ font-weight: 700; font-size: 0.88rem; }}
 .login-box {{ display: block; inline-size: 100%; box-sizing: border-box; margin-block: 0.35rem; padding: 0.5rem 0.6rem; font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 6px; }}
@@ -1197,7 +1160,7 @@ main > * {{
   background: var(--raised);
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0.34rem 0.55rem;
   margin-bottom: 0.42rem;
   font-size: 0.76rem;
@@ -1230,7 +1193,7 @@ main > * {{
   background: var(--ink);
   color: var(--paper);
   padding: 0.36rem 0.8rem;
-  border-radius: 6px;
+  border-radius: 10px;
   font-size: 0.8rem;
   font-weight: 600;
   z-index: 30;
@@ -1246,18 +1209,19 @@ main > * {{
 }}
 .attach-strip {{
   display: flex;
-  flex-wrap: wrap;
+  overflow-x: auto;
   gap: 0.38rem;
   margin-bottom: 0.45rem;
 }}
 .attach-strip[hidden] {{ display: none; }}
 .chip {{
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 0.38rem;
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   padding: 0.22rem 0.3rem 0.22rem 0.35rem;
   max-width: 100%;
 }}
@@ -1299,30 +1263,44 @@ main > * {{
   color: var(--dim);
   font-weight: 700;
   font-size: 0.9rem;
-  min-inline-size: 28px;
-  min-block-size: 28px;
+  min-inline-size: 36px;
+  min-block-size: 36px;
   cursor: pointer;
   border-radius: 4px;
 }}
 .chip-x:hover {{ color: var(--danger); background: var(--paper); }}
 .composer {{
   display: flex;
-  gap: 0.42rem;
   align-items: flex-end;
+  gap: .25rem;
+  padding: 4px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  border-radius: 17px;
 }}
+.composer:focus-within {{ border-color: var(--accent); }}
+.composer .icon-btn {{ border: 0; color: var(--dim); }}
+.composer .primary {{ border-radius: 12px; padding: 0 .85rem; }}
 textarea {{
   flex: 1;
   min-width: 0;
   resize: none;
-  border: 1px solid var(--line);
-  background: var(--raised);
+  border: none;
+  background: transparent;
   color: var(--ink);
-  border-radius: 6px;
-  padding: 0.52rem 0.72rem;
+  padding: 11px 0;
   font: inherit;
-  font-size: max(16px, 0.96rem);
+  font-size: max(16px, 1rem);
   line-height: 1.38;
-  max-height: 8.5rem;
+  max-height: min(8.5rem, 30dvh);
+}}
+textarea::placeholder {{ color: var(--dim); }}
+textarea:focus-visible {{ outline: none; }}
+@media (pointer: coarse) {{
+  select.select-sm {{ font-size: 16px; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  .stream-status::before {{ animation: none; }}
 }}
 dialog.screen-modal {{
   width: min(98vw, 1180px);
@@ -1426,24 +1404,28 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     <div class="sheet-w">
       <div class="topbar">
         <div class="brand">
-          <svg class="duck-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <polygon points="3,14 9,6 15,8 19,6 22,9 18,11 19,17 8,19" fill="#F2BE3A" stroke="#1D1C22" stroke-width="1.3" stroke-linejoin="round"/>
-            <polygon points="18,9 23,10 19,11.5" fill="#EE7A5C"/>
-            <circle cx="15.5" cy="9" r="1" fill="#1D1C22"/>
-          </svg>
+          {_MARK}
           <div id="targetBar" class="target-bar" role="group" aria-label="Chat target">
             <button type="button" class="btn target-btn active" id="targetPhoneBtn" aria-pressed="true">Phone <span id="phoneBadge" class="target-badge" hidden></span></button>
             <button type="button" class="btn target-btn" id="targetLaptopBtn" aria-pressed="false">Laptop <span id="laptopBadge" class="target-badge" hidden></span></button>
           </div>
         </div>
         <div class="top-actions">
-          <button type="button" class="btn sm" id="screenBtn" aria-expanded="false">Screen</button>
+          <button type="button" class="btn icon-btn" id="screenBtn" aria-expanded="false" aria-label="Screen" title="Screen">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M12 17v3m-4 0h8"/>
+            </svg>
+          </button>
           <button type="button" class="btn sm" id="newBtn">New</button>
           <button type="button" class="btn sm danger" id="stopBtn" hidden>Stop</button>
-          <button type="button" class="btn sm" id="settingsBtn" aria-expanded="false">Menu</button>
+          <button type="button" class="btn icon-btn" id="settingsBtn" aria-expanded="false" aria-label="Menu" title="Menu">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>
+            </svg>
+          </button>
         </div>
       </div>
-      <div class="meta-line mono">
+      <div class="meta-line">
         <span class="status-unit"><span id="dot" class="pip"></span><span id="modelText">connecting...</span></span>
       </div>
     </div>
@@ -1474,7 +1456,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
           </label>
         </div>
         <div class="settings-foot">
-          <label class="toggle-label"><input type="checkbox" id="autoModeChk"> Auto mode (hands-free, reviewed)</label>
+          <label class="toggle-label"><input type="checkbox" id="autoModeChk"> Auto-review approvals</label>
           <label class="toggle-label"><input type="checkbox" id="alertsChk"> Alerts</label>
         </div>
       </div>
@@ -1524,7 +1506,10 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
 
 <div class="pane-wrap">
   <main id="chatPane">
-    <p id="emptyNote" class="empty-note" hidden>Type a request, paste a screenshot, or use + to attach images and files.</p>
+    <p id="emptyNote" class="empty-note" hidden>
+      {_MARK}<strong>Paperduck</strong>
+      <span>Send a request or tap + to share a file or screenshot.</span>
+    </p>
 
     <section id="agentsBox" class="strip" hidden>
       <div class="strip-title">Sub-Agents</div>
@@ -1600,7 +1585,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
         </svg>
       </button>
       <label for="draft" class="visually-hidden">Instruction for Paperduck</label>
-      <textarea id="draft" rows="1" placeholder="Message Paperduck..." enterkeyhint="enter"></textarea>
+      <textarea id="draft" rows="1" placeholder="Message Paperduck" enterkeyhint="enter"></textarea>
       <button type="submit" class="btn primary" id="sendBtn">Send</button>
     </form>
   </div>
@@ -2205,6 +2190,12 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
         cp.textContent = 'Copy';
         cp.addEventListener('click', () => copyText(item.text, cp));
         foot.appendChild(cp);
+        if (item.usage) {{
+          const usage = document.createElement('span');
+          usage.className = 'turn-usage';
+          usage.textContent = item.usage;
+          foot.appendChild(usage);
+        }}
       }}
       wrap.appendChild(foot);
     }}
@@ -3418,17 +3409,7 @@ def _login_html(nonce: str, error: str = "") -> str:
 {_INSTALL_LINKS}
 <title>Pair Paperduck</title>
 <style nonce="{nonce}">
-:root {{
-  color-scheme: light dark;
-  --bg: #f4f0e7; --paper: #faf8f3; --raised: #f0ece3; --ink: #1d1c22; --dim: #77736b;
-  --line: #ded7c9; --accent: #a86f00; --on-accent: #ffffff; --danger: #c9472c;
-}}
-@media (prefers-color-scheme: dark) {{
-  :root {{
-    --bg: #151419; --paper: #1c1b20; --raised: #26252c; --ink: #efece5; --dim: #9b978e;
-    --line: #36343d; --accent: #f2be3a; --on-accent: #1d1c22; --danger: #ee7a5c;
-  }}
-}}
+{_PALETTE}
 * {{ box-sizing: border-box; }}
 body {{
   margin: 0;
@@ -3442,9 +3423,9 @@ body {{
 }}
 .card {{
   width: min(380px, 100%);
-  padding: 1.25rem;
-  border-radius: 6px;
-  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
+  padding: 1.5rem;
+  border-radius: 18px;
+  box-shadow: 0 8px 36px #00000009;
   background: var(--paper);
   border: 1px solid var(--line);
   display: flex;
@@ -3452,14 +3433,14 @@ body {{
   gap: 0.78rem;
 }}
 .head {{ display: flex; align-items: center; gap: 0.5rem; }}
-.head h1 {{ margin: 0; font-size: 1.05rem; }}
+.head h1 {{ margin: 0; font-size: 1.3rem; letter-spacing: -.025em; }}
 .sub {{ margin: 0; color: var(--dim); font-size: 0.86rem; line-height: 1.45; }}
-.duck {{ width: 24px; height: 24px; flex: none; }}
+.duck-mark {{ width: 42px; height: 38px; flex: none; }}
 .visually-hidden {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }}
-input, button {{ min-block-size: 44px; border-radius: 6px; font: inherit; padding: 0 0.8rem; }}
+input, button {{ min-width: 0; min-block-size: 48px; border-radius: 10px; font: inherit; padding: 0 0.8rem; }}
 input {{ border: 1px solid var(--line); background: var(--raised); color: var(--ink); }}
 input:focus {{ outline: 2px solid var(--accent); outline-offset: -1px; }}
-button {{ border: none; background: var(--accent); color: var(--on-accent); font-weight: 700; cursor: pointer; }}
+button {{ border: none; background: var(--yolk); color: var(--on-yolk); font-weight: 700; cursor: pointer; }}
 .err {{ color: var(--danger); margin: 0; font-size: 0.86rem; font-weight: 600; }}
 .hint {{ margin: 0; padding: 0.55rem 0.7rem; border-radius: 6px; background: var(--raised); font-size: 0.84rem; line-height: 1.45; }}
 </style>
@@ -3467,11 +3448,7 @@ button {{ border: none; background: var(--accent); color: var(--on-accent); font
 <body>
 <form class="card" method="POST" action="/pair">
   <div class="head">
-    <svg class="duck" viewBox="0 0 24 24" aria-hidden="true">
-      <polygon points="3,14 9,6 15,8 19,6 22,9 18,11 19,17 8,19" fill="#F2BE3A" stroke="#1D1C22" stroke-width="1.3" stroke-linejoin="round"/>
-      <polygon points="18,9 23,10 19,11.5" fill="#EE7A5C"/>
-      <circle cx="15.5" cy="9" r="1" fill="#1D1C22"/>
-    </svg>
+    {_MARK}
     <h1>Paperduck Remote</h1>
   </div>
   <p class="sub">Scan the QR code in Paperduck &gt; Phone Control, or paste your pairing token below.</p>

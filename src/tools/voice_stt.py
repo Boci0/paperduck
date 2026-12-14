@@ -1,9 +1,7 @@
 """Speech-to-text transcription and fast speaker/turn-linking intelligence for Interview Mode.
 
-Works across both Gemini and DeepSeek chat setups:
-- Prefers Gemini native audio (caches the fastest working model per base URL so no retry
-  round-trips are wasted) whenever a Gemini API key is saved, even when chatting on DeepSeek.
-- Falls back to OpenAI / Groq Whisper (`/audio/transcriptions`) when saved.
+- Choose a speech provider independently of the chat model. DeepSeek ASR and Whisper
+  transcribe complete turns. Gemini also supports interim captions.
 - Links consecutive chunks from the same speaker into coherent multi-sentence turns, detects
   questions/prompts immediately, and links follow-up clarifications to the active question.
 """
@@ -14,7 +12,6 @@ import base64
 import json
 import logging
 import re
-import ssl
 import threading
 import time
 import urllib.error
@@ -25,6 +22,7 @@ from typing import Any
 
 from src.tools.ai_assist import (
     PRESETS,
+    _OPENER,
     _request,
     cached_gemini_helpers,
     is_gemini,
@@ -334,11 +332,11 @@ def _multipart_audio_body(wav_bytes: bytes, model: str, boundary: str) -> bytes:
         wav_bytes,
         f"\r\n--{boundary}--\r\n".encode("utf-8"),
     ]
-    return b"".join(parts)
+    return b"".join(parts if model else parts[2:])  # DeepSeek accepts the file alone
 
 
-def _transcribe_whisper(base_url: str, key: str, model: str, wav_bytes: bytes) -> str:
-    url = validate_base_url(base_url).rstrip("/") + "/audio/transcriptions"
+def _transcribe_clip(base_url: str, key: str, model: str, wav_bytes: bytes, *, deepseek: bool) -> str:
+    url = validate_base_url(base_url).rstrip("/") + ("/tools/asr" if deepseek else "/audio/transcriptions")
     boundary = f"paperduck-{uuid.uuid4().hex}"
     payload = _multipart_audio_body(wav_bytes, model, boundary)
     req = urllib.request.Request(
@@ -351,10 +349,9 @@ def _transcribe_whisper(base_url: str, key: str, model: str, wav_bytes: bytes) -
             "User-Agent": "Paperduck/3.3",
         },
     )
-    ctx = ssl.create_default_context()
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=STT_TIMEOUT_S, context=ctx) as resp:
+        with _OPENER.open(req, timeout=STT_TIMEOUT_S) as resp:
             raw = resp.read(256 * 1024).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
@@ -366,41 +363,47 @@ def _transcribe_whisper(base_url: str, key: str, model: str, wav_bytes: bytes) -
         raise ValueError("network") from exc
     try:
         parsed = json.loads(raw)
-        text = clean_transcript(str(parsed.get("text") or ""))
-    except json.JSONDecodeError:
-        text = clean_transcript(raw)
-    logger.info("voice STT %s: %.2fs (%d chars)", model, time.monotonic() - t0, len(text))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str):
+            raise ValueError("missing transcription")
+        text = clean_transcript(parsed["text"])
+    except json.JSONDecodeError as exc:
+        raise ValueError("invalid transcription") from exc
+    logger.info("voice STT %s: %.2fs (%d chars)", model or "DeepSeek ASR", time.monotonic() - t0, len(text))
     return text
 
 
-def resolve_stt_backend(active_base_url: str = "", active_model: str = "") -> tuple[str, str, str, str] | None:
-    """Pick the best available STT backend: (kind, base_url, key, model) or None.
-
-    Works seamlessly when active chat is DeepSeek as long as a Gemini, OpenAI, or Groq key is saved.
-    """
-    gemini_url = PRESETS["gemini"][1]
-    if is_gemini(active_base_url):
-        if key := load_key(active_base_url):
-            return ("gemini", active_base_url, key, active_model)
-    if key := load_key(gemini_url):
-        return ("gemini", gemini_url, key, active_model if is_gemini(active_base_url) else "")
-    if key := load_key(GROQ_BASE_URL):
-        return ("whisper", GROQ_BASE_URL, key, GROQ_WHISPER_MODEL)
-    openai_url = PRESETS["openai"][1]
-    if key := load_key(openai_url):
-        return ("whisper", openai_url, key, OPENAI_WHISPER_MODEL)
+def resolve_stt_backend(active_base_url: str = "", active_model: str = "",
+                        provider: str = "auto") -> tuple[str, str, str, str] | None:
+    """Return (kind, URL, key, model). An explicit choice never sends audio to another service."""
+    gemini = is_gemini(active_base_url)
+    options = {
+        "gemini": ("gemini", active_base_url if gemini else PRESETS["gemini"][1], active_model if gemini else ""),
+        "groq": ("whisper", GROQ_BASE_URL, GROQ_WHISPER_MODEL),
+        "openai": ("whisper", PRESETS["openai"][1], OPENAI_WHISPER_MODEL),
+        "deepseek": ("deepseek", PRESETS["deepseek"][1], ""),
+    }
+    # Prefer the active service in Auto, then keep the established fallback order.
+    # Never send a saved key or a clip to a custom chat endpoint.
+    for name, (kind, url, model) in sorted(options.items(), key=lambda item: item[1][1] != active_base_url):
+        if provider in ("auto", name) and (key := load_key(url)):
+            return kind, url, key, model
     return None
 
 
-def stt_status_label(active_base_url: str = "", active_model: str = "") -> str:
-    """Short status string for the Voice bar naming the active STT backend (or what key is missing)."""
-    backend = resolve_stt_backend(active_base_url, active_model)
-    if backend is None:
-        return "Save a Gemini, Groq or OpenAI key in Setup for voice"
-    kind, url, _key, _model = backend
+def speech_label(backend: tuple[str, str, str, str]) -> str:
+    kind, url, _, _ = backend
     if kind == "gemini":
-        return "Voice: Gemini audio"
-    return "Voice: Groq Whisper" if "groq.com" in url else "Voice: OpenAI Whisper"
+        return "Gemini Live"
+    if kind == "deepseek":
+        return "DeepSeek clips"
+    return "Groq Whisper" if url == GROQ_BASE_URL else "OpenAI Whisper"
+
+
+def stt_status_label(active_base_url: str = "", active_model: str = "", provider: str = "auto") -> str:
+    backend = resolve_stt_backend(active_base_url, active_model, provider)
+    if backend is None:
+        return "Add a speech key in Setup." if provider == "auto" else "Key missing. Check Setup."
+    return "Voice: " + speech_label(backend)
 
 
 def transcribe_wav(wav_bytes: bytes, active_base_url: str = "", active_model: str = "",
@@ -412,4 +415,6 @@ def transcribe_wav(wav_bytes: bytes, active_base_url: str = "", active_model: st
     kind, url, key, model = backend
     if kind == "gemini":
         return _transcribe_gemini(url, key, wav_bytes, model, cancel=cancel)
-    return _transcribe_whisper(url, key, model, wav_bytes)
+    if cancel is not None and cancel.is_set():
+        return ""
+    return _transcribe_clip(url, key, model, wav_bytes, deepseek=kind == "deepseek")

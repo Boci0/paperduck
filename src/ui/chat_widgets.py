@@ -61,7 +61,9 @@ from src.ui.theme import (
     GLASS_RGBA,
     HAIRLINE_RGBA,
     HOVER_RGBA,
+    ON_YOLK,
     OUTLINE_RGBA,
+    YOLK,
     SHADOW,
     TEXT_DIM_HEX,
     TEXT_HEX,
@@ -123,6 +125,25 @@ def image_data_url(image: QImage) -> str:
     return "data:image/png;base64," + bytes(data.toBase64().data()).decode("ascii")
 
 
+def _cost_label(reply: AiReply) -> str:
+    usd = reply.cost or reply.cost_estimate
+    if not usd:
+        return ""
+    digits = 4 if usd >= .001 else 6
+    amount = "$" + f"{usd:.{digits}f}" if usd >= .0000005 else "<$0.000001"
+    return ("" if reply.cost else "~") + amount
+
+
+def usage_note(reply: AiReply) -> str:
+    """Short usage line for the phone. Keep absent metrics out of the UI."""
+    parts = []
+    if reply.cache_rate is not None:
+        parts.append(f"{reply.cache_rate}% cached")
+    if cost := _cost_label(reply):
+        parts.append(cost)
+    return " · ".join(parts)
+
+
 def reply_details(reply: AiReply, asked_model: str, thinking: str, name: str = "") -> str:
     """One dim line under a reply: the model that answered (and the alias it came through) with its listed
     name, e.g. the version behind an alias like deepseek-flash, then thinking and tokens."""
@@ -143,16 +164,15 @@ def reply_details(reply: AiReply, asked_model: str, thinking: str, name: str = "
     if getattr(reply, "service_tier_used", ""):
         parts.append(reply.service_tier_used)
     if reply.total_tokens:
-        cached = min(reply.cached_tokens, reply.prompt_tokens)
-        split = [f"{reply.prompt_tokens:,} in"] + ([f"{cached * 100 // reply.prompt_tokens}% cached"] if cached else [])
+        split = [f"{reply.prompt_tokens:,} in"]
+        if reply.cache_rate is not None:
+            split.append(f"{reply.cache_rate}% cached")
         if reply.reasoning_tokens:
             split.append(f"{reply.reasoning_tokens:,} thinking")
         split.append(f"{max(0, reply.completion_tokens - reply.reasoning_tokens):,} answer")
         parts.append(f"{reply.total_tokens:,} tokens ({', '.join(split)})")
-    if reply.cost:
-        parts.append(f"${reply.cost:.4f}")
-    elif reply.cost_estimate:
-        parts.append(f"~${reply.cost_estimate:.4f}")
+    if price := _cost_label(reply):
+        parts.append(price)
     if getattr(reply, "cache_resets", 0):
         # each reset is a cache miss on everything after it, so this is the number to keep at zero
         resets = reply.cache_resets
@@ -245,6 +265,7 @@ class IconButton(QAbstractButton):
         self.kind = kind
         self.setFixedSize(size, size)
         self.setToolTip(tip)
+        self.setAccessibleName(tip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
@@ -261,23 +282,27 @@ class IconButton(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         s = self.width() / 32.0
         painter.scale(s, s)
-        if self.underMouse() and self.isEnabled():
+        primary = self.kind in ("send", "stop") and self.isEnabled()
+        if primary:
+            painter.setPen(Qt.PenStyle.NoPen)
+            fill = QColor(YOLK if self.kind == "send" else DANGER_HEX)
+            painter.setBrush(fill.darker(110) if self.isDown() else fill.lighter(108) if self.underMouse() else fill)
+            painter.drawRoundedRect(QRectF(1, 1, 30, 30), 9, 9)
+        elif self.underMouse() and self.isEnabled():
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(qcolor(HOVER_RGBA))
             painter.drawRoundedRect(QRectF(3, 3, 26, 26), 7, 7)
         color = QColor((ACCENT_HEX if self.underMouse() else TEXT_HEX) if self.isEnabled() else TEXT_DIM_HEX)
+        if primary:
+            color = QColor(ON_YOLK if self.kind == "send" else "#ffffff" if fill.lightness() < 128 else "#231715")
         painter.setPen(QPen(color, 1.6 / max(s, 0.6), cap=Qt.PenCapStyle.RoundCap, join=Qt.PenJoinStyle.RoundJoin))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if self.kind == "plus":
             painter.drawLine(QPointF(16, 10), QPointF(16, 22))
             painter.drawLine(QPointF(10, 16), QPointF(22, 16))
-        elif self.kind == "send":  # return arrow, as on a keyboard
-            path = QPainterPath(QPointF(21, 10))
-            path.lineTo(21, 19)
-            path.lineTo(11, 19)
-            painter.drawPath(path)
-            painter.drawLine(QPointF(11, 19), QPointF(14.5, 15.5))
-            painter.drawLine(QPointF(11, 19), QPointF(14.5, 22.5))
+        elif self.kind == "send":
+            painter.drawLine(QPointF(16, 23), QPointF(16, 9))
+            painter.drawPolyline([QPointF(10, 15), QPointF(16, 9), QPointF(22, 15)])
         elif self.kind == "gear":
             painter.drawEllipse(QPointF(16, 16), 3.2, 3.2)
             painter.drawEllipse(QPointF(16, 16), 6.4, 6.4)
@@ -428,7 +453,7 @@ class _Draft(QPlainTextEdit):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setFont(ui_font(10.5))
-        self.setPlaceholderText("Ask anything")
+        self.setPlaceholderText("Message Paperduck")
         self.setStyleSheet(f"background: transparent; color: {TEXT_HEX};")
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setTabChangesFocus(True)

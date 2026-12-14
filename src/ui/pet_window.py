@@ -1117,6 +1117,8 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
 
     def shutdown(self) -> None:
         """Stop all internal timers and detach state listeners cleanly."""
+        if getattr(self, "_gallery", None) is not None:
+            self._gallery.close()
         self._is_shutting_down = True
         self._anim_timer.stop()
         self._ambient_timer.stop()

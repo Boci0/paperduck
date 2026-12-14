@@ -415,6 +415,14 @@ def main(argv: list[str] | None = None) -> int:
     app.setStyleSheet(APP_STYLESHEET)
     style_text_box_menus(app)
 
+    if "--gallery" in args:
+        from src.ui.gallery import PaperduckGallery
+
+        app.setApplicationName("Paperduck Gallery")
+        gallery = PaperduckGallery()
+        gallery.show()
+        return app.exec()
+
     storage_override: StorageManager | None = None
     if "--state-file" in args:
         idx = args.index("--state-file")

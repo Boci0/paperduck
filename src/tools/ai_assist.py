@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import hashlib
 import http.client
 import json
 import logging
@@ -67,6 +68,7 @@ PRESETS: dict[str, tuple[str, str, str]] = {
     "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta", ""),
     "anthropic": ("Claude (Anthropic)", "https://api.anthropic.com/v1", "claude-sonnet-5-5"),
 }
+SPEECH_PROVIDERS = ("auto", "deepseek", "gemini", "groq", "openai")
 MAX_INPUT_CHARS = 240000  # per message, attachments included
 MAX_HISTORY_CHARS = 600000  # what is sent; past COMPACT_AT the chat summarizes older turns instead of dropping them
 RECENT_TOOL_CHARS = 32000  # tool output kept for the newest answer that ran tools, so follow-ups need no rerun
@@ -85,6 +87,7 @@ def keep_wire(history: list[dict[str, Any]], wire: list[dict[str, Any]]) -> bool
     if sum(wire_chars(t["wire"]) for t in history if t.get("wire")) + wire_chars(wire) > MAX_HISTORY_WIRE_CHARS:
         for turn in history:
             turn.pop("wire", None)
+            turn.pop("context_signature", None)
     return bool(wire)
 COMPACT_AT = MAX_HISTORY_CHARS * 3 // 4  # history size that makes the next send summarize older turns first
 COMPACT_TOKENS = 100_000  # provider-reported single-round prompt tokens that also trigger auto-compact
@@ -335,6 +338,14 @@ class AiReply:
     routed_thinking: str = ""  # effective thinking level when stepped down by the decision router
     interaction_id: str = ""  # Gemini stateful Interactions API id for cross-turn chaining
     service_tier_used: str = ""  # e.g. "flex" or "flex->standard" when Gemini Flex tier was requested
+    cache_input_tokens: int = 0  # prompt tokens in rounds with cache telemetry, including zero hits
+    context_signature: str = ""  # RAM only, for unchanged workspace and tool instructions
+
+    @property
+    def cache_rate(self) -> int | None:
+        """Weighted across rounds. No cache telemetry is different from a cold prompt."""
+        measured = self.cache_input_tokens or (self.prompt_tokens if self.cached_tokens else 0)
+        return min(self.cached_tokens, measured) * 100 // measured if measured else None
 
 
 @dataclass
@@ -476,7 +487,15 @@ def wire_chars(wire: list[dict[str, Any]]) -> int:
 
 
 def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_system: str = "",
-                  memory_scope: str = "", dynamic_context: str = "") -> list[dict[str, Any]]:
+                  memory_scope: str = "", dynamic_context: str = "", *, include_memory: bool = True) -> list[dict[str, Any]]:
+    """Build a request without tracking prefix reuse across turns."""
+    return build_chat_prompt(history, wire=wire, extra_system=extra_system, memory_scope=memory_scope,
+                             dynamic_context=dynamic_context, include_memory=include_memory)[0]
+
+
+def build_chat_prompt(history: list[dict[str, Any]], *, wire: bool = False, extra_system: str = "",
+                      memory_scope: str = "", dynamic_context: str = "", include_memory: bool = True,
+                      stable_context: str = "") -> tuple[list[dict[str, Any]], str]:
     """System prompt plus the newest turns that fit MAX_HISTORY_CHARS (the last turn is always kept).
 
     A turn's optional "images" (data URLs) become image parts; they are not counted against the budget.
@@ -487,6 +506,9 @@ def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_syste
     (ambient window, git status, active guidance) and is attached to the latest user turn rather than the
     system prompt so prefix caching stays intact across turns.
     """
+    stable = stable_context.strip() if wire else ""
+    signature = hashlib.sha256(stable.encode("utf-8")).hexdigest() if stable else ""
+    restored = False
     kept: list[dict[str, Any]] = []
     total = 0
     recent = True
@@ -497,19 +519,26 @@ def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_syste
             recent = recent and not turn.get("tools")
             continue
         content = turn["content"][:MAX_INPUT_CHARS]
+        restore = False
         if turn["role"] == "user":
             content += skills_recall(skills_dir(), content)
+            # Restore only unchanged workspace/tool guidance. No ambient activity,
+            # queried memory, plan notes or pinned windows in earlier turns.
+            if signature and not restored and kept and turn.get("context_signature") == signature:
+                restore = True
+                content += f"\n\n[Current turn context]\n{stable}"
         if tools := turn.get("tools"):
             content = tools_block(tools, _tool_share(tools) if recent else OLD_TOOL_CHARS) + content
             recent = False
         if kept and total + len(content) > MAX_HISTORY_CHARS:
             break
+        restored |= restore
         images = turn.get("images") or []
         kept.append({"role": turn["role"], "content": [
             {"type": "text", "text": content}, *({"type": "image_url", "image_url": {"url": u}} for u in images),
         ] if images else content})
         total += len(content)
-    dyn = dynamic_context.strip()
+    dyn = "\n".join(part for part in ("" if restored else stable, dynamic_context.strip()) if part)
     if dyn and kept and kept[0].get("role") == "user":
         suffix = f"\n\n[Current turn context]\n{dyn}"
         latest = kept[0]["content"]
@@ -520,10 +549,12 @@ def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_syste
     system = (f"{SYSTEM_PROMPT} Today is {date.today()}. Put helper scripts, screenshots and drafts in your scratch "
               f"folder {scratch_dir()}, never in {skills_dir().parent} (the app's own data); save what the user "
               "asked for where they asked, else in the Project Folder.")
-    extra = [block for block in (rules_prompt(rules_path()), memory_prompt(memory_path(), memory_scope),
+    extra = [block for block in (rules_prompt(rules_path()), memory_prompt(memory_path(), memory_scope) if include_memory else "",
                                  skills_prompt(skills_dir()), extra_system.strip())
              if block]
-    return [{"role": "system", "content": "\n\n".join([system, *extra])}, *reversed(kept)]
+    # Associate a digest only with the turn where the guidance was first sent.
+    attached = signature if not restored and kept and kept[0]["role"] == "user" else ""
+    return [{"role": "system", "content": "\n\n".join([system, *extra])}, *reversed(kept)], attached
 
 
 def _tool_share(tools: list[tuple[str, str]]) -> int:
@@ -775,7 +806,8 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
     started = time.monotonic()
     if is_anthropic(base_url):
         return _log_usage(_post_anthropic(base_url, key, model, messages, thinking, timeout, host, progress, web,
-                                          steer, cancel), model, thinking, started, host is not None)
+                                          steer, cancel, voice_budget=voice_budget),
+                          model, thinking, started, host is not None)
     if is_gemini(base_url):
         return _log_usage(_post_gemini(base_url, key, model, messages, thinking, timeout, host, progress, web,
                                        steer, cancel, screen_thinking, service_tier=service_tier, stateful=stateful,
@@ -789,7 +821,8 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
         level = "default" if (base_url, model) in _NO_THINK else thinking
         try:
             return _log_usage(_post(base_url, key, model, messages, level, timeout, tools, host, progress, steer, web,
-                                    cancel, "" if level == "default" else screen_thinking),
+                                    cancel, "" if level == "default" else screen_thinking,
+                                    voice_budget=voice_budget),
                               model, level, started, host is not None)
         except ValueError as exc:
             if str(exc) != "bad request":
@@ -1167,6 +1200,26 @@ def _read_anthropic_stream(resp: Any, progress: Callable[[str], None]) -> dict[s
             "stop_reason": stop, "bad_input": bad}
 
 
+def _token_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _prompt_usage(usage: dict[str, Any]) -> tuple[int, int, bool]:
+    """Normalize DeepSeek hit/miss counts and the OpenAI-compatible nested counter."""
+    prompt = _int(usage.get("prompt_tokens"))
+    hit, miss = usage.get("prompt_cache_hit_tokens"), usage.get("prompt_cache_miss_tokens")
+    if not _token_count(hit):
+        details = usage.get("prompt_tokens_details")
+        hit = details.get("cached_tokens") if isinstance(details, dict) else None
+    if not prompt and _token_count(hit) and _token_count(miss):
+        prompt = hit + miss
+    if _token_count(hit):
+        return prompt, min(prompt, hit), True
+    if _token_count(miss) and miss <= prompt:
+        return prompt, prompt - miss, True
+    return prompt, 0, False
+
+
 def _billable(fresh: int, cached: int, completion: int) -> int:
     """What a round costs against MAX_ANSWER_TOKENS: providers bill a cached prompt at about a tenth, and a long
     tool job re-sends its whole chat every round."""
@@ -1183,7 +1236,7 @@ def _steered(steer: Callable[[], list[str]] | None, host: ToolHost | None = None
 
 
 def _int(value: Any) -> int:
-    return value if isinstance(value, int) and value >= 0 else 0
+    return value if _token_count(value) else 0
 
 
 _DATA_URL = re.compile(r"^data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$")
@@ -1261,7 +1314,8 @@ def _claude_tools(host: ToolHost | None, web: bool, dynamic: bool) -> list[dict[
 def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str, Any]], thinking: str,
                     timeout: float | None, host: ToolHost | None = None,
                     progress: Callable[[str], None] | None = None, web: bool = True,
-                    steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None) -> AiReply:
+                    steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None,
+                    *, voice_budget: int = 0) -> AiReply:
     """One answer from Claude's native Messages API with its web search and fetch tools.
 
     Thinking levels become adaptive thinking plus an effort (older models without it get Anthropic's 400
@@ -1285,7 +1339,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
     last_prompt = 0
     reasoning: list[str] = []
     used: list[tuple[str, str]] = []
-    tool_rounds = hits = 0
+    tool_rounds = hits = measured = 0
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     # set once a tool has returned the user's own data; a sub-agent (`local_data`) starts set: its task may hold some
     read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
@@ -1301,6 +1355,8 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
                                 "max_tokens": MAX_THINKING_TOKENS if effort else MAX_REPLY_TOKENS,
                                 **({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": effort}}
                                    if effort else {})}
+        if voice_budget > 0 and host is None and not web:
+            body["max_tokens"] = min(voice_budget, body["max_tokens"])
         _check(cancel)
         if tools and (tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or paid >= MAX_ANSWER_TOKENS):  # same tool list (thinking is bound to it), but answer-only
             body["tool_choice"] = {"type": "none"}
@@ -1312,6 +1368,8 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
             cached = _int(usage.get("cache_read_input_tokens")) + _int(usage.get("cache_creation_input_tokens"))
             spent[0] += cached  # input_tokens alone leaves out the cached part of the prompt
             last_prompt = _int(usage.get("input_tokens")) + cached
+            if _token_count(usage.get("cache_read_input_tokens")):
+                measured += last_prompt
             paid += _billable(_int(usage.get("input_tokens")) + _int(usage.get("cache_creation_input_tokens")),
                               _int(usage.get("cache_read_input_tokens")), _int(usage.get("output_tokens")))
             for i, got in enumerate((usage.get("input_tokens"), usage.get("output_tokens"),
@@ -1403,7 +1461,8 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
             text += "\n\nSources:\n" + "\n".join(f"- {t[:80]}: {u}" for u, t in list(sources.items())[:5])
         reply = AiReply(text=text, model=served if isinstance(served, str) and valid_model(served) else "",
                         reasoning="\n\n".join(reasoning).strip(), prompt_tokens=spent[0], completion_tokens=spent[1],
-                        reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1], cached_tokens=hits,
+                        reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1],
+                        cached_tokens=hits, cache_input_tokens=measured,
                         cut_off=stop == "max_tokens", tools=used, last_prompt_tokens=last_prompt)
         if not reply.text:
             raise ValueError("cut off" if reply.cut_off else "empty reply")
@@ -1777,7 +1836,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
     last_prompt = 0
     reasoning: list[str] = []
     used: list[tuple[str, str]] = []
-    tool_rounds = hits = 0
+    tool_rounds = hits = measured = 0
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
     _note_outside(host, messages=messages)
@@ -1851,7 +1910,9 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                 raise ValueError("bad reply")
             usage = data.get("usage") or {}
             total_in = _int(usage.get("total_input_tokens"))
-            cached_in = _int(usage.get("total_cached_tokens"))
+            cached_in = min(total_in, _int(usage.get("total_cached_tokens")))
+            if _token_count(usage.get("total_cached_tokens")):
+                measured += total_in
             total_out = _int(usage.get("total_output_tokens"))
             thought_out = _int(usage.get("total_thought_tokens"))
             hits += cached_in
@@ -1968,7 +2029,8 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
             text += "\n\nSources:\n" + "\n".join(f"- {t[:80]}: {u}" for u, t in list(sources.items())[:5])
         reply = AiReply(text=text, model=served if isinstance(served, str) and valid_model(served) else "",
                         reasoning="\n\n".join(reasoning).strip(), prompt_tokens=spent[0], completion_tokens=spent[1],
-                        reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1], cached_tokens=hits,
+                        reasoning_tokens=spent[2], total_tokens=spent[0] + spent[1],
+                        cached_tokens=hits, cache_input_tokens=measured,
                         cut_off=status == "incomplete", tools=used, last_prompt_tokens=last_prompt,
                         interaction_id=chain_id if stateful else "", service_tier_used=tier_used)
         if not reply.text:
@@ -1982,7 +2044,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
           timeout: float | None, tools: bool = False, host: ToolHost | None = None,
           progress: Callable[[str], None] | None = None,
           steer: Callable[[], list[str]] | None = None, web: bool = True,
-          cancel: threading.Event | None = None, screen_thinking: str = "") -> AiReply:
+          cancel: threading.Event | None = None, screen_thinking: str = "", *, voice_budget: int = 0) -> AiReply:
     messages = list(messages)
     start = len(messages)  # this answer's own turns follow
     # set once a tool has returned the user's own data; a sub-agent (`local_data`) starts set: its task may hold some
@@ -1994,7 +2056,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
     last_prompt = 0
     used: list[tuple[str, str]] = []
     shot_at: list[tuple[int, str]] = []  # (index in `messages`, shot role) of screenshot messages still sent
-    cached, cost, estimate = 0, 0.0, 0.0
+    cached, measured, cost, estimate = 0, 0, 0.0, 0.0
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     blind_told = wrapped = pushed = False
     verify_pushes = 0
@@ -2024,6 +2086,8 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
         body: dict[str, Any] = {"model": model, "messages": messages,
                                 "max_tokens": MAX_THINKING_TOKENS if thinks else MAX_REPLY_TOKENS,
                                 **thinking_params(base_url, level, model)}
+        if voice_budget > 0 and host is None and not web:
+            body["max_tokens"] = min(voice_budget, body["max_tokens"])
         offer = (tools and round_ < cap and not _stuck(fails) and paid < MAX_ANSWER_TOKENS
                  and not wrapped)
         if offer or (tools and used and is_deepseek(base_url)):
@@ -2060,6 +2124,11 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
             message = choice["message"]
             content = message.get("content")  # Gemini leaves it out of a non-streamed reply that only calls tools
             usage = data.get("usage") or {}
+            prompt, hit, reported = _prompt_usage(usage)
+            if reported:
+                measured += prompt
+            if prompt and not usage.get("prompt_tokens"):
+                usage = {**usage, "prompt_tokens": prompt}
             details = usage.get("completion_tokens_details") or {}
             hidden = _int(usage.get("total_tokens")) - _int(usage.get("prompt_tokens")) - _int(usage.get("completion_tokens"))
             if hidden > 0 and _int(usage.get("prompt_tokens")) and not _int(details.get("reasoning_tokens")):  # Gemini leaves its thoughts out of completion_tokens, yet bills them as output
@@ -2076,12 +2145,10 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                 last_prompt = _int(usage.get("prompt_tokens"))
             if not _int(usage.get("total_tokens")):  # no total: still count what was used toward the budget
                 spent[3] += _int(usage.get("prompt_tokens")) + _int(usage.get("completion_tokens"))
-            hit = _int(usage.get("prompt_cache_hit_tokens")) or _int((usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
-            hit = min(hit, _int(usage.get("prompt_tokens")))
             cached += hit
             cost += usage["cost"] if isinstance(usage.get("cost"), (int, float)) and usage["cost"] > 0 else 0.0
             if is_deepseek(base_url):  # it reports no cost; priced per round, since a long job can cross into peak
-                estimate += deepseek_cost(served if isinstance(served, str) else model, hit,
+                estimate += deepseek_cost(served if isinstance(served, str) and served else model, hit,
                                           _int(usage.get("prompt_tokens")) - hit, _int(usage.get("completion_tokens")))
             paid += (_billable(_int(usage.get("prompt_tokens")) - hit, hit, _int(usage.get("completion_tokens")))
                      if usage.get("prompt_tokens") or usage.get("completion_tokens") else _int(usage.get("total_tokens")))
@@ -2165,7 +2232,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                                           if k in ("content", "reasoning_content") and v is not None}}]),
                 screen_thinking_used=used_screen,
                 last_prompt_tokens=last_prompt,
-                cache_resets=resets,
+                cache_resets=resets, cache_input_tokens=measured,
             )
             if wire_chars(reply.wire) > MAX_WIRE_CHARS:
                 reply.wire = []  # too big to carry: fall back to the note form
@@ -2687,7 +2754,7 @@ def _note_outside(host: ToolHost | None, name: str | None = None, messages: list
     if host is None or not hasattr(host, "outside"):
         return
     if name is None:
-        host.outside = any(read_outside(m) for m in messages)
+        host.outside = bool(getattr(host, "spoken_action", False)) or any(read_outside(m) for m in messages)
     elif name in OUTSIDE_TOOLS or MCP_SEP in name:
         host.outside = True
 
@@ -3132,15 +3199,17 @@ def list_models(base_url: str, key: str, timeout: float = TIMEOUT_S) -> list[Mod
 DEEPSEEK_TOP_UP = "https://platform.deepseek.com/top_up"
 
 
-# shortcut: copied from api-docs.deepseek.com/quick_start/pricing on 2026-11-06, update it when DeepSeek reprices.
+# shortcut: copied from api-docs.deepseek.com/quick_start/pricing on 2026-12-14, update it when DeepSeek reprices.
 # USD per 1M tokens at off-peak (cache hit, cache miss, output); peak is double. Legacy aliases bill as Flash.
 DEEPSEEK_PRICES = {"deepseek-v4-pro": (0.022, 0.66, 1.98), "deepseek-flash": (0.003, 0.15, 0.6),
-                   "deepseek-v4-flash": (0.003, 0.15, 0.6), "deepseek-chat": (0.003, 0.15, 0.6)}
+                   "deepseek-v4.1-flash": (0.003, 0.15, 0.6), "deepseek-v4-flash": (0.003, 0.15, 0.6),
+                   "deepseek-chat": (0.003, 0.15, 0.6)}
 _PEAK_HOURS_UTC = frozenset((1, 2, 3, 6, 7, 8, 9))  # Monday to Friday (Chinese public holidays are off-peak, not known here)
 
 
 def deepseek_cost(model: str, hit: int, miss: int, output: int, now: datetime | None = None) -> float:
     """Estimated USD for one DeepSeek request (0.0 for a model not in DEEPSEEK_PRICES)."""
+    model = model.casefold()
     prices = next((p for name, p in DEEPSEEK_PRICES.items() if model == name or model.startswith(name + "-")), None)
     if prices is None:
         return 0.0
@@ -3198,6 +3267,7 @@ class AiAssistPlugin:
         self.yolo = False  # yolo mode: every approval is granted at once, with no reviewer call and no card
         self.screen_thinking = ""  # thinking once an answer drives the screen; "" keeps `thinking`
         self.interview_view: dict[str, int | bool] = {}
+        self.speech_provider = "auto"
         self.helper_model = ""  # optional faster/cheaper model for review, compaction, and low-effort sub-agents
         self.decision_mode = "balanced"  # Gemini Decisions API safeguard: off, strict, balanced, autonomous
         self.decision_model = "auto"  # "auto" (newest createDecision model) or an explicit model ID
@@ -3245,10 +3315,15 @@ class AiAssistPlugin:
 
     def set_provider(self, key: str) -> None:
         _label, url, model = PRESETS[key]
+        if url != self.base_url:
+            self.helper_model = ""  # Model identifiers belong to the old provider.
         self.provider, self.base_url, self.model = key, url, model
 
     def set_custom_url(self, url: str) -> None:
-        self.base_url, self.provider = validate_base_url(url), "custom"
+        url = validate_base_url(url)
+        if url != self.base_url:
+            self.helper_model = ""
+        self.base_url, self.provider = url, "custom"
 
     def record(self, tokens: int) -> None:
         self.asks += 1
@@ -3335,6 +3410,7 @@ class AiAssistPlugin:
 
     def to_dict(self) -> dict[str, Any]:
         return {"provider": self.provider, "base_url": self.base_url, "model": self.model,
+                **({"speech_provider": self.speech_provider} if self.speech_provider != "auto" else {}),
                 **({"interview_view": dict(self.interview_view)} if self.interview_view else {}),
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
                 "helper_model": self.helper_model, "auto": self.auto, "plan": self.plan, "yolo": self.yolo,
@@ -3366,6 +3442,8 @@ class AiAssistPlugin:
         if self.yolo:
             self.auto = False  # YOLO outranks Auto; an old file could hold both, and two check marks were a lie
         self.screen_thinking = data.get("screen_thinking") if data.get("screen_thinking") in THINKING_LEVELS else ""
+        speech = data.get("speech_provider")
+        self.speech_provider = speech if speech in SPEECH_PROVIDERS else "auto"
         view = data.get("interview_view")
         self.interview_view = {}
         if isinstance(view, dict):

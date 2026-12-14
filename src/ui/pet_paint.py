@@ -7,11 +7,10 @@ from collections import OrderedDict
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen
 
-from src.engine.models import PetState
+from src.engine.models import HudData, PetState
 from src.graphics.duck import render_pose
 from src.ui.theme import (
     HAIRLINE_RGBA,
-    HOVER_RGBA,
     SLEEP_HEX,
     TEXT_DIM_HEX,
     TEXT_HEX,
@@ -22,7 +21,69 @@ from src.ui.theme import (
 )
 
 
+def paint_hud(painter: QPainter, r: QRect, hud: HudData, title: str, sleeping: bool = False) -> None:
+    """Paint a compact, three-row tool readout in the pet or gallery."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    paint_panel(painter, r)
 
+    # Keep the folded corner clear even for a long status.
+    header = QRect(r.left() + 10, r.top() + 5, r.width() - 24, 15)
+    status_text = "DND" if sleeping else hud.badge_right
+    # Short codes (OK, DND, ERR) stay upper case; words read like the menu's "Online"
+    status = f"● {status_text if len(status_text) <= 3 else status_text.title()}"
+    painter.setFont(ui_font(7.5, bold=True))
+    painter.setPen(QColor(SLEEP_HEX) if sleeping else pet_accent(hud.badge_right_color))
+    painter.drawText(header, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, status)
+    status_w = painter.fontMetrics().horizontalAdvance(status) + 6
+
+    painter.setFont(ui_font(9, bold=True))
+    painter.setPen(QColor(TEXT_HEX))
+    title_w = header.width() - status_w
+    painter.drawText(
+        QRect(header.left(), header.top(), title_w, header.height()),
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, title_w),
+    )
+
+    painter.setPen(QPen(qcolor(HAIRLINE_RGBA), 1))
+    painter.drawLine(r.left() + 10, r.top() + 21, r.right() - 10, r.top() + 21)
+
+    for idx, bar in enumerate(hud.bars[:3]):
+        row = QRect(r.left() + 10, r.top() + 23 + idx * 11, r.width() - 20, 12)
+        painter.setFont(ui_font(7))
+        painter.setPen(QColor(TEXT_DIM_HEX))
+        painter.drawText(
+            QRect(row.left(), row.top(), 39, row.height()),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            painter.fontMetrics().elidedText(bar.label, Qt.TextElideMode.ElideRight, 39),
+        )
+        # Rounded track with a filled run; any nonzero value shows at least a dot of fill
+        track = QRectF(row.left() + 41, row.center().y() - 2, row.width() - 73, 4)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor(HAIRLINE_RGBA))
+        painter.drawRoundedRect(track, 2, 2)
+        if bar.clamped_value > 0:
+            painter.setBrush(pet_accent(bar.color_hex))
+            painter.drawRoundedRect(QRectF(track.left(), track.top(), max(4.0, track.width() * bar.clamped_value / 100.0), 4), 2, 2)
+        painter.setPen(QColor(TEXT_HEX))
+        painter.drawText(
+            QRect(row.right() - 28, row.top(), 28, row.height()),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            bar.formatted_value.strip(),
+        )
+
+    if hud.detail:
+        detail_rect = QRect(r.left() + 10, r.top() + 57, r.width() - 20, 12)
+        painter.setFont(ui_font(7))
+        painter.setPen(QColor(TEXT_DIM_HEX))
+        painter.drawText(
+            detail_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            painter.fontMetrics().elidedText(hud.detail, Qt.TextElideMode.ElideRight, detail_rect.width()),
+        )
+    painter.restore()
 
 class PaintMixin:
     """Methods of PetWindow; state and Qt signals live on PetWindow itself."""
@@ -81,67 +142,7 @@ class PaintMixin:
         plugin = self._state_machine.active_plugin
         title = plugin.display_name if plugin is not None else hud.badge_left
 
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        paint_panel(painter, r)
-
-        # Header: name + colored status dot, like the menu header card
-        header = QRect(r.left() + 10, r.top() + 5, r.width() - 20, 14)
-        status_text = "DND" if sleeping else hud.badge_right
-        # Short codes (OK, DND, ERR) stay upper case; words read like the menu's "Online"
-        status = f"● {status_text if len(status_text) <= 3 else status_text.title()}"
-        painter.setFont(ui_font(7))
-        painter.setPen(QColor(SLEEP_HEX) if sleeping else pet_accent(hud.badge_right_color))
-        painter.drawText(header, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, status)
-        status_w = painter.fontMetrics().horizontalAdvance(status) + 6
-
-        painter.setFont(ui_font(8.5, bold=True))
-        painter.setPen(QColor(TEXT_HEX))
-        title_w = header.width() - status_w
-        painter.drawText(
-            QRect(header.left(), header.top(), title_w, header.height()),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, title_w),
-        )
-
-        painter.setPen(QPen(qcolor(HAIRLINE_RGBA), 1))
-        painter.drawLine(r.left() + 10, r.top() + 21, r.right() - 10, r.top() + 21)
-
-        for idx, bar in enumerate(hud.bars[:3]):
-            row = QRect(r.left() + 10, r.top() + 25 + idx * 11, r.width() - 20, 10)
-            painter.setFont(ui_font(6.5))
-            painter.setPen(QColor(TEXT_DIM_HEX))
-            painter.drawText(
-                QRect(row.left(), row.top(), 34, row.height()),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                bar.label,
-            )
-            # Rounded track with a filled run; any nonzero value shows at least a dot of fill
-            track = QRectF(row.left() + 36, row.center().y() - 2, row.width() - 68, 4)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(qcolor(HOVER_RGBA))
-            painter.drawRoundedRect(track, 2, 2)
-            if bar.clamped_value > 0:
-                painter.setBrush(pet_accent(bar.color_hex))
-                painter.drawRoundedRect(QRectF(track.left(), track.top(), max(4.0, track.width() * bar.clamped_value / 100.0), 4), 2, 2)
-            painter.setPen(QColor(TEXT_HEX))
-            painter.drawText(
-                QRect(row.right() - 28, row.top(), 28, row.height()),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                bar.formatted_value.strip(),
-            )
-
-        if hud.detail:
-            detail_rect = QRect(r.left() + 10, r.top() + 58, r.width() - 20, 11)
-            painter.setFont(ui_font(6.5))
-            painter.setPen(QColor(TEXT_DIM_HEX))
-            painter.drawText(
-                detail_rect,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                painter.fontMetrics().elidedText(hud.detail, Qt.TextElideMode.ElideRight, detail_rect.width()),
-            )
-        painter.restore()
+        paint_hud(painter, r, hud, title, sleeping)
 
     def _paint_hint(self, painter: QPainter) -> None:
         """Hint card in the HUD style: the suggestion plus a dim how-to line."""

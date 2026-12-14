@@ -76,8 +76,19 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Paperduck\app\uninst
 Hold the pet and pick **Ask AI**, use **AI Assist > Open AI Chat**, or press `Ctrl+Shift+Alt+A` (or `Ctrl+Shift+Alt+Q`
 for the 1-line Quick Command Bar). The first time it opens on Setup: pick a provider (DeepSeek, OpenAI,
 OpenRouter, Google Gemini, Claude, or any OpenAI-compatible URL), a model and your API key. The key lives
-in Windows Credential Manager, never in the settings file. Nothing is sent until you press Enter, and
-nothing runs in the background unless you schedule an errand.
+in Windows Credential Manager, never in the settings file. **Save and test** sends a short test request.
+
+For DeepSeek, choose **DeepSeek** and leave the model on `deepseek-flash`. This alias follows
+[the latest Flash release](https://api-docs.deepseek.com/updates/). Changing provider clears the
+helper model, so you can choose a new one from that provider's model menu.
+
+When available, the line below a reply shows the percentage of measured input tokens served
+from cache across tool calls. Hover over it on desktop for hit and miss counts. **0% cached**
+means the provider reported no hits. An absent percentage means no usable measurement.
+DeepSeek handles [prefix caching](https://api-docs.deepseek.com/guides/kv_cache/) automatically.
+Paperduck keeps unchanged instructions in place for follow-ups. Prices marked `~` are
+estimates for chat tokens. They exclude speech and search charges and may differ on Chinese
+public holidays. See [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/).
 
 For coding work it reads the project's structure (`file_outline`, `read_symbol`, `find_references`), runs the
 project's own test suite with `run_tests` (pytest, npm/vitest/jest, cargo, go, dotnet, gradle or maven, detected
@@ -103,6 +114,30 @@ or screen, a link it made up itself shows you the full address first before it c
   <br><sub>Idle, music, focus, quack, sleep, cheer</sub>
 </p>
 
+### Paperduck Gallery
+
+Open **Settings > Paperduck Gallery** or run `python -m src.main --gallery` in the project
+environment. Browse animations, pause and scrub frames, compare compact and wide chat,
+or copy colors from the palette. **Mobile** uses Edge or Chrome to render sample conversations,
+approvals, the menu and pairing at phone and tablet sizes in both themes. It works without a
+paired phone or an API key.
+
+### Voice actions
+
+Open the microphone in chat. **Auto speech** prefers the active provider when supported and
+configured, then checks Gemini, Groq, OpenAI and DeepSeek. To keep audio on one service,
+select it explicitly before listening. [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/)
+and Whisper transcribe completed phrases. Gemini Live can show partial captions.
+
+Review the words above the action row in either regular chat or Interview Mode.
+
+- **Auto · All apps** lets **Run** use the usual tools and approval settings across apps.
+- **Window only** lets **Use cursor** ask you to confirm one window for keyboard and mouse input.
+- **Draft** copies the request into an empty composer for editing.
+
+Switching modes never starts a task. Running a task pauses listening and leaves any unsent
+draft alone. **Stop** interrupts it. Plan mode keeps actions off.
+
 ### Interview Mode
 
 Enable **Settings > Interview Mode**, then open AI Chat. Use meeting audio only with permission.
@@ -112,7 +147,7 @@ Enable **Settings > Interview Mode**, then open AI Chat. Use meeting audio only 
 2. Click **Test audio** and speak or play a sample. The ten-second check stays on your PC.
    It reports the highest level for each source. If a source is quiet, check its volume.
    If it's unavailable, reconnect it or choose another device.
-3. Click **Listen** to send audio to your transcription provider. **Auto** answers questions
+3. Click **Listen** to send audio to your transcription provider. **Auto reply** answers questions
    from the meeting. For manual control, turn it off and click **Ask** when ready.
 4. **Pause** stops capture and keeps the transcript. **Transcript** expands the conversation.
    **Clear** removes local transcript entries and queued questions. Listening continues if active.
@@ -122,12 +157,12 @@ Paperduck can transcribe short clips while it retries. If a microphone reconnect
 meeting, pause and resume to use it again.
 
 **Window** asks for permission to share the visible app for questions about the screen.
-Overlapping windows may appear in the image. Pause to stop sharing. For spoken tasks, **Draft**
-puts the request in chat for review and **Use cursor** asks for confirmation before acting.
+Overlapping windows may appear in the image. Pause to stop sharing. This is independent of
+the action dropdown. Automatic replies to questions never operate the PC.
 
 Paperduck displays silent key points. **Shorter**, **Explain** and **Example** request another
-version without a new screenshot. With Gemini 4 Hydrogen selected, leave the helper model unset
-to keep using Hydrogen. The model shown beside the key points is the one that replied.
+version without a new screenshot. Leave the helper model unset to use the selected chat model
+for spoken replies. The model shown beside the key points is the one that replied.
 
 Interview **Settings** adjusts note length, reading size and opacity. New chat clears the profile,
 practice turns and usage counters. Sent questions and replies can remain in saved chat history.

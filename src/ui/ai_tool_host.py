@@ -1100,6 +1100,7 @@ class AiToolHost(QObject):
                 pass
 
     def reset_answer(self, cancel: threading.Event) -> None:
+        self.spoken_action = False
         self._cursor_scope: VoiceCursor | None = None
         self._pointer_target: int | None = None
         self.cancel = cancel

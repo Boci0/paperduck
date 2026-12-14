@@ -715,8 +715,8 @@ def test_spoken_prompt_draft_requires_click(chat, interview):
     bar._auto_chk.setChecked(False)
     assert not bar.add_transcript("You", "Write a project update")
     QTest.qWait(25)
-    assert bar._actions.isVisible() and bar._heard.text().startswith("You")
-    assert bar.rect().contains(bar._actions.geometry())
+    assert bar._actions.isVisible() and bar._heard.toPlainText().startswith("You")
+    assert bar.rect().contains(bar._actions.geometry()) and not bar._transcript.isVisible()
     assert not chat._history and not chat._draft.toPlainText()
     chat._draft.setPlainText("existing work")
     bar._prompt_btn.click()
@@ -777,9 +777,75 @@ def cursor_chat(chat, audio_session, monkeypatch):
         win.deleteLater()
 
 
+def test_voice_auto_uses_normal_tools_without_pinning_or_sending_draft(chat, cursor_chat, monkeypatch):
+    bar, host, target = cursor_chat
+    target[0] = 0
+    calls = []
+
+    def ask(url, key, model, messages, **kw):
+        calls.append((url, model, messages, kw))
+        kw["cancel"].wait(3)
+        return ai_assist.AiReply("late")
+
+    monkeypatch.setattr(ai_chat, "ask", ask)
+    monkeypatch.setattr(chat, "_fetch_balance", lambda: None)
+    monkeypatch.setattr(host, "prewarm_groups", lambda _: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: pytest.fail("asked to pin a window"))
+    chat._plugin.set_provider("deepseek")
+    chat._history.append({"role": "user", "content": "earlier request", "said": "earlier request"})
+    chat._draft.setPlainText("unfinished draft")
+    assert bar._mode_picker.currentData() == "auto"
+    bar._mode_picker.setCurrentIndex(1)
+    bar._mode_picker.setCurrentIndex(0)
+    assert not calls and chat._job is None
+    bar._run_btn.click()
+    until(lambda: bool(calls))
+    url, model, messages, kw = calls[0]
+    assert ai_assist.is_deepseek(url) and model == "deepseek-flash"
+    assert messages[-1]["content"].startswith("Type the word hello")
+    assert "earlier request" not in str(messages) and "unfinished draft" not in str(messages)
+    assert kw["host"] is host and host._pointer_target is None and host._cursor_scope is None
+    assert not bar.listening and bar._run_btn.text() == "Stop" and not chat.user_requests()
+    ai_assist._note_outside(host, messages=messages)
+    assert host.outside
+    bar._run_btn.click()
+    assert kw["cancel"].is_set() and not chat._voice_action_active
+    assert chat._draft.toPlainText() == "unfinished draft"
+    host.reset_answer(threading.Event())
+    ai_assist._note_outside(host, messages=[])
+    assert not host.outside
+
+
+def test_voice_auto_requires_review_of_the_same_request(chat, cursor_chat):
+    from PyQt6.QtCore import Qt
+
+    bar, _, _ = cursor_chat
+    chat._plugin.plan = True
+    bar._run_btn.click()
+    assert not chat._history and bar.listening
+    chat._plugin.plan = False
+    QTest.mousePress(bar._run_btn, Qt.MouseButton.LeftButton)
+    bar.add_transcript("You", "Different words")
+    QTest.mouseRelease(bar._run_btn, Qt.MouseButton.LeftButton)
+    assert not chat._history and bar.listening and not chat._voice_action_active
+
+
+def test_voice_choose_speech_independently(chat):
+    bar = chat._voice_bar
+    bar._speech.setCurrentIndex(bar._speech.findData("deepseek"))
+    saved = chat._plugin.to_dict()
+    assert saved["speech_provider"] == "deepseek" and saved["provider"] == "gemini"
+    other = ai_assist.AiAssistPlugin()
+    other.load_dict(saved)
+    assert other.speech_provider == "deepseek"
+    other.load_dict({**saved, "speech_provider": "unknown"})
+    assert "speech_provider" not in other.to_dict()
+
+
 @pytest.mark.parametrize("outcome", ["no", "focus", "speech", "plan"])
 def test_cursor_confirmation_fails_closed(chat, cursor_chat, monkeypatch, outcome):
     bar, host, target = cursor_chat
+    bar._mode_picker.setCurrentIndex(bar._mode_picker.findData("window"))
 
     def question(*args):
         if outcome == "focus":
@@ -790,12 +856,13 @@ def test_cursor_confirmation_fails_closed(chat, cursor_chat, monkeypatch, outcom
 
     chat._plugin.plan = outcome == "plan"
     monkeypatch.setattr(QMessageBox, "question", question)
-    bar._cursor_btn.click()
-    assert not chat._history and not chat._cursor_active and bar.listening
+    bar._run_btn.click()
+    assert not chat._history and not chat._voice_action_active and bar.listening
 
 
 def test_normal_voice_cursor_task_isolated_and_stoppable(chat, cursor_chat, monkeypatch):
     bar, host, target = cursor_chat
+    bar._mode_picker.setCurrentIndex(bar._mode_picker.findData("window"))
     calls = []
 
     def ask(url, key, model, messages, **kw):
@@ -806,9 +873,9 @@ def test_normal_voice_cursor_task_isolated_and_stoppable(chat, cursor_chat, monk
     monkeypatch.setattr(ai_chat, "ask", ask)
     chat._history.append({"role": "assistant", "content": "unrelated"})
     chat._draft.setPlainText("leave intact")
-    bar._cursor_btn.click()
+    bar._run_btn.click()
     until(lambda: bool(calls))
-    assert not bar.listening and chat._cursor_active and bar._cursor_btn.text() == "Stop cursor"
+    assert not bar.listening and chat._voice_action_active and bar._run_btn.text() == "Stop cursor"
     messages, kw = calls[0]
     assert messages[-1]["content"] == "Type the word hello" and "unrelated" not in str(messages)
     assert not kw["web"] and not kw["google_search"] and not chat.user_requests()
@@ -818,8 +885,8 @@ def test_normal_voice_cursor_task_isolated_and_stoppable(chat, cursor_chat, monk
     assert scope.run("mouse_click", {"x": 50, "y": 50}).startswith("error")
     target[0] = 43
     assert scope.run("screen_map", {}).startswith("error")
-    bar._cursor_btn.click()
-    assert kw["cancel"].is_set() and not chat._cursor_active and not bar.listening
+    bar._run_btn.click()
+    assert kw["cancel"].is_set() and not chat._voice_action_active and not bar.listening
     assert chat._draft.toPlainText() == "leave intact"
 
 
@@ -841,6 +908,7 @@ def test_cursor_glide_yields_to_manual_motion(monkeypatch):
 
 def test_reviewed_cursor_job_maps_clicks_and_types(chat, cursor_chat, monkeypatch):
     bar, host, target = cursor_chat
+    bar._mode_picker.setCurrentIndex(bar._mode_picker.findData("window"))
     screen = QImage(800, 600, QImage.Format.Format_RGB32)
     screen.fill(0)
     events = []
@@ -866,8 +934,58 @@ def test_reviewed_cursor_job_maps_clicks_and_types(chat, cursor_chat, monkeypatc
         return ai_assist.AiReply("Done", model=model)
 
     monkeypatch.setattr(ai_chat, "ask", ask)
-    bar._cursor_btn.click()
+    bar._run_btn.click()
     until(lambda: chat._job is None)
     assert events == ["computer", ("move", 42, 60, 80), ("click", 60, 80), "computer", ("type", "hello")]
     assert chat._history[-1]["content"] == "Done"
-    assert not bar.listening and not chat._cursor_active and bar._actions.isHidden()
+    assert not bar.listening and not chat._voice_action_active and bar._actions.isHidden()
+
+
+def test_deepseek_only_speech_and_pinned_provider(monkeypatch):
+    import io
+
+    url = ai_assist.PRESETS["deepseek"][1]
+    keys = {url: "fixture"}
+    monkeypatch.setattr(voice_stt, "load_key", keys.get)
+    backend = voice_stt.resolve_stt_backend(url, "deepseek-flash")
+    assert backend == ("deepseek", url, "fixture", "")
+    assert voice_stt.resolve_stt_backend(provider="gemini") is None
+    keys[ai_assist.PRESETS["gemini"][1]] = "second"
+    assert voice_stt.resolve_stt_backend()[0] == "gemini"
+    assert voice_stt.resolve_stt_backend(url, "deepseek-flash") == backend
+    assert voice_stt.resolve_stt_backend(provider="deepseek") == backend
+    calls = []
+
+    def open_clip(req, timeout):
+        calls.append(req)
+        return io.BytesIO(b'{"text":"  Boleh explain?  "}')
+
+    monkeypatch.setattr(voice_stt._OPENER, "open", open_clip)
+    assert voice_stt.transcribe_wav(b"sample-wav", backend=backend) == "Boleh explain?"
+    req, = calls
+    assert req.full_url == "https://api.deepseek.com/v1/tools/asr"
+    assert req.get_method() == "POST" and req.get_header("Authorization") == "Bearer fixture"
+    assert req.data.count(b"Content-Disposition") == 1 and b'name="file"' in req.data and b"sample-wav" in req.data
+    del keys[url]
+    assert voice_stt.resolve_stt_backend(provider="deepseek") is None
+
+
+def test_provider_switch_and_deepseek_voice_budget(monkeypatch):
+    plugin = ai_assist.AiAssistPlugin()
+    plugin.set_provider("gemini")
+    plugin.helper_model = "gemini-3.5-flash-lite"
+    plugin.speech_provider = "groq"
+    plugin.set_provider("deepseek")
+    assert not plugin.helper_model and plugin.speech_provider == "groq"
+    bodies = []
+
+    def fake(url, key, path, body, *args):
+        bodies.append(body)
+        return {"choices": [{"message": {"content": "Short reply."}}]}
+
+    monkeypatch.setattr(ai_assist, "_request", fake)
+    for web in (False, True):
+        ai_assist.ask(plugin.base_url, "fixture", plugin.model, [{"role": "user", "content": "Explain?"}],
+                      thinking="off", voice_budget=768, web=web)
+    assert bodies[0]["max_tokens"] == 768 and "tools" not in bodies[0]
+    assert bodies[1]["max_tokens"] > 768 and "tools" in bodies[1]

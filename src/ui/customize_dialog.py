@@ -28,7 +28,9 @@ from src.ui.theme import (
     FONT_FAMILY,
     GLASS_RAISED_RGBA,
     GLASS_RGBA,
-    ON_ACCENT_HEX,
+    ON_YOLK,
+    TAB_STYLESHEET,
+    YOLK,
     OUTLINE_RGBA,
     TEXT_DIM_HEX,
     TEXT_HEX,
@@ -48,11 +50,8 @@ class CustomizeDialog(QDialog):
         self.setWindowTitle("Paperduck - Customize")
         self.setMinimumSize(540, 480)
         self.setStyleSheet(
-            f"QDialog {{ background: {rgba_css(GLASS_RGBA)}; color: {TEXT_HEX}; font-family: \"{FONT_FAMILY}\"; }}"
+            TAB_STYLESHEET + f"QDialog {{ background: {rgba_css(GLASS_RGBA)}; color: {TEXT_HEX}; font-family: \"{FONT_FAMILY}\"; }}"
             f"QLabel {{ color: {TEXT_HEX}; background: transparent; }}"
-            f"QTabWidget::pane {{ border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 8px; padding: 6px; }}"
-            f"QTabBar::tab {{ background: transparent; color: {TEXT_DIM_HEX}; padding: 6px 12px; }}"
-            f"QTabBar::tab:selected {{ color: {ACCENT_HEX}; border-bottom: 2px solid {ACCENT_HEX}; }}"
             f"QScrollArea {{ background: {rgba_css(GLASS_RAISED_RGBA)}; border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 6px; }}"
             f"QScrollArea > QWidget > QWidget {{ background: transparent; }}"
             f"QCheckBox {{ color: {TEXT_HEX}; background: transparent; spacing: 8px; padding: 3px 0; }}"
@@ -65,7 +64,7 @@ class CustomizeDialog(QDialog):
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(20, 12, 20, 18)
         root.setSpacing(10)
 
         self._tabs = QTabWidget(self)
@@ -78,7 +77,7 @@ class CustomizeDialog(QDialog):
         footer.addStretch(1)
         close_btn = QPushButton("Close", self)
         close_btn.setStyleSheet(
-            f"QPushButton {{ background: {ACCENT_HEX}; color: {ON_ACCENT_HEX}; border: none; font-weight: 600; }}"
+            f"QPushButton {{ background: {YOLK}; color: {ON_YOLK}; padding: 7px 19px; border: none; font-weight: 600; }}"
         )
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
