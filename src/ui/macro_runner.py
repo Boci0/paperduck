@@ -9,6 +9,7 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QColor, QCursor, QGuiApplication, QImage
 
 from src.tools.macros import Macro, parse_recipe
+from src.ui.ai_tool_host import show_quietly
 from src.ui.quick_tools import OcrJob, SnipSession
 from src.ui.sfx import play_cue
 from src.ui.tool_wheel import google_search_url

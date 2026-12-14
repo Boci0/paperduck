@@ -391,7 +391,8 @@ def extract_argv(decoder: Decoder, path: Path, dest: Path, password: str = "") -
     if decoder.kind == "unrar":
         return [str(decoder.exe), "x", "-o+", "-y",
                 f"-p{password}" if password else "-p-", str(path), str(dest) + os.sep]
-    return [str(decoder.exe), "x", "-y", f"-o{dest}", str(path)] + ([f"-p{password}"] if password else [])
+    # 7-Zip `-p` (empty password) fails immediately on encrypted entries instead of blocking on stdin
+    return [str(decoder.exe), "x", "-y", f"-o{dest}", f"-p{password}", str(path)]
 
 
 def plan_extract(path: Path, dest: Path, password: str = "", *,

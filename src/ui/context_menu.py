@@ -161,6 +161,10 @@ class PetContextMenu(QMenu):
         phone_bridge_on: bool | None = None,
         hidden_to_tray: bool = False,
         on_toggle_hidden: Callable[[bool], object] | None = None,
+        hide_from_capture: bool = False,
+        auto_hide_in_meetings: bool = False,
+        on_toggle_hide_from_capture: Callable[[bool], object] | None = None,
+        on_toggle_auto_hide_in_meetings: Callable[[bool], object] | None = None,
         menu_layout: MenuLayout | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -318,7 +322,7 @@ class PetContextMenu(QMenu):
                         groups_started.add(group)
                     self.addMenu(sub)
                 self.plugin_submenus[item.submenu] = sub
-            p_act = QAction(item.label, sub)
+            p_act = QAction(item.label.replace("&", "&&"), sub)
             p_act.setEnabled(item.enabled)
             if item.checkable:
                 p_act.setCheckable(True)
@@ -335,7 +339,7 @@ class PetContextMenu(QMenu):
             connect(toggle_act, "remote:toggle")
             phone_menu.addAction(toggle_act)
             self.plugin_actions["remote:toggle"] = toggle_act
-            pair_act = QAction("Show Phone Link & Token...", phone_menu)
+            pair_act = QAction("Show Phone Link && Token...", phone_menu)
             connect(pair_act, "remote:pair")
             phone_menu.addAction(pair_act)
             self.plugin_actions["remote:pair"] = pair_act
@@ -347,7 +351,7 @@ class PetContextMenu(QMenu):
             add_section_menu("Phone Control", phone_menu)
 
         for item in top_level_items:
-            p_act = QAction(item.label, self)
+            p_act = QAction(item.label.replace("&", "&&"), self)
             p_act.setEnabled(item.enabled)
             if item.checkable:
                 p_act.setCheckable(True)
@@ -403,6 +407,23 @@ class PetContextMenu(QMenu):
         self.always_on_top_action.toggled.connect(on_toggle_on_top)
         self.settings_menu.addAction(self.always_on_top_action)
 
+        self.hide_from_capture_action: QAction | None = None
+        if on_toggle_hide_from_capture is not None:
+            self.hide_from_capture_action = QAction("Interview Mode", self.settings_menu)
+            self.hide_from_capture_action.setCheckable(True)
+            self.hide_from_capture_action.setChecked(hide_from_capture)
+            self.hide_from_capture_action.toggled.connect(on_toggle_hide_from_capture)
+            self.settings_menu.addAction(self.hide_from_capture_action)
+            self.plugin_actions["pet:toggle_capture_hide"] = self.hide_from_capture_action
+
+        self.auto_hide_in_meetings_action: QAction | None = None
+        if on_toggle_auto_hide_in_meetings is not None:
+            self.auto_hide_in_meetings_action = QAction("Auto-Interview in Meetings", self.settings_menu)
+            self.auto_hide_in_meetings_action.setCheckable(True)
+            self.auto_hide_in_meetings_action.setChecked(auto_hide_in_meetings)
+            self.auto_hide_in_meetings_action.toggled.connect(on_toggle_auto_hide_in_meetings)
+            self.settings_menu.addAction(self.auto_hide_in_meetings_action)
+
         self.auto_wander_action = QAction("Gentle Wander", self.settings_menu)
         self.auto_wander_action.setCheckable(True)
         self.auto_wander_action.setChecked(auto_wander)
@@ -439,9 +460,10 @@ class PetContextMenu(QMenu):
                 self.theme_menu.addAction(act)
             self.settings_menu.addMenu(self.theme_menu)
 
-        # Shortcut hints elsewhere in the menu follow rebound hotkeys (snip:<mode>, and the AI chat's ai:chat)
+        # Shortcut hints elsewhere in the menu follow rebound hotkeys (snip:<mode>, ai:chat, pet:toggle_capture_hide)
         for _label, combo, mode in hotkeys:
-            act = self.plugin_actions.get("ai:chat" if mode == "ai" else f"snip:{mode}")
+            cid = {"ai": "ai:chat", "stealth": "pet:toggle_capture_hide"}.get(mode, f"snip:{mode}")
+            act = self.plugin_actions.get(cid)
             if act is not None:
                 act.setText(f"{act.text().split(chr(9))[0]}\t{combo}")
 

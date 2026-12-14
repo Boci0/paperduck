@@ -126,6 +126,8 @@ class PetSaveData:
     always_on_top: bool = True
     auto_wander: bool = True
     hidden_to_tray: bool = False
+    hide_from_capture: bool = False
+    auto_hide_in_meetings: bool = False
     active_tool: str = "ai"
     tools_data: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -205,6 +207,8 @@ class StorageManager:
         always_on_top = True
         auto_wander = True
         hidden_to_tray = False
+        hide_from_capture = False
+        auto_hide_in_meetings = False
         if isinstance(window_raw, dict):
             if isinstance(window_raw.get("always_on_top"), bool):
                 always_on_top = window_raw["always_on_top"]
@@ -212,6 +216,10 @@ class StorageManager:
                 auto_wander = window_raw["auto_wander"]
             if isinstance(window_raw.get("hidden_to_tray"), bool):
                 hidden_to_tray = window_raw["hidden_to_tray"]
+            if isinstance(window_raw.get("hide_from_capture"), bool):
+                hide_from_capture = window_raw["hide_from_capture"]
+            if isinstance(window_raw.get("auto_hide_in_meetings"), bool):
+                auto_hide_in_meetings = window_raw["auto_hide_in_meetings"]
 
         raw_active_tool = payload.get("active_tool")
         active_tool = (
@@ -234,6 +242,8 @@ class StorageManager:
             always_on_top=always_on_top,
             auto_wander=auto_wander,
             hidden_to_tray=hidden_to_tray,
+            hide_from_capture=hide_from_capture,
+            auto_hide_in_meetings=auto_hide_in_meetings,
             active_tool=active_tool,
             tools_data=tools_data,
         )
@@ -247,6 +257,8 @@ class StorageManager:
         always_on_top: bool = True,
         auto_wander: bool = True,
         hidden_to_tray: bool = False,
+        hide_from_capture: bool = False,
+        auto_hide_in_meetings: bool = False,
         active_tool: str = "ai",
         tools_data: dict[str, dict[str, Any]] | None = None,
     ) -> bool:
@@ -255,6 +267,8 @@ class StorageManager:
             "always_on_top": bool(always_on_top),
             "auto_wander": bool(auto_wander),
             "hidden_to_tray": bool(hidden_to_tray),
+            "hide_from_capture": bool(hide_from_capture),
+            "auto_hide_in_meetings": bool(auto_hide_in_meetings),
         }
         if position is not None:
             window_payload["x"] = int(position[0])

@@ -30,6 +30,19 @@ _stream: _TickStream | None = None
 _idle_timer: QTimer | None = None
 _devices: object = None
 _awake: set[int] = set()  # ids of TickSounds whose wheel is open
+_muted: bool = False
+
+
+def set_muted(muted: bool) -> None:
+    """Silence all Paperduck UI cues and hover ticks (used by Interview Mode)."""
+    global _muted
+    _muted = bool(muted)
+    if _muted and _stream is not None:
+        _stream.start_tick(b"")
+
+
+def is_muted() -> bool:
+    return _muted
 
 
 def _synth_tick(semitones: int) -> bytes:
@@ -193,6 +206,8 @@ def preload_tick_sounds() -> list[bytes]:
 
 def prewarm() -> None:
     """Resume the stream ahead of a wheel (e.g. on mouse press) without marking one open."""
+    if _muted:
+        return
     _resume()
     if not _awake and _idle_timer is not None:
         _idle_timer.start()  # nothing opened after all: still suspend once quiet
@@ -225,7 +240,7 @@ _WAKE_PAD = bytes(int(SAMPLE_RATE * 0.1) * 2)  # a suspended output swallows its
 
 def play_cue(name: str) -> None:
     """One-off UI cue on the shared stream; the stream suspends again once quiet."""
-    if _stream is None or _sink is None or name not in _CUE_NOTES:
+    if _muted or _stream is None or _sink is None or name not in _CUE_NOTES:
         return
     if name not in _cues:
         _cues[name] = _synth_notes(_CUE_NOTES[name])
@@ -246,6 +261,8 @@ class TickSounds(QObject):
 
     def wake(self, *, defer: bool = False) -> None:
         """defer=True resumes on the next event-loop turn so the wheel's first frame is not held up."""
+        if _muted:
+            return
         _awake.add(id(self))
         if defer:
             QTimer.singleShot(0, lambda: _awake and _resume())  # skip if closed again meanwhile
@@ -260,5 +277,5 @@ class TickSounds(QObject):
 
     def play(self, index: int) -> None:
         # No wake() here: a stray hover on a hidden wheel would keep the stream (and PC) awake
-        if _stream is not None and _bank:
+        if not _muted and _stream is not None and _bank:
             _stream.start_tick(_bank[index % len(_bank)])

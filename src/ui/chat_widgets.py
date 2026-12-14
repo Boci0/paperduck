@@ -314,6 +314,13 @@ class IconButton(QAbstractButton):
                 painter.drawLine(QPointF(ax, 19.5), QPointF(tx, 16))
             painter.drawLine(QPointF(9.5, 16), QPointF(14, 16))
             painter.drawLine(QPointF(18, 16), QPointF(22.5, 16))
+        elif self.kind in ("mic", "mic_on"):  # capsule microphone + stand
+            if self.kind == "mic_on":
+                painter.setPen(QPen(QColor(ACCENT_HEX), 1.6 / max(s, 0.6), cap=Qt.PenCapStyle.RoundCap, join=Qt.PenJoinStyle.RoundJoin))
+            painter.drawRoundedRect(QRectF(13, 8.5, 6, 9.5), 3, 3)
+            painter.drawArc(QRectF(10.5, 12, 11, 8.5), 180 * 16, 180 * 16)
+            painter.drawLine(QPointF(16, 20.5), QPointF(16, 23.5))
+            painter.drawLine(QPointF(13, 23.5), QPointF(19, 23.5))
         painter.end()
 
 

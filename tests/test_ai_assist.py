@@ -358,18 +358,23 @@ def test_model_switcher_and_reasoning_toggle_work(monkeypatch: pytest.MonkeyPatc
     wanted: list[str] = []
 
     def fake_exec(menu, *_args):
-        menus.append([a.text() for a in menu.actions()])
+        all_actions = []
         for action in menu.actions():
+            all_actions.append(action)
+            if action.menu() is not None:
+                all_actions.extend(action.menu().actions())
+        menus.append([a.text() for a in all_actions])
+        for action in all_actions:
             if action.text() in wanted:
                 action.trigger()
 
     monkeypatch.setattr(QMenu, "exec", fake_exec)
     try:
         chat.show()  # the fetched list only pops up while the card is open
-        wanted[:] = ["DeepSeek-V4.1-Flash  (deepseek-flash)  -  sees images"]
+        wanted[:] = ["DeepSeek-V4.1-Flash  (deepseek-flash)"]
         chat._title.clicked.emit()
         _wait(app, lambda: menus)
-        assert "m1" in menus[0] and "DeepSeek-V4-Pro  (deepseek-v4-pro)" in menus[0] and "Max" in menus[0]
+        assert "m1" in menus[0] and "DeepSeek-V4-Pro" in menus[0] and "Thinking: Off" in menus[0] and "Max" in menus[0]
         wanted[:] = ["High"]
         chat._title.clicked.emit()  # cached: no second GET /models
         assert len(menus) == 2 and sum(s["path"] == "/v1/models" for s in _Api.seen) == 1

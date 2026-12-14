@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import sys
+import time
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -87,6 +88,8 @@ class PaperduckApp:
             animation_controller=self.animation_controller,
             always_on_top=saved.always_on_top,
             auto_wander=saved.auto_wander,
+            hide_from_capture=saved.hide_from_capture,
+            auto_hide_in_meetings=saved.auto_hide_in_meetings,
             on_quit_requested=self.quit,
             on_notification=self._show_tray_message,
         )
@@ -156,7 +159,7 @@ class PaperduckApp:
         self._app.commitDataRequest.connect(lambda _mgr: self.save_state())
 
     def _show_tray_message(self, text: str) -> None:
-        if self.tray_icon is not None:
+        if self.tray_icon is not None and not self.window.capture_excluded:
             self.tray_icon.showMessage("Paperduck", text, build_app_icon(64), 4_000)
 
     def _desired_tick_interval_ms(self) -> int:
@@ -228,6 +231,8 @@ class PaperduckApp:
             always_on_top=self.window.always_on_top,
             auto_wander=self.window.auto_wander,
             hidden_to_tray=self.window.hidden_to_tray,
+            hide_from_capture=self.window.hide_from_capture,
+            auto_hide_in_meetings=self.window.auto_hide_in_meetings,
             active_tool=self.state_machine.active_tool_id,
             tools_data=tools_payload,
         )

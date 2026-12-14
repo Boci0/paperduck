@@ -32,11 +32,12 @@ from src.engine.pet_state import PetStateMachine
 from src.graphics.animation_controller import AnimationController
 from src.tools.ai_assist import AiJob
 from src.tools.ambient import AmbientRing
-from src.tools.desktop_probes import Suggestion
+from src.tools.desktop_probes import Suggestion, meeting_window_active
 from src.tools.macros import MacroBook
 from src.tools import computer
 from src.ui.ai_chat import AiChat
 from src.ui.ai_tool_host import show_quietly
+from src.ui.capture_guard import CaptureGuard
 from src.ui.pet_remote import RemoteController
 from src.ui.screen_glow import ScreenGlow
 from src.storage.recent_files import RecentFiles
@@ -46,7 +47,7 @@ from src.ui.macro_runner import MacroRunner
 from src.ui.menu_layout import MenuLayout
 from src.ui import perch
 from src.ui.quick_tools import HOTKEY_ACTIONS, OcrJob, SnipSession, default_hotkey, hotkey_label, parse_hotkey
-from src.ui.sfx import preload_tick_sounds, prewarm as prewarm_ticks
+from src.ui.sfx import preload_tick_sounds, prewarm as prewarm_ticks, set_muted as set_sfx_muted
 from src.ui.tool_wheel import ToolWheel, WheelLayout
 from src.updater import UpdateJob
 from src.ui.theme import saved_theme
@@ -95,6 +96,8 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         always_on_top: bool = True,
         auto_wander: bool = True,
         hidden_to_tray: bool = False,
+        hide_from_capture: bool = False,
+        auto_hide_in_meetings: bool = False,
         on_quit_requested: Callable[[], None] | None = None,
         on_notification: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
@@ -108,6 +111,10 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._always_on_top = always_on_top
         self._auto_wander = auto_wander
         self._hidden_to_tray = bool(hidden_to_tray)
+        self._hide_from_capture = bool(hide_from_capture)
+        self._auto_hide_in_meetings = bool(auto_hide_in_meetings)
+        self._meeting_detected = False
+        self._capture_guard = CaptureGuard(self).install()
         self._on_quit_requested = on_quit_requested
         self._on_notification = on_notification
 
@@ -191,6 +198,10 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         QTimer.singleShot(0, preload_tick_sounds)  # wheels are built lazily; sounds must be ready first
 
         self._configure_window()
+        if self._auto_hide_in_meetings and not self._hide_from_capture:
+            self._meeting_detected = meeting_window_active()
+        if self._hide_from_capture or self._meeting_detected:
+            self._sync_capture_exclusion()
         self._sync_animation_to_pet_state(self._state_machine.state)
 
         self._unsub_state = self._state_machine.on_state_change(self._handle_state_change)
@@ -270,6 +281,67 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
     @property
     def hidden_to_tray(self) -> bool:
         return self._hidden_to_tray
+
+    @property
+    def hide_from_capture(self) -> bool:
+        return self._hide_from_capture
+
+    @property
+    def auto_hide_in_meetings(self) -> bool:
+        return self._auto_hide_in_meetings
+
+    @property
+    def capture_excluded(self) -> bool:
+        return self._capture_guard.active
+
+    @property
+    def interview_mode(self) -> bool:
+        return self._capture_guard.active
+
+    def _sync_capture_exclusion(self) -> bool:
+        want = self._hide_from_capture or (self._auto_hide_in_meetings and self._meeting_detected)
+        ok = self._capture_guard.set_active(want)
+        set_sfx_muted(want)
+        if want:
+            if self._walk_steps_remaining > 0:
+                self._walk_steps_remaining = 0
+                self._sync_animation_to_pet_state(self._state_machine.state)
+            if getattr(self, "_hint", None) is not None and self._hint.rule == "tip":
+                self._hint = None
+                self.update()
+        if self._ai_chat is not None and hasattr(self._ai_chat, "set_interview_mode"):
+            self._ai_chat.set_interview_mode(want)
+        return ok
+
+    def set_hide_from_capture(self, enabled: bool, *, toast: bool = False) -> None:
+        enabled = bool(enabled)
+        if self._hide_from_capture == enabled:
+            self._sync_capture_exclusion()
+            return
+        self._hide_from_capture = enabled
+        if not enabled and self._auto_hide_in_meetings:
+            self._meeting_detected = meeting_window_active()
+        ok = self._sync_capture_exclusion()
+        if toast:
+            if enabled:
+                self._show_toast("INTERVIEW ON" if ok else "SHARE ERR", QColor("#38B764" if ok else "#EF7D57"))
+            elif self.capture_excluded:
+                self._show_toast("MEET HIDDEN", QColor("#38B764"))
+            else:
+                self._show_toast("INTERVIEW OFF", QColor("#8A9AF2"))
+
+    def set_auto_hide_in_meetings(self, enabled: bool, *, toast: bool = False) -> None:
+        enabled = bool(enabled)
+        if self._auto_hide_in_meetings == enabled:
+            return
+        self._auto_hide_in_meetings = enabled
+        self._meeting_detected = meeting_window_active() if (enabled and not self._hide_from_capture) else False
+        self._sync_capture_exclusion()
+        if toast:
+            self._show_toast(
+                "MEET AUTO ON" if enabled else "MEET AUTO OFF",
+                QColor("#38B764" if enabled else "#8A9AF2"),
+            )
 
     def set_hidden_to_tray(self, hidden: bool) -> None:
         hidden = bool(hidden)
@@ -528,7 +600,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._anim.play_oneshot("blink")
             self._schedule_next_anim_tick()
             self.update()
-        elif roll < 0.72 and self._auto_wander and not self._hovered:
+        elif roll < 0.72 and self._auto_wander and not self._hovered and not self.capture_excluded:
             # Gentle short hop left or right
             direction = random.choice((-1, 1))
             self._walk_dx = direction * 4
@@ -1016,6 +1088,10 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             phone_bridge_on=self.remote.running,
             hidden_to_tray=self._hidden_to_tray,
             on_toggle_hidden=self.set_hidden_to_tray,
+            hide_from_capture=self._hide_from_capture,
+            auto_hide_in_meetings=self._auto_hide_in_meetings,
+            on_toggle_hide_from_capture=lambda on: self.set_hide_from_capture(on, toast=True),
+            on_toggle_auto_hide_in_meetings=lambda on: self.set_auto_hide_in_meetings(on, toast=True),
             menu_layout=self.menu_layout,
             parent=self,
         )
@@ -1048,6 +1124,8 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._overlay_timer.stop()
         self._perch_timer.stop()
         self._hint_timer.stop()
+        self._capture_guard.uninstall()
+        set_sfx_muted(False)
         self.remote.close()
         self._routine_job = None
         if self._quick_bar is not None:
@@ -1055,6 +1133,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._quick_bar.deleteLater()
             self._quick_bar = None
         if self._ai_chat is not None:
+            self._ai_chat.stop_voice()
             self._ai_chat._distill_if_needed()
             self._ai_chat.stop()
             if (agents := getattr(self._ai_chat._tool_host, "agents", None)) is not None:

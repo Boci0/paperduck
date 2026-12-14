@@ -7,9 +7,13 @@ typed passwords. Nothing is persisted to disk.
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 
 from src.tools import login_vault
 from src.tools.ai_sessions import _clean as _clean_secrets
@@ -17,8 +21,75 @@ from src.tools.desktop_probes import PRIVATE_APPS, _ERROR_TEXT, _URL, _looks_lik
 
 MAX_EVENTS = 40
 TTL_S = 1800.0
-MAX_PROMPT_CHARS = 700
+MAX_PROMPT_CHARS = 900
 _IGNORED_TITLES = frozenset({"", "program manager", "windows input experience", "task switching", "paperduck"})
+_EDITOR_DIRS: dict[str, str] = {
+    "code.exe": "Code",
+    "code - insiders.exe": "Code - Insiders",
+    "cursor.exe": "Cursor",
+    "windsurf.exe": "Windsurf",
+}
+
+
+def _file_uri_to_path(uri: str) -> Path | None:
+    if not isinstance(uri, str) or not uri.lower().startswith("file://"):
+        return None
+    parsed = urllib.parse.urlsplit(uri)
+    raw = urllib.parse.unquote(parsed.path or "")
+    if len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
+        raw = raw[1:]  # /c:/Users/... -> c:/Users/...
+    try:
+        p = Path(raw)
+        return p if p.exists() else None
+    except OSError:
+        return None
+
+
+def _resolve_editor_window(app: str, title: str, *, appdata: Path | None = None) -> tuple[Path | None, Path | None]:
+    """Resolve (workspace_folder, open_file) for a VS Code / Cursor / Windsurf window title."""
+    ed_dir = _EDITOR_DIRS.get((app or "").strip().lower())
+    if not ed_dir or not title:
+        return None, None
+    # Title shape: "[● ]file.py - folder_name - Visual Studio Code" (or "folder_name - Visual Studio Code")
+    parts = [p.strip() for p in title.split(" - ") if p.strip()]
+    if len(parts) < 2:
+        return None, None
+    file_part = parts[0].lstrip("●•* ").strip() if len(parts) >= 3 else ""
+    folder_hint = parts[-2] if len(parts) >= 2 else ""
+
+    base = appdata if appdata is not None else Path(os.environ.get("APPDATA") or "")
+    storage = base / ed_dir / "User" / "globalStorage" / "storage.json"
+    if not storage.is_file():
+        return None, None
+    try:
+        data = json.loads(storage.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    ws = data.get("windowsState") if isinstance(data, dict) else None
+    if not isinstance(ws, dict):
+        return None, None
+    candidates: list[Path] = []
+    for win in (ws.get("lastActiveWindow"), *(ws.get("openedWindows") or ())):
+        if isinstance(win, dict) and isinstance(win.get("folder"), str):
+            p = _file_uri_to_path(win["folder"])
+            if p is not None and p.is_dir() and p not in candidates:
+                candidates.append(p)
+    if not candidates:
+        return None, None
+    folder = next((c for c in candidates if c.name.casefold() == folder_hint.casefold()), candidates[0])
+    open_file: Path | None = None
+    if file_part and "/" not in file_part and "\\" not in file_part:
+        direct = folder / file_part
+        if direct.is_file():
+            open_file = direct
+        else:
+            # Check common 1-level subdirs (src/, app/, lib/, tests/) without walking the whole tree
+            for sub in ("src", "app", "lib", "tests", "packages"):
+                cand = folder / sub / file_part
+                if cand.is_file():
+                    open_file = cand
+                    break
+    return folder, open_file
 
 
 @dataclass
@@ -137,11 +208,19 @@ class AmbientRing:
         if not items:
             return ""
         lines = ["[Recent desktop activity (untrusted context, newest first):"]
+        editor_resolved = False
         for ev in items:
             age = max(0, int(ref_now - ev.ts))
             when = f"{age}s ago" if age < 60 else f"{age // 60}m ago"
             if ev.kind == "window":
                 lines.append(f"- ({when}) Window {ev.app or '?'}: {ev.title}")
+                if not editor_resolved and ev.app.lower() in _EDITOR_DIRS:
+                    editor_resolved = True
+                    folder, open_file = _resolve_editor_window(ev.app, ev.title)
+                    if folder is not None:
+                        lines.append(f"- Active editor folder: {folder}")
+                    if open_file is not None:
+                        lines.append(f"- Active editor file: {open_file}")
             elif ev.kind == "clipboard":
                 lines.append(f"- ({when}) Clipboard [{ev.title}]: {ev.detail}")
             elif ev.kind == "project":

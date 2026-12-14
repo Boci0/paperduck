@@ -13,6 +13,7 @@ PINNABLE_ACTIONS: tuple[tuple[str, str], ...] = (
     ("Open Project in VS Code", "project:code"),
     ("Add Deadline", "deadlines:add"),
     ("Toggle Phone Bridge", "remote:toggle"),
+    ("Interview Mode", "pet:toggle_capture_hide"),
     ("Hide / Show Pet", "pet:toggle_hidden"),
 )
 _PINNABLE_MAP: dict[str, str] = {cid: label for label, cid in PINNABLE_ACTIONS}

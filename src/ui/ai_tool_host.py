@@ -194,11 +194,12 @@ def grab_screen(win: Any, done: Callable[[Any], None], primary: bool = False, wi
                 screen = (None if primary else QGuiApplication.screenAt(QCursor.pos())) or QGuiApplication.primaryScreen()
                 image = screen.grabWindow(0).toImage() if screen is not None else None
         finally:
+            still_excluded = bool(getattr(win, "capture_excluded", False))
             for w in shown:
                 try:
                     if w in hidden:
                         show_quietly(w)
-                    else:
+                    elif not still_excluded:
                         computer.exclude_from_capture(int(w.winId()), False)
                 except RuntimeError:
                     pass
@@ -1934,7 +1935,13 @@ class AiToolHost(QObject):
             return (f"error: no test command is configured under {root}. Looked for pytest, npm test/vitest/jest, "
                     "cargo, go, dotnet, gradle and maven. Run the project's own test command with run_command, or "
                     "say which runner it uses.")
-        line = subprocess.list2cmdline(list(plan.command))
+        # Quote tokens carrying cmd.exe metacharacters so parametrized targets (e.g. test[a&b]) stay one arg
+        def _cmd_quote(arg: str) -> str:
+            if any(ch in arg for ch in "&|<>^()%!"):
+                return '"' + arg.replace('"', '\\"') + '"'
+            return subprocess.list2cmdline([arg])
+
+        line = " ".join(_cmd_quote(a) for a in plan.command)
         seconds = (command_timeout(args.get("timeout_s")) if args.get("timeout_s") is not None else 300.0)
         where = "the Project Folder" if self._project() else f"your home folder ({root})"
         limit = f" (up to {seconds:g} s)" if args.get("timeout_s") is not None else ""
@@ -2040,6 +2047,16 @@ class AiToolHost(QObject):
             plan = plan_extract(path, dest, password)
             if isinstance(plan, str):
                 return plan
+            try:
+                from src.tools.archives import free_space, human_size
+                available_here = free_space(dest)
+                needed = path.stat().st_size
+                if available_here and needed and available_here < needed:
+                    return (f"error: {dest} has {human_size(available_here)} free but {path.name} alone is "
+                            f"{human_size(needed)}, and the extracted files are usually bigger. Free space first.")
+                dest.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return f"error: could not make {dest} ({exc.strerror or 'failed'})"
             decoder, argv = plan
             shown = " ".join(("-p***" if password and a.startswith("-p") else f'"{a}"' if " " in a else a)
                              for a in argv)
@@ -2707,10 +2724,13 @@ class AiToolHost(QObject):
                 if cb.text() == pasted_plain[0]:
                     cb.setText(prev_clip[0])
             for w in shown:  # back without taking the keyboard from the app the model is driving
-                if w in hidden:
-                    show_quietly(w)
-                else:
-                    computer.click_through(int(w.winId()), False)
+                try:
+                    if w in hidden:
+                        show_quietly(w)
+                    else:
+                        computer.click_through(int(w.winId()), False)
+                except RuntimeError:
+                    pass
             tail = "" if in_batch else " Call screen_map for details."
             base = (result + "." + computer.front_note(before[0], computer.front_state())
                     if not result.startswith("error") else result)

@@ -1,0 +1,389 @@
+"""Speech-to-text transcription and fast speaker/turn-linking intelligence for Interview Mode.
+
+Works across both Gemini and DeepSeek chat setups:
+- Prefers Gemini native audio (caches the fastest working model per base URL so no retry
+  round-trips are wasted) whenever a Gemini API key is saved, even when chatting on DeepSeek.
+- Falls back to OpenAI / Groq Whisper (`/audio/transcriptions`) when saved.
+- Links consecutive chunks from the same speaker into coherent multi-sentence turns, detects
+  questions/prompts immediately, and links follow-up clarifications to the active question.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import ssl
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from src.tools.ai_assist import (
+    PRESETS,
+    _request,
+    cached_gemini_helpers,
+    is_gemini,
+    load_key,
+    validate_base_url,
+)
+
+logger = logging.getLogger(__name__)
+
+GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
+GEMINI_FAST_ANSWER_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+OPENAI_WHISPER_MODEL = "whisper-1"
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+STT_TIMEOUT_S = 20.0
+TURN_LINK_WINDOW_S = 5.0    # merge unanswered consecutive chunks from the same speaker within 5s
+UPDATE_LINK_WINDOW_S = 3.5  # merge quick follow-up clarifications onto an answered turn only within 3.5s
+
+_WORKING_GEMINI_STT: dict[str, str] = {}
+
+_TRANSCRIBE_PROMPT = (
+    "Transcribe the spoken words verbatim with normal punctuation. "
+    "If there is only silence, noise, filler clicks, or music with no clear speech, return an empty string. "
+    "Return only the transcription, no timestamps, no speaker labels, no commentary."
+)
+
+INTERVIEW_SYSTEM_PROMPT = (
+    "You are a fast, silent live-meeting and interview assistant. "
+    "Answer Other's latest question or prompt directly with crisp, scannable bullet points "
+    "(keep prose under ~120 words; include clean code + complexity only for coding questions). "
+    "Link your answer to all prior context from both Other and You in the transcript. "
+    "No greetings, no meta-commentary, do not repeat the question."
+)
+
+# Short acknowledgements, greetings, and logistics checks that should never auto-trigger an answer
+_BACKCHANNEL_RE = re.compile(
+    r"^(?:ok(?:ay)?|yeah|yep|yes|no|nope|nah|uh[- ]?huh|mm[- ]?hmm|hmm+|mhm|right|sure|got it|"
+    r"i see|makes sense|cool|great|awesome|nice|thanks?|thank you|alright|all right|perfect|"
+    r"good|sounds good|interesting|true|exactly|indeed|hello|hi|hey|bye|goodbye|"
+    r"welcome|of course|no problem|fair enough|understood|"
+    r"is that okay|does that sound (?:good|okay|fair)|can you hear me|can you see my screen|"
+    r"are you ready|how are you(?: doing)?(?: today)?|ready to (?:begin|start))[.!?\s]*$",
+    re.I,
+)
+
+# Explicit question / task / interview prompt cues even when STT omits '?'
+_QUESTION_START_RE = re.compile(
+    r"^(?:what|how|why|when|where|which|who|whom|whose|can you|could you|would you|will you|"
+    r"do you|did you|have you|are you|is there|are there|tell me|explain|describe|walk me through|"
+    r"compare|implement|write|design|solve|optimize|debug|give me|talk about|elaborate|"
+    r"share|let's say|suppose|imagine|assume|what if)\b",
+    re.I,
+)
+_QUESTION_PHRASE_RE = re.compile(
+    r"\b(?:what(?:'s| is| are| would| do| did| was| were)|how (?:do|does|would|can|did|many|much|long|have)|"
+    r"why (?:do|does|did|is|are|would|should)|can you|could you|would you|tell me about|walk me through|"
+    r"describe a time|give me an example|explain (?:how|why|what|the)|difference between|"
+    r"time complexity|space complexity|how would you|what happens (?:if|when)|trade[- ]?offs?|"
+    r"strengths? and weakness|greatest weakness|tell me about yourself|your background|your experience|"
+    r"your approach to)\b",
+    re.I,
+)
+
+_EMPTY_TRANSCRIPT_RE = re.compile(
+    r"^(?:\[?(?:silence|no speech|inaudible|music|noise|applause|blank_audio)\]?\.?\s*)+$",
+    re.I,
+)
+
+
+@dataclass
+class TranscriptEntry:
+    speaker: str  # "Other" (meeting speaker) or "You" (microphone)
+    text: str
+    at: float
+    turn_id: int = 0
+
+
+def clean_transcript(text: str) -> str:
+    """Strip whitespace and discard model noise tokens like '[silence]' or '[BLANK_AUDIO]'."""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned or _EMPTY_TRANSCRIPT_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def append_linked_entry(
+    entries: list[TranscriptEntry],
+    speaker: str,
+    text: str,
+    now: float | None = None,
+    *,
+    max_entries: int = 30,
+    answered_turn_id: int = 0,
+) -> tuple[TranscriptEntry, bool]:
+    """Append or link `text` onto `entries`.
+
+    - Unanswered consecutive chunks from the same speaker within TURN_LINK_WINDOW_S merge together
+      so multi-sentence setup statements link onto the question that follows.
+    - Once a turn has been answered (`prev.turn_id == answered_turn_id`), a new question OR a chunk
+      after UPDATE_LINK_WINDOW_S always starts a fresh turn_id so new questions are never blocked.
+    """
+    ts = time.time() if now is None else now
+    clean = clean_transcript(text)
+    if entries and entries[-1].speaker == speaker:
+        prev = entries[-1]
+        gap = ts - prev.at
+        was_answered = answered_turn_id > 0 and prev.turn_id == answered_turn_id
+        can_merge = (
+            (not was_answered and gap <= TURN_LINK_WINDOW_S)
+            or (was_answered and gap <= UPDATE_LINK_WINDOW_S and not should_auto_answer(speaker, clean))
+        )
+        if can_merge:
+            prev.text = f"{prev.text} {clean}".strip()
+            prev.at = ts
+            return prev, True
+    next_id = (entries[-1].turn_id + 1) if entries else 1
+    entry = TranscriptEntry(speaker=speaker, text=clean, at=ts, turn_id=next_id)
+    entries.append(entry)
+    if len(entries) > max_entries:
+        del entries[:-max_entries]
+    return entry, False
+
+
+def should_auto_answer(speaker: str, text: str) -> bool:
+    """True when `Other` finished a real question or prompt worth answering automatically.
+
+    Never triggers on `You` (your own speech is recorded as context) or short backchannels.
+    """
+    if speaker != "Other":
+        return False
+    cleaned = clean_transcript(text)
+    if not cleaned or len(cleaned) < 10:
+        return False
+    if _BACKCHANNEL_RE.match(cleaned):
+        return False
+    words = cleaned.split()
+    if cleaned.endswith("?") and len(words) >= 3:
+        return True
+    if len(words) >= 4 and (_QUESTION_START_RE.search(cleaned) or _QUESTION_PHRASE_RE.search(cleaned)):
+        return True
+    return False
+
+
+def classify_turn(
+    speaker: str,
+    full_turn_text: str,
+    latest_chunk_text: str,
+    *,
+    already_answered_turn: bool,
+) -> str:
+    """Decide what to do with a new chunk: 'answer', 'update', or 'context'.
+
+    - 'You' always returns 'context' (recorded so answers reflect what you already said).
+    - Short backchannels from 'Other' return 'context'.
+    - First question/prompt in a turn returns 'answer'.
+    - Substantial follow-up detail added to an already-answered 'Other' turn returns 'update'.
+    """
+    if speaker != "Other":
+        return "context"
+    chunk = clean_transcript(latest_chunk_text)
+    if not chunk or _BACKCHANNEL_RE.match(chunk):
+        return "context"
+    if not already_answered_turn:
+        if should_auto_answer(speaker, chunk) or should_auto_answer(speaker, full_turn_text):
+            return "answer"
+        return "context"
+    # Turn was already answered: update only if Other added a new question or substantial constraint (>= 7 words)
+    if should_auto_answer(speaker, chunk) or len(chunk.split()) >= 7:
+        return "update"
+    return "context"
+
+
+def format_interview_prompt(entries: list[TranscriptEntry], max_entries: int = 10, *, is_update: bool = False) -> str:
+    """Format speaker-attributed transcript with prior context linked to Other's latest turn."""
+    recent = entries[-max_entries:]
+    if not recent:
+        return ""
+    latest_idx = next((i for i in range(len(recent) - 1, -1, -1) if recent[i].speaker == "Other"), len(recent) - 1)
+    prior = recent[:latest_idx]
+    latest = recent[latest_idx]
+    parts: list[str] = []
+    if prior:
+        parts.append("Prior conversation:\n" + "\n".join(f"{e.speaker}: {e.text}" for e in prior))
+    if is_update:
+        parts.append(f"Other added more detail to their question:\nOther: {latest.text}")
+        parts.append("Update the answer concisely to incorporate the new detail.")
+    else:
+        parts.append(f"Current question from Other:\nOther: {latest.text}")
+    return "\n\n".join(parts)
+
+
+def latest_other_preview(entries: list[TranscriptEntry], max_chars: int = 140) -> str:
+    """Compact user-bubble summary of Other's latest linked turn."""
+    latest = next((e.text for e in reversed(entries) if e.speaker == "Other"), "")
+    if not latest:
+        latest = entries[-1].text if entries else ""
+    if len(latest) > max_chars:
+        latest = latest[: max_chars - 3].rstrip() + "..."
+    return f"Other: {latest}" if latest else ""
+
+
+def _extract_gemini_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+        return data["output_text"].strip()
+    out: list[str] = []
+    for step in data.get("steps") or data.get("outputs") or ():
+        if not isinstance(step, dict):
+            continue
+        if isinstance(step.get("text"), str) and step.get("type") in (None, "text", "model_output"):
+            out.append(step["text"])
+        content = step.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    out.append(block["text"])
+    return " ".join(p.strip() for p in out if p and p.strip()).strip()
+
+
+def _transcribe_gemini(base_url: str, key: str, wav_bytes: bytes, active_model: str = "") -> str:
+    b64 = base64.b64encode(wav_bytes).decode("ascii")
+    candidates: list[str] = []
+    if cached := _WORKING_GEMINI_STT.get(base_url):
+        candidates.append(cached)
+    if GEMINI_TRANSCRIBE_MODEL not in candidates:
+        candidates.append(GEMINI_TRANSCRIBE_MODEL)
+    for helper in cached_gemini_helpers(base_url):
+        if helper.id not in candidates:
+            candidates.append(helper.id)
+    for fb in GEMINI_FALLBACK_MODELS:
+        if fb not in candidates:
+            candidates.append(fb)
+    if active_model and is_gemini(base_url) and active_model not in candidates:
+        candidates.append(active_model)
+
+    last_err: Exception | None = None
+    for model in candidates:
+        t0 = time.monotonic()
+        if model == GEMINI_TRANSCRIBE_MODEL:
+            body: dict[str, Any] = {
+                "model": model,
+                "input": [{"type": "audio", "data": b64, "mime_type": "audio/wav"}],
+                "generation_config": {"transcription_config": {"mode": "verbatim"}},
+            }
+        else:
+            body = {
+                "model": model,
+                "input": [
+                    {"type": "text", "text": _TRANSCRIBE_PROMPT},
+                    {"type": "audio", "data": b64, "mime_type": "audio/wav"},
+                ],
+                "generation_config": {"temperature": 0.0, "max_output_tokens": 256},
+            }
+        try:
+            data = _request(base_url, key, "/interactions", body, STT_TIMEOUT_S)
+            _WORKING_GEMINI_STT[base_url] = model
+            text = clean_transcript(_extract_gemini_text(data))
+            logger.info("voice STT %s: %.2fs (%d chars)", model, time.monotonic() - t0, len(text))
+            return text
+        except ValueError as exc:
+            last_err = exc
+            if _WORKING_GEMINI_STT.get(base_url) == model:
+                _WORKING_GEMINI_STT.pop(base_url, None)
+            if str(exc) in ("bad model or url", "bad request", "forbidden"):
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    return ""
+
+
+def _multipart_audio_body(wav_bytes: bytes, model: str, boundary: str) -> bytes:
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n".encode("utf-8"),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n".encode("utf-8"),
+        (
+            f"--{boundary}\r\n"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8"),
+        wav_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    return b"".join(parts)
+
+
+def _transcribe_whisper(base_url: str, key: str, model: str, wav_bytes: bytes) -> str:
+    url = validate_base_url(base_url).rstrip("/") + "/audio/transcriptions"
+    boundary = f"paperduck-{uuid.uuid4().hex}"
+    payload = _multipart_audio_body(wav_bytes, model, boundary)
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "Paperduck/3.3",
+        },
+    )
+    ctx = ssl.create_default_context()
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=STT_TIMEOUT_S, context=ctx) as resp:
+            raw = resp.read(256 * 1024).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise ValueError("bad key") from exc
+        if exc.code == 429:
+            raise ValueError("rate limited") from exc
+        raise ValueError(f"http {exc.code}") from exc
+    except OSError as exc:
+        raise ValueError("network") from exc
+    try:
+        parsed = json.loads(raw)
+        text = clean_transcript(str(parsed.get("text") or ""))
+    except json.JSONDecodeError:
+        text = clean_transcript(raw)
+    logger.info("voice STT %s: %.2fs (%d chars)", model, time.monotonic() - t0, len(text))
+    return text
+
+
+def resolve_stt_backend(active_base_url: str = "", active_model: str = "") -> tuple[str, str, str, str] | None:
+    """Pick the best available STT backend: (kind, base_url, key, model) or None.
+
+    Works seamlessly when active chat is DeepSeek as long as a Gemini, OpenAI, or Groq key is saved.
+    """
+    gemini_url = PRESETS["gemini"][1]
+    if is_gemini(active_base_url):
+        if key := load_key(active_base_url):
+            return ("gemini", active_base_url, key, active_model)
+    if key := load_key(gemini_url):
+        return ("gemini", gemini_url, key, active_model if is_gemini(active_base_url) else "")
+    if key := load_key(GROQ_BASE_URL):
+        return ("whisper", GROQ_BASE_URL, key, GROQ_WHISPER_MODEL)
+    openai_url = PRESETS["openai"][1]
+    if key := load_key(openai_url):
+        return ("whisper", openai_url, key, OPENAI_WHISPER_MODEL)
+    return None
+
+
+def stt_status_label(active_base_url: str = "", active_model: str = "") -> str:
+    """Short status string for the Voice bar naming the active STT backend (or what key is missing)."""
+    backend = resolve_stt_backend(active_base_url, active_model)
+    if backend is None:
+        return "Save a Gemini or OpenAI key in Setup for voice"
+    kind, url, _key, _model = backend
+    if kind == "gemini":
+        return "Voice: Gemini audio"
+    return "Voice: Groq Whisper" if "groq.com" in url else "Voice: OpenAI Whisper"
+
+
+def transcribe_wav(wav_bytes: bytes, active_base_url: str = "", active_model: str = "") -> str:
+    """Transcribe a 16 kHz mono WAV clip using the best configured STT backend."""
+    backend = resolve_stt_backend(active_base_url, active_model)
+    if backend is None:
+        raise ValueError("no voice key")
+    kind, url, key, model = backend
+    if kind == "gemini":
+        return _transcribe_gemini(url, key, wav_bytes, model)
+    return _transcribe_whisper(url, key, model, wav_bytes)

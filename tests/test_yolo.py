@@ -98,9 +98,10 @@ def test_the_menu_draws_one_model_and_one_approvals_check() -> None:
     ])
     checked = [a.text() for a in menu.actions() if a.isCheckable() and a.isChecked()]
     assert sum(1 for text in checked if text.startswith("DeepSeek")) == 1
-    assert "YOLO mode (never ask, no reviewer)" in checked
-    assert "Auto mode (hands-free, reviewed)" not in checked
-    assert "Ask each time" not in checked
+    approvals_act = next(a for a in menu.actions() if a.text().startswith("Approvals:"))
+    assert approvals_act.text() == "Approvals: YOLO"
+    approvals_checked = [a.text() for a in approvals_act.menu().actions() if a.isCheckable() and a.isChecked()]
+    assert approvals_checked == ["YOLO (never ask)"]
     menu.deleteLater()
 
 

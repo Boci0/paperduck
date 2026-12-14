@@ -72,8 +72,23 @@ def parse_version(tag: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", tag)[:3])
 
 
+_PRERELEASE_RE = re.compile(r"-(alpha|beta|rc)\.?(\d+)?$", re.I)
+_PRERELEASE_ORDER = {"alpha": 0, "beta": 1, "rc": 2}
+
+
+def _version_key(tag: str) -> tuple[tuple[int, ...], int, int, int]:
+    """Prerelease-aware sort key: stable 3.3.2 outranks 3.3.2-beta.2 > 3.3.2-beta.1 > 3.3.1."""
+    core = parse_version(tag)
+    m = _PRERELEASE_RE.search(tag.strip())
+    if m is None:
+        return (core, 1, 0, 0)
+    kind = _PRERELEASE_ORDER.get(m.group(1).lower(), 0)
+    num = int(m.group(2)) if m.group(2) else 0
+    return (core, 0, kind, num)
+
+
 def is_newer(tag: str, current: str = __version__) -> bool:
-    return parse_version(tag) > parse_version(current)
+    return _version_key(tag) > _version_key(current)
 
 
 def is_installed(app_dir: Path = APP_DIR) -> bool:

@@ -263,3 +263,116 @@ def foreground_has_password_field() -> bool:
     with _PASSWORD_LOCK:
         _password_seen = (hwnd, title, time.monotonic(), found)
     return found
+
+
+# ---------------------------------------------------------------------------
+# Online meeting / screen-share detection (for Auto-Hide in Meetings)
+# ---------------------------------------------------------------------------
+
+MEETING_APPS = frozenset({
+    "ms-teams.exe",
+    "teams.exe",
+    "zoom.exe",
+    "cpthost.exe",
+    "ciscocollabhost.exe",
+    "atmgr.exe",
+    "webex.exe",
+    "g2mcomm.exe",
+    "g2mlauncher.exe",
+})
+
+_SHARING_TITLE = re.compile(
+    r"\bis sharing (?:your screen|a window|this tab|a tab)\b"
+    r"|you(?:'re| are) sharing"
+    r"|screen sharing"
+    r"|sharing control bar",
+    re.I,
+)
+_BROWSER_MEETING_TITLE = re.compile(
+    r"\bmeet\s*[-\u2013\u2014]\s*[a-z]{3}-[a-z]{4}-[a-z]{3}\b"
+    r"|\bgoogle meet\b"
+    r"|\bmicrosoft teams\b"
+    r"|\bzoom\b.*\b(?:meeting|webinar)\b"
+    r"|\bwebex\b"
+    r"|\bslack\b.*\bhuddle\b"
+    r"|\bhuddle\b.*\bslack\b",
+    re.I,
+)
+_CHAT_CALL_TITLE = re.compile(r"\b(?:huddle|call|meeting|screen shar|voice channel)\b", re.I)
+
+
+def is_meeting_window(exe: str, title: str) -> bool:
+    """True when a visible window looks like an active online meeting or screen-share indicator."""
+    exe_low = (exe or "").strip().lower()
+    t = (title or "").strip()
+    if exe_low == "cpthost.exe":
+        return True
+    if t and _SHARING_TITLE.search(t):
+        return True
+    if exe_low in MEETING_APPS and t:
+        return True
+    if exe_low in BROWSERS and t and _BROWSER_MEETING_TITLE.search(t):
+        return True
+    if exe_low in ("discord.exe", "slack.exe") and t and _CHAT_CALL_TITLE.search(t):
+        return True
+    return False
+
+
+_PROBE_U32: Any = None
+
+
+def _probe_user32() -> Any:
+    global _PROBE_U32
+    if _PROBE_U32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.GetTopWindow.argtypes = [wintypes.HWND]
+        u.GetTopWindow.restype = wintypes.HWND
+        u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetWindow.restype = wintypes.HWND
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u.GetWindowTextLengthW.restype = ctypes.c_int
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowTextW.restype = ctypes.c_int
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        _PROBE_U32 = u
+    return _PROBE_U32
+
+
+def meeting_window_active(max_windows: int = 400) -> bool:
+    """True if any visible, non-minimized top-level window belongs to a meeting app or screen-share bar."""
+    if sys.platform != "win32":
+        return False
+    user32 = _probe_user32()
+    dwm = ctypes.windll.dwmapi
+    own_pid = os.getpid()
+    names: dict[int, str] = {}
+    hwnd = user32.GetTopWindow(None)
+    for _ in range(max_windows):
+        if not hwnd:
+            break
+        if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            cloaked = wintypes.DWORD(0)
+            dwm.DwmGetWindowAttribute(wintypes.HWND(hwnd), 14, ctypes.byref(cloaked), 4)
+            if not cloaked.value:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value and pid.value != own_pid:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if pid.value not in names:
+                        names[pid.value] = process_name(pid.value)
+                    exe = names[pid.value]
+                    if length > 0 or exe.lower() == "cpthost.exe":
+                        title = ""
+                        if length > 0:
+                            buf = ctypes.create_unicode_buffer(min(length + 1, 256))
+                            user32.GetWindowTextW(hwnd, buf, len(buf))
+                            title = buf.value
+                        if is_meeting_window(exe, title):
+                            return True
+        hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+    return False

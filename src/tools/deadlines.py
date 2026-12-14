@@ -110,10 +110,10 @@ def human_left(seconds: float) -> str:
     return f"{days}d {hours}h" if hours else f"{days}d"
 
 
-def human_due(stamp: float) -> str:
+def human_due(stamp: float, now: float | None = None) -> str:
     """The due time as the user reads it: '10 Dec 14:00' (today and tomorrow named)."""
     when = datetime.fromtimestamp(stamp)
-    today = date.today()
+    today = datetime.fromtimestamp(now).date() if now is not None else date.today()
     if when.date() == today:
         return f"today {when:%H:%M}"
     if (when.date() - today).days == 1:
@@ -140,7 +140,7 @@ class Deadline:
         current = time.time() if now is None else now
         tag = f"  [{self.tag}]" if self.tag else ""
         mark = "  (done)" if self.done else ""
-        return f"{self.title}{tag}{mark}  {human_due(self.due)}  ({human_left(self.left(current))})"
+        return f"{self.title}{tag}{mark}  {human_due(self.due, current)}  ({human_left(self.left(current))})"
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "title": self.title, "tag": self.tag, "due": self.due,
@@ -287,11 +287,11 @@ def list_text(items: list[Deadline], now: float | None = None) -> str:
     if open_items:
         lines.append("Pending deadlines (local time):")
         lines += [f"- {d.id}  {d.title}{f'  [{d.tag}]' if d.tag else ''}  "
-                  f"{human_due(d.due)}  ({human_left(d.left(current))})" for d in open_items]
+                  f"{human_due(d.due, current)}  ({human_left(d.left(current))})" for d in open_items]
     else:
         lines.append("No pending deadlines.")
     if done:
-        lines.append(f"Done: {len(done)} (newest {done[0].title!r} due {human_due(done[0].due)})")
+        lines.append(f"Done: {len(done)} (newest {done[0].title!r} due {human_due(done[0].due, current)})")
     return "\n".join(lines)
 
 

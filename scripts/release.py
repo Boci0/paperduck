@@ -64,7 +64,9 @@ def keygen() -> None:
 
 def sign_bundle(secret: bytes, zip_path: Path, tag: str) -> Path:
     data = zip_path.read_bytes()
-    if parse_version(zip_version(data)) != parse_version(tag):
+    declared = zip_version(data).lstrip("v")
+    expected = tag.lstrip("v")
+    if parse_version(declared) != parse_version(expected) or ("-" in expected and declared != expected):
         sys.exit(f"{zip_path.name} declares version {zip_version(data)!r}, not {tag}")
     signature = sign(secret, data)
     if not verify(RELEASE_PUBLIC_KEY, data, signature):
@@ -135,8 +137,8 @@ def build_frozen(tag: str, secret: bytes) -> tuple[Path, Path]:
 
 
 def build(tag: str) -> list[Path]:
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        sys.exit("Tag must look like v1.2.3")
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?", tag):
+        sys.exit("Tag must look like v1.2.3 or v1.2.3-beta.1")
     if git("status", "--porcelain").strip():
         sys.exit("Working tree is not clean; commit first so the release matches a commit")
     secret = load_secret()
@@ -162,8 +164,10 @@ def publish(tag: str) -> None:
                             cwd=ROOT, capture_output=True, text=True)
     if pushed.returncode != 0:
         sys.exit(f"git push failed, nothing published:\n{pushed.stderr}")
-    subprocess.run(["gh", "release", "create", tag, "--verify-tag", "--generate-notes", *map(str, assets)],
-                   cwd=ROOT, check=True)
+    gh_cmd = ["gh", "release", "create", tag, "--verify-tag", "--generate-notes"]
+    if "-" in tag:
+        gh_cmd.append("--prerelease")
+    subprocess.run([*gh_cmd, *map(str, assets)], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

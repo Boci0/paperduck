@@ -4399,15 +4399,19 @@ class PhoneBridge:
             if not ok:
                 continue
             with self._lock:
-                if self._server is None or self.mode != "loopback":
-                    return
-                self.public_url = res
-                self.mode = "tailscale_serve"
-                self._alias_hosts = frozenset(h.lower().rstrip(".")
-                                              for h in (info.ip, info.dns_name, info.host_name) if h)
-                self._serve_owned = owned
-                self.last_error = ""
-                self.status_note = ""
+                if cancel.is_set() or self._server is None or self.mode != "loopback":
+                    leaked_serve = owned
+                else:
+                    leaked_serve = False
+                    self.public_url = res
+                    self.mode = "tailscale_serve"
+                    self._alias_hosts = frozenset(h.lower().rstrip(".")
+                                                  for h in (info.ip, info.dns_name, info.host_name) if h)
+                    self._serve_owned = owned
+                    self.last_error = ""
+                    self.status_note = ""
+            if leaked_serve:
+                stop_tailscale_serve()
             return
 
     def _bind_server(self, host: str, port: int) -> _BridgeHTTPServer:

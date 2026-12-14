@@ -119,6 +119,8 @@ def _user32():
         u.GetWindowRect.restype = wintypes.BOOL
         u.SetForegroundWindow.argtypes = [wintypes.HWND]
         u.SetForegroundWindow.restype = wintypes.BOOL
+        u.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u.SetWindowDisplayAffinity.restype = wintypes.BOOL
         _USER32 = u
     return _USER32
 
@@ -714,6 +716,8 @@ def under_foreign_topmost(hwnd: int) -> bool:
 def exclude_from_capture(hwnd: int, on: bool) -> bool:
     """WDA_EXCLUDEFROMCAPTURE: the window stays on screen but is left out of screen grabs (Windows 10 2004+).
     False when Windows refused, so the caller hides the window instead."""
+    if sys.platform != "win32" or not hwnd:
+        return False
     return bool(_user32().SetWindowDisplayAffinity(wintypes.HWND(hwnd), 0x11 if on else 0))
 
 

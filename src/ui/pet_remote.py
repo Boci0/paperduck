@@ -195,11 +195,12 @@ def _capture_monitor(win: Any, monitor_index: int, done: Callable[[Any], None]) 
                 idx = max(0, min(monitor_index, len(screens) - 1))
                 image = screens[idx].grabWindow(0).toImage()
         finally:
+            still_excluded = bool(getattr(win, "capture_excluded", False))
             for w in shown:
                 try:
                     if w in hidden:
                         show_quietly(w)
-                    else:
+                    elif not still_excluded:
                         computer.exclude_from_capture(int(w.winId()), False)
                 except RuntimeError:
                     pass
@@ -934,10 +935,14 @@ class RemoteController(QObject):
                     ok, info = op()
             finally:
                 self._transitioning = False
-                self.bridge_state_changed.emit()
-                if on_done is not None and not self._win._is_shutting_down:
-                    self._call.emit((lambda done, o=ok, i=info: (on_done(o, i), done(None)),
-                                     {"event": threading.Event(), "result": None}))
+                if not getattr(self._win, "_is_shutting_down", False):
+                    try:
+                        self.bridge_state_changed.emit()
+                        if on_done is not None:
+                            self._call.emit((lambda done, o=ok, i=info: (on_done(o, i), done(None)),
+                                             {"event": threading.Event(), "result": None}))
+                    except RuntimeError:
+                        pass
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1014,8 +1019,12 @@ class RemoteController(QObject):
             self._dialog.close()
             self._dialog = None
         if self._phone_chat is not None:
+            self._phone_chat._distill_if_needed()
             self._phone_chat.stop()
+            if (agents := getattr(self._phone_chat._tool_host, "agents", None)) is not None:
+                agents.stop_all()
             self._phone_chat._stop_all_procs()
             self._phone_chat.close()
+            self._phone_chat.deleteLater()
             self._phone_chat = None
         self.bridge.stop()

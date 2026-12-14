@@ -25,6 +25,7 @@ from src.tools.desktop_probes import (
     foreground_app,
     foreground_title,
     idle_seconds,
+    meeting_window_active,
 )
 from src.tools.errands import MAX_ERRAND_RUNS, ErrandsPlugin, run_routine_script
 from src.ui.ai_chat import AiChat
@@ -102,7 +103,10 @@ class AiMixin:
             errands.probes.bg = host.procs.peek
         self._ai_chat.thinking_changed.connect(self._on_ai_thinking)
         self._ai_chat.answered.connect(self._on_ai_answered)
+        self._ai_chat.stopped.connect(self._on_ai_stopped)
         self._ai_chat.remote_changed.connect(self.remote.notify_change)
+        if getattr(self, "capture_excluded", False):
+            self._ai_chat.set_interview_mode(True)
 
     def ensure_ai_chat(self) -> AiChat | None:
         """Open the chat if it is closed (never toggles it shut, unlike open_ai_chat)."""
@@ -298,8 +302,17 @@ class AiMixin:
         self._schedule_next_anim_tick()
         self.update()
 
+    def _poll_meeting_hide(self) -> None:
+        if not getattr(self, "_auto_hide_in_meetings", False) or getattr(self, "_hide_from_capture", False):
+            return
+        active = meeting_window_active()
+        if active != getattr(self, "_meeting_detected", False):
+            self._meeting_detected = active
+            self._sync_capture_exclusion()
+
     def _poll_hint(self) -> None:
         self._check_away()
+        self._poll_meeting_hide()
         self._poll_errands()
         app = foreground_app()
         title = foreground_title()
@@ -319,7 +332,8 @@ class AiMixin:
                 self._clear_hint()
             return
         if (self._state_machine.state == PetState.SLEEPING or self._open_wheels()
-                or self._press_global_pos is not None or self._snip_session is not None):
+                or self._press_global_pos is not None or self._snip_session is not None
+                or getattr(self, "capture_excluded", False)):
             return
         if self.tips_seen < len(self.TIPS) and time.monotonic() >= self._tip_due:
             text, how = self.TIPS[self.tips_seen]
@@ -376,6 +390,12 @@ class AiMixin:
             self._react("#EF7D57")
         elif time.monotonic() - self._ai_since >= self.LONG_TASK_S:
             self._react(self.SUCCESS_HEX, big=True)
+
+    def _on_ai_stopped(self) -> None:
+        if self._errand_running:
+            self._errand_running = False
+            if self._hint is not None and self._hint.rule == "errand_busy":
+                self._clear_hint()
 
     def _on_ai_thinking(self, thinking: bool) -> None:
         if thinking and not self._ai_thinking:
@@ -523,6 +543,9 @@ class AiMixin:
             return
         if callback_id == "pet:toggle_hidden":
             self.set_hidden_to_tray(not self._hidden_to_tray)
+            return
+        if callback_id == "pet:toggle_capture_hide":
+            self.set_hide_from_capture(not self._hide_from_capture, toast=True)
             return
         if callback_id == "project:pick":
             folder = QFileDialog.getExistingDirectory(self, "Paperduck - Choose Project Folder")

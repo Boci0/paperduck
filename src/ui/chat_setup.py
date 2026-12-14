@@ -129,6 +129,8 @@ class ChatSetupMixin:
         delete_key(url)
         self._refresh_keys()
         self._refresh_title()
+        if getattr(self, "_voice_bar", None) is not None:
+            self._voice_bar.refresh_status()
         self._set_status("Search key removed." if search else "API key removed.")
 
     def _fill_thinking(self, url: str, level: str, model: str = "") -> None:
@@ -213,6 +215,8 @@ class ChatSetupMixin:
         p.model, p.thinking = model, self._thinking.currentData()
         self._refresh_keys()
         self._refresh_title()
+        if getattr(self, "_voice_bar", None) is not None:
+            self._voice_bar.refresh_status()
         self._set_status("Saved. Testing with a tiny request...")
         self._testing = True
         self._start_job([{"role": "user", "content": "Reply with the single word OK."}])
@@ -301,34 +305,56 @@ class ChatSetupMixin:
                 menu.deleteLater()
             self._model_menu_open = False
 
+    @staticmethod
+    def _menu_model_label(model: ModelInfo) -> str:
+        """Compact model display name for menus; drops redundant '(slug)' when name already spells the id."""
+        name = (model.name or "").strip()
+        mid = (model.id or "").strip()
+        if not name:
+            return mid.replace("&", "&&")
+        norm_name = "".join(ch for ch in name.lower() if ch.isalnum())
+        norm_id = "".join(ch for ch in mid.lower() if ch.isalnum())
+        label = name if (norm_name == norm_id or (norm_id and norm_id in norm_name)) else f"{name}  ({mid})"
+        return label.replace("&", "&&")
+
     def _build_model_menu(self, models: list[ModelInfo], error: str = "") -> QMenu:
         p = self._plugin
         menu = style_menu(QMenu(self))
-        menu.addSection("Model")
+
+        # 1. Models (primary choice, directly at top)
         model_group = QActionGroup(menu)  # one check mark, whatever the provider's list holds
         model_group.setExclusive(True)
         if p.model and all(m.id != p.model for m in models):
             models = [ModelInfo(p.model), *models]
         for model in models:
-            action = menu.addAction(model_label(model))
+            action = menu.addAction(self._menu_model_label(model))
             action.setCheckable(True)
             action.setChecked(model.id == p.model)
             action.triggered.connect(lambda _c=False, m=model.id: self._pick(model=m))
             model_group.addAction(action)
         if error:
-            menu.addAction(f"Could not list models ({friendly_error(error)})").setEnabled(False)
-        menu.addSection("Thinking")
-        think_group = QActionGroup(menu)
+            menu.addAction(f"Could not list models ({friendly_error(error)})".replace("&", "&&")).setEnabled(False)
+
+        menu.addSeparator()
+
+        # 2. Thinking submenu (shows active level inline instead of 4 unlabeled top-level rows)
+        cur_thinking = fit_thinking(p.base_url, p.thinking, p.model)
+        think_menu = style_menu(QMenu(f"Thinking: {cur_thinking.title()}", menu))
+        menu.addMenu(think_menu)
+        think_group = QActionGroup(think_menu)
         think_group.setExclusive(True)
         for level in thinking_levels(p.base_url, p.model):
-            action = menu.addAction(level.title())
+            action = think_menu.addAction(level.title())
             action.setCheckable(True)
-            action.setChecked(level == fit_thinking(p.base_url, p.thinking, p.model))
+            action.setChecked(level == cur_thinking)
             action.triggered.connect(lambda _c=False, t=level: self._pick(thinking=t))
             think_group.addAction(action)
         if not is_anthropic(p.base_url):  # Claude's effort is fixed per answer
-            screen = style_menu(QMenu("Screen work thinking", menu))
-            menu.addMenu(screen)
+            think_menu.addSeparator()
+            cur_screen = fit_thinking(p.base_url, p.screen_thinking, p.model) if p.screen_thinking else ""
+            scr_tag = cur_screen.title() if cur_screen else "Same"
+            screen = style_menu(QMenu(f"Screen work: {scr_tag}", think_menu))
+            think_menu.addMenu(screen)
             screen.setToolTip("Thinking used once an answer starts clicking and typing on screen: more thinking "
                               "costs more per step but misclicks and gives up less.")
             screen_group = QActionGroup(screen)
@@ -337,16 +363,51 @@ class ChatSetupMixin:
             for level, label in screen_levels.items():
                 action = screen.addAction(label)
                 action.setCheckable(True)
-                action.setChecked(level == (fit_thinking(p.base_url, p.screen_thinking, p.model)
-                                            if p.screen_thinking else ""))
+                action.setChecked(level == cur_screen)
                 action.triggered.connect(lambda _c=False, t=level: self._pick(screen_thinking=t))
                 screen_group.addAction(action)
-        helper = style_menu(QMenu("Helper model", menu))
-        menu.addMenu(helper)
+
+        # 3. Approvals submenu (shows active mode inline, one exclusive radio group)
+        yolo_on = bool(getattr(p, "yolo", False))
+        approval_tag = "YOLO" if yolo_on else ("Auto" if p.auto else "Ask")
+        approvals_menu = style_menu(QMenu(f"Approvals: {approval_tag}", menu))
+        menu.addMenu(approvals_menu)
+        modes = QActionGroup(approvals_menu)
+        modes.setExclusive(True)
+        ask = approvals_menu.addAction("Ask each time")
+        ask.setCheckable(True)
+        ask.setChecked(not p.auto and not yolo_on)
+        ask.setToolTip("Every action that changes something asks you in the chat first.")
+        ask.triggered.connect(lambda _c=False: self._pick(auto=False, yolo=False))
+        modes.addAction(ask)
+        auto = approvals_menu.addAction("Auto (reviewed)")
+        auto.setCheckable(True)
+        auto.setChecked(p.auto and not yolo_on)
+        auto.setToolTip("Approves actions without asking. Project edits and memory notes run at once; everything "
+                        "else is first checked by a reviewer call that sees only what you typed and the action, and "
+                        "asks you when it does not plainly match your request. Stop cancels at any time.")
+        auto.triggered.connect(lambda _c=False: self._pick(auto=True))
+        modes.addAction(auto)
+        yolo = approvals_menu.addAction("YOLO (never ask)")
+        yolo.setCheckable(True)
+        yolo.setChecked(yolo_on)
+        yolo.setToolTip("Every approval is granted at once: edits, commands, clicks, MCP, secrets, links, installs. "
+                        "No reviewer runs, so nothing double-checks an action against what you asked. Destructive "
+                        "and untrusted actions still leave a card in the chat; everything else runs silently.")
+        yolo.triggered.connect(lambda _c=False: self._pick(yolo=True))
+        modes.addAction(yolo)
+
+        # 4. Advanced submenu (helper model, plus Gemini-specific safeguard & cost controls)
+        adv_menu = style_menu(QMenu("Advanced", menu))
+        menu.addMenu(adv_menu)
+
+        cur_helper = getattr(p, "helper_model", "")
+        helper_tag = cur_helper if cur_helper else "Same"
+        helper = style_menu(QMenu(f"Helper model: {helper_tag}".replace("&", "&&"), adv_menu))
+        adv_menu.addMenu(helper)
         helper.setToolTip("Optional faster/cheaper model for auto-mode reviews, history compaction, trivial turns, and read-only sub-agents.")
         helper_group = QActionGroup(helper)
         helper_group.setExclusive(True)
-        cur_helper = getattr(p, "helper_model", "")
         same_act = helper.addAction("Same as chat")
         same_act.setCheckable(True)
         same_act.setChecked(cur_helper == "")
@@ -366,50 +427,23 @@ class ChatSetupMixin:
         if cur_helper and cur_helper not in seen_helper_ids:
             helper_choices.insert(0, ModelInfo(cur_helper))
         for m in helper_choices:
-            label = model_label(m)
+            label = self._menu_model_label(m)
             if is_gemini(p.base_url) and "flash" in m.id.lower():
-                label += "  (cheap helper)"
+                label += "  (cheap)"
             act = helper.addAction(label)
             act.setCheckable(True)
             act.setChecked(m.id == cur_helper)
             act.triggered.connect(lambda _c=False, mid=m.id: self._pick(helper_model=mid))
             helper_group.addAction(act)
-        menu.addSection("Approvals")
-        # One radio, three modes: Auto and YOLO both mean hands-free, and YOLO already outranks Auto, so two
-        # check marks there said nothing true.
-        modes = QActionGroup(menu)
-        modes.setExclusive(True)
-        yolo_on = bool(getattr(p, "yolo", False))
-        ask = menu.addAction("Ask each time")
-        ask.setCheckable(True)
-        ask.setChecked(not p.auto and not yolo_on)
-        ask.setToolTip("Every action that changes something asks you in the chat first.")
-        ask.triggered.connect(lambda _c=False: self._pick(auto=False, yolo=False))
-        modes.addAction(ask)
-        auto = menu.addAction("Auto mode (hands-free, reviewed)")
-        auto.setCheckable(True)
-        auto.setChecked(p.auto and not yolo_on)
-        auto.setToolTip("Approves actions without asking. Project edits and memory notes run at once; everything "
-                        "else is first checked by a reviewer call that sees only what you typed and the action, and "
-                        "asks you when it does not plainly match your request. Stop cancels at any time.")
-        auto.triggered.connect(lambda _c=False: self._pick(auto=True))
-        modes.addAction(auto)
-        yolo = menu.addAction("YOLO mode (never ask, no reviewer)")
-        yolo.setCheckable(True)
-        yolo.setChecked(yolo_on)
-        yolo.setToolTip("Every approval is granted at once: edits, commands, clicks, MCP, secrets, links, installs. "
-                        "No reviewer runs, so nothing double-checks an action against what you asked. Destructive "
-                        "and untrusted actions still leave a card in the chat; everything else runs silently.")
-        yolo.triggered.connect(lambda _c=False: self._pick(yolo=True))
-        modes.addAction(yolo)
+
         if is_gemini(p.base_url):
-            dec_menu = style_menu(QMenu("Decision safeguard", menu))
-            menu.addMenu(dec_menu)
+            cur_mode = getattr(p, "decision_mode", "balanced")
+            dec_menu = style_menu(QMenu(f"Decision safeguard: {cur_mode.title()}", adv_menu))
+            adv_menu.addMenu(dec_menu)
             dec_menu.setToolTip(
                 "Uses Gemini's calibrated decision model (zero output tokens) to fast-review Auto mode actions "
                 "and step down thinking/model on trivial turns. Automatically upgrades when newer decision models arrive."
             )
-            cur_mode = getattr(p, "decision_mode", "balanced")
             mode_labels = {
                 "off": "Off",
                 "strict": "Strict (review + thinking only)",
@@ -441,13 +475,14 @@ class ChatSetupMixin:
                 d_act.setChecked(cur_dmod == dmid)
                 d_act.triggered.connect(lambda _c=False, mid=dmid: self._pick(decision_model=mid))
                 dmodel_group.addAction(d_act)
-            cost_menu = style_menu(QMenu("Cost & caching", menu))
-            menu.addMenu(cost_menu)
+
+            cur_tier = getattr(p, "gemini_tier", "standard")
+            cost_menu = style_menu(QMenu(f"Cost && caching: {cur_tier.title()}", adv_menu))
+            adv_menu.addMenu(cost_menu)
             cost_menu.setToolTip(
                 "Gemini cost controls: Flex tier is 50% off all tokens (1-15 min off-peak queue, falls back to "
                 "Standard if busy); Stateful caching chains turns via previous_interaction_id for 95% cache hits."
             )
-            cur_tier = getattr(p, "gemini_tier", "standard")
             tier_labels = {
                 "standard": "Tier: Standard (fast)",
                 "flex": "Tier: Flex (50% off, slower queue)",
@@ -466,6 +501,7 @@ class ChatSetupMixin:
             st_act.setChecked(bool(getattr(p, "gemini_stateful", False)))
             st_act.setToolTip("Opt-in: chains Gemini Interactions via previous_interaction_id. Leave off for screen/GUI tasks so stale screenshots prune immediately.")
             st_act.triggered.connect(lambda checked=False: self._pick(gemini_stateful=checked))
+
         menu.addSeparator()
         menu.addAction("Setup...").triggered.connect(lambda _c=False: self.show_setup())
         return menu

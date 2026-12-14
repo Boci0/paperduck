@@ -593,8 +593,14 @@ def compact_history(base_url: str, key: str, model: str, history: list[dict[str,
     if not split:
         return history, 0, ""
     head = 2 if history and str(history[0].get("content", "")).startswith(COMPACT_PREFIX) else 0
+    fallback = max(head + 2, split // 2)
+    while fallback > head and history[fallback]["role"] != "user":
+        fallback -= 1
+    candidates = [split]
+    if fallback >= head + 2 and fallback != split:
+        candidates.append(fallback)
     summary = ""
-    for end in (split, max(head + 2, split // 2)):
+    for end in candidates:
         try:
             summary = ask(base_url, key, model, [*_compact_messages(history[:end]), {"role": "user", "content": COMPACT_PROMPT}],
                           web=False, cancel=cancel).text.strip()
@@ -602,7 +608,7 @@ def compact_history(base_url: str, key: str, model: str, history: list[dict[str,
             break
         except ValueError as exc:
             _check(cancel)  # Stop during the summary stops the answer too
-            if "too long" in str(exc) and end > head + 2:
+            if "too long" in str(exc) and end != candidates[-1]:
                 continue
             return history, 0, ""
     if not summary:
@@ -1803,8 +1809,10 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
         wait = timeout or (THINKING_TIMEOUT_S if thinks else TIMEOUT_S)
         try:
             data, this_tier = _gemini_request(base_url, key, body, wait, progress, bool(used), service_tier)
-        except ValueError:
-            if not use_chain:
+        except ValueError as exc:
+            err_msg = str(exc)
+            chain_err = err_msg in ("bad request", "bad reply", "not found") or "interaction" in err_msg.lower()
+            if not use_chain or not chain_err or (cancel is not None and cancel.is_set()):
                 raise
             # Expired/rejected previous_interaction_id: drop chain and retry seamlessly with full stateless history
             logger.info("Gemini previous_interaction_id rejected; retrying stateless with full history")

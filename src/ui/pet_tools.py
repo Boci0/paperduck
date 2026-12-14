@@ -95,6 +95,8 @@ class ToolsMixin:
             self._update_jobs.remove(job)
         if job is not None:
             job.deleteLater()
+        if self._is_shutting_down:
+            return
         if status == "installed":
             # A frozen build is only staged: the swap after restart can still fail, and the old build then says so
             self._show_toast("RESTARTING" if FROZEN else "UPDATED", QColor("#38B764"))
@@ -286,6 +288,9 @@ class ToolsMixin:
             return
         if mode == "quick":
             self.open_quick_bar()
+            return
+        if mode == "stealth":
+            self.set_hide_from_capture(not self._hide_from_capture, toast=True)
             return
         if mode in ("approve", "deny"):
             allow = mode == "approve"

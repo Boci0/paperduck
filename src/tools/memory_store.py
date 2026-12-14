@@ -206,10 +206,10 @@ class MemoryStore:
                     (ftype, scope, content[:MAX_NOTE_CHARS], norm, now, now),
                 )
             if row is not None and row["value"] != stamp:
-                migrated = conn.execute("SELECT id, content_norm FROM facts WHERE source = 'migrated'").fetchall()
-                for mrow in migrated:
-                    if mrow["content_norm"] not in seen_norms:
-                        conn.execute("DELETE FROM facts WHERE id = ?", (mrow["id"],))
+                existing_rows = conn.execute("SELECT id, content_norm FROM facts").fetchall()
+                for erow in existing_rows:
+                    if erow["content_norm"] not in seen_norms:
+                        conn.execute("DELETE FROM facts WHERE id = ?", (erow["id"],))
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('md_stamp', ?)", (stamp,))
 
     def _export_to_markdown(self, conn: sqlite3.Connection) -> None:
@@ -304,7 +304,15 @@ class MemoryStore:
                 return fact
             rows = conn.execute("SELECT * FROM facts ORDER BY id ASC").fetchall()
             low = text.casefold()
-            hits = [self._row_to_fact(r) for r in rows if low in str(r["content"]).casefold() or low in f"[{r['scope']}] {r['content']}".casefold()]
+            hits = []
+            for r in rows:
+                fact = self._row_to_fact(r)
+                if (
+                    low in str(r["content"]).casefold()
+                    or low in f"[{r['scope']}] {r['content']}".casefold()
+                    or low in _format_markdown_line(fact).casefold()
+                ):
+                    hits.append(fact)
             if len(hits) != 1:
                 raise ValueError(
                     "no note contains that text" if not hits
