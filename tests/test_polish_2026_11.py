@@ -18,7 +18,7 @@ from src.engine.models import PetStats
 from src.engine.pet_state import PetStateMachine
 from src.graphics.animation_controller import AnimationController
 from src.tools import ai_tools, computer
-from src.ui import pet_window
+from src.ui import pet_helpers, pet_window
 from src.ui.pet_window import PetWindow
 
 
@@ -69,6 +69,8 @@ def test_dragging_the_chat_header_moves_it_and_keeps_it_there(
 # --- fullscreen yield --------------------------------------------------------------------------------------
 
 def test_a_fullscreen_app_on_the_pets_monitor_is_not_covered(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise geometry independently of the host's fullscreen or presentation state.
+    monkeypatch.setattr(pet_helpers, "query_user_notification_state", lambda: 0)
     rects = {10: ("D1", (0, 0, 1920, 1080), (1920, 1080)), 11: ("D1", (0, 0, 1920, 1040), (1920, 1080)),
              12: ("D2", (0, 0, 1920, 1080), (1920, 1080)), 99: ("D1", (1500, 800, 1676, 1022), (1920, 1080))}
     front = [10]
