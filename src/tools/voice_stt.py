@@ -34,7 +34,6 @@ from src.tools.ai_assist import (
 logger = logging.getLogger(__name__)
 
 GEMINI_TRANSCRIBE_MODEL = "gemini-transcribe-1"
-GEMINI_FAST_ANSWER_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 OPENAI_WHISPER_MODEL = "whisper-1"
@@ -134,7 +133,8 @@ def append_linked_entry(
         was_answered = answered_turn_id > 0 and prev.turn_id == answered_turn_id
         can_merge = (
             (not was_answered and gap <= TURN_LINK_WINDOW_S)
-            or (was_answered and gap <= UPDATE_LINK_WINDOW_S and not should_auto_answer(speaker, clean))
+            or (was_answered and gap <= UPDATE_LINK_WINDOW_S and not should_auto_answer(speaker, clean)
+                and not (_unfinished(clean) and _QUESTION_START_RE.match(clean)))
         )
         if can_merge:
             prev.text = f"{prev.text} {clean}".strip()
@@ -146,6 +146,19 @@ def append_linked_entry(
     if len(entries) > max_entries:
         del entries[:-max_entries]
     return entry, False
+
+
+def _unfinished(text: str) -> bool:
+    return bool(re.search(
+        r"(?:\.\.\.|\u2026|,|\b(?:how would you|can you|could you|what if|what is|tell me about|"
+        r"the|a|an|using|without|and|or|because|such as|boleh awak|macam mana nak)\.?)$", text, re.I
+    ))
+
+
+def _commentary(text: str) -> bool:
+    return "?" not in text and bool(re.match(
+        r"^(?:we|i|you) (?:already |just )?(?:discussed|covered|mentioned|explained|talked about)\b", text, re.I
+    ))
 
 
 def should_auto_answer(speaker: str, text: str) -> bool:
@@ -160,10 +173,15 @@ def should_auto_answer(speaker: str, text: str) -> bool:
         return False
     if _BACKCHANNEL_RE.match(cleaned):
         return False
+    if _unfinished(cleaned) or _commentary(cleaned):
+        return False
     words = cleaned.split()
     if _MALAY_PROMPT.match(cleaned) and len(words) >= 3:
         return True
-    if re.fullmatch(r"(?:kenapa|mengapa|macam mana|why|how|why not|what else|what next|(?:time|space) complexity)[?]", cleaned, re.I):
+    if re.fullmatch(r"(?:kenapa|mengapa|macam mana|why|how|why not|what else|what next|(?:time|space) complexity|"
+                    r"any alternatives|an example|contohnya|why so|then what)[?.]?", cleaned, re.I):
+        return True
+    if re.match(r"^(?:(?:and|but|so)[, ]+)?(?:what about|how about|bagaimana pula|macam mana pula)\s+\S", cleaned, re.I):
         return True
     if cleaned.endswith("?") and len(words) >= 3:
         return True
@@ -189,7 +207,7 @@ def classify_turn(
     if speaker != "Other":
         return "context"
     chunk = clean_transcript(latest_chunk_text)
-    if not chunk or _BACKCHANNEL_RE.match(chunk):
+    if not chunk or _BACKCHANNEL_RE.match(chunk) or _unfinished(chunk) or _commentary(chunk):
         return "context"
     if not already_answered_turn:
         if should_auto_answer(speaker, chunk) or should_auto_answer(speaker, full_turn_text):

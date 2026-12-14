@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -78,7 +79,7 @@ class VoiceBar(QWidget):
         self._get_provider = get_provider
         self._is_chat_busy = is_chat_busy
         self._entries: list[TranscriptEntry] = []
-        self._last_final: tuple[str, str, float] | None = None
+        self._last_final: dict[str, tuple[str, float]] = {}
         self._answered_turn_id: int = 0
         self._turn_updates: int = 0
         self._pending_auto: tuple[int, bool] | None = None  # target turn, linked update
@@ -194,7 +195,31 @@ class VoiceBar(QWidget):
         self._meter.setToolTip("Current audio level as a percentage of full scale. Off means the device failed.")
         self._meter.setFont(ui_font(8.0))
         self._meter.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
-        audio.addWidget(self._meter, 1)
+        levels = QHBoxLayout()
+        levels.setSpacing(8)
+        levels.addWidget(self._meter)
+        self._gauges = {}
+        for speaker in ("Other", "You"):
+            gauge = QProgressBar(self)
+            gauge.setAccessibleName(f"{speaker} audio level")
+            gauge.setToolTip(f"{speaker} speech activity")
+            gauge.setTextVisible(False)
+            gauge.setFixedHeight(5)
+            gauge.setStyleSheet(
+                f"QProgressBar {{ background: {rgba_css(OUTLINE_RGBA)}; border: none; border-radius: 2px; }}"
+                f"QProgressBar::chunk {{ background: {ACCENT_HEX}; border-radius: 2px; }}"
+            )
+            gauge.hide()
+            levels.addWidget(gauge, 1)
+            self._gauges[speaker] = gauge
+        root.addLayout(levels)
+        audio.addStretch(1)
+        self._toggle = QPushButton("Transcript", self)
+        self._toggle.setCheckable(True)
+        self._toggle.setStyleSheet(btn_css + f" QPushButton:checked {{ color: {ACCENT_HEX}; border-color: {ACCENT_HEX}; }}")
+        self._toggle.setToolTip("Show or hide the transcript without stopping capture")
+        self._toggle.toggled.connect(self._toggle_transcript)
+        audio.addWidget(self._toggle)
         self._edit_btn = QPushButton("Edit", self)
         self._edit_btn.setStyleSheet(btn_css)
         self._edit_btn.setToolTip("Draft a mouse edit from the latest spoken request. Review it before sending.")
@@ -211,7 +236,7 @@ class VoiceBar(QWidget):
         self._window.setStyleSheet(f"QCheckBox {{ spacing: 3px; color: {TEXT_HEX}; background: transparent; }}")
         self._window.setToolTip("Share the current app with your provider only for questions about visible content.")
         self._window.hide()
-        audio.insertWidget(3, self._window)
+        audio.insertWidget(2, self._window)
 
         self._status = QLabel("", self)
         self._status.setWordWrap(True)
@@ -239,6 +264,12 @@ class VoiceBar(QWidget):
     @property
     def entries(self) -> list[TranscriptEntry]:
         return list(self._entries)
+
+    def _toggle_transcript(self, visible: bool) -> None:
+        self._transcript.setVisible(visible)
+        if visible:
+            self._render_transcript()
+        self.resized.emit()
 
     def refresh_status(self) -> None:
         if self._listening or self._checking:
@@ -277,6 +308,7 @@ class VoiceBar(QWidget):
         self._failed_sources.clear()
         self._levels = {who: 0 for who in ("Other", "You")
                         if src == "both" or who == ("Other" if src == "meeting" else "You")}
+        self._meter.setFixedWidth(self._meter.fontMetrics().horizontalAdvance("Other 100%   You 100%") + 4)
         self._meter.show()
         self._window.setVisible(not self._checking)
         self._render_levels()
@@ -288,6 +320,10 @@ class VoiceBar(QWidget):
                             mic_id=self._device_ids["You"])
 
     def _render_levels(self) -> None:
+        for speaker, gauge in self._gauges.items():
+            gauge.setVisible(speaker in self._levels and speaker not in self._failed_sources)
+            # Square root scaling keeps quiet speech visible. The text gives the raw percentage.
+            gauge.setValue(round(10 * self._levels.get(speaker, 0) ** .5))
         self._meter.setText("  ".join(
             f"{who} {'off' if who in self._failed_sources else str(level) + '%'}"
             for who, level in self._levels.items()
@@ -359,7 +395,7 @@ class VoiceBar(QWidget):
             return False
         # Capture callbacks and queued Qt deliveries both belong to this Listen cycle.
         stop = threading.Event()
-        self._last_final = None
+        self._last_final.clear()
         self._session = stop
         self._listening = True
 
@@ -399,9 +435,10 @@ class VoiceBar(QWidget):
             on_turn_end=lambda who: live.end_turn(who) if live and enabled.is_set() else None,
         )
         self._start_capture(live is not None)
-        self._listen_btn.setText("Stop")
+        self._listen_btn.setText("Pause" if not self._edit_btn.isHidden() else "Stop")
+        self._listen_btn.setToolTip("Stop audio capture. The transcript remains available until you clear it.")
         self._listen_btn.setStyleSheet(self._btn_live_css)
-        self._transcript.show()
+        self._transcript.setVisible(self._toggle.isChecked())
         self._set_status("Listening (live)..." if live else "Listening...", error=False)
         self.listening_changed.emit(True)
         self.resized.emit()
@@ -423,6 +460,8 @@ class VoiceBar(QWidget):
         self._window.hide()
         self._meter.hide()
         self._meter.clear()
+        for gauge in self._gauges.values():
+            gauge.hide()
         self._levels.clear()
         self._failed_sources.clear()
         self._check.setText("Test audio")
@@ -439,7 +478,8 @@ class VoiceBar(QWidget):
             self._capture.stop()
             self._capture = None
         self._close_live()
-        self._listen_btn.setText("Listen")
+        self._listen_btn.setText("Resume" if self._entries and not self._edit_btn.isHidden() else "Listen")
+        self._listen_btn.setToolTip("Listen sends selected audio to your transcription provider.")
         self._listen_btn.setStyleSheet(self._btn_idle_css)
         self.refresh_status()
         if was:
@@ -475,7 +515,8 @@ class VoiceBar(QWidget):
         if restart:
             self.stop_listening()
         self._entries.clear()
-        self._last_final = None
+        self._listen_btn.setText("Listen")
+        self._last_final.clear()
         self._answered_turn_id = 0
         self._turn_updates = 0
         self.cancel_pending()
@@ -486,7 +527,7 @@ class VoiceBar(QWidget):
         if restart:
             self.start_listening()
         else:
-            self._transcript.hide()
+            self._toggle.setChecked(False)
             self.resized.emit()
 
     def _emit_interview_ask(self, *, is_update: bool, turn_id: int | None = None) -> bool:
@@ -521,6 +562,8 @@ class VoiceBar(QWidget):
 
     def show_edit_action(self, enabled: bool) -> None:
         self._edit_btn.setVisible(enabled)
+        self._options.setText("Settings" if enabled else "Interview")
+        self._toggle.setChecked(not enabled and bool(self._entries))
 
     def _draft_edit(self) -> None:
         if not self._entries:
@@ -577,7 +620,10 @@ class VoiceBar(QWidget):
                 self.stop_listening()
             self._set_status(str(value), error=True)
         elif kind == "level" and isinstance(value, (float, int)):
-            self._levels[speaker] = min(100, round(100 * value))
+            level = max(0, min(100, round(100 * value)))
+            if self._levels.get(speaker) == level:
+                return
+            self._levels[speaker] = level
             self._render_levels()
         elif kind == "clip" and isinstance(value, bytes) and self._batch:
             if self._live_stt is None:
@@ -609,7 +655,9 @@ class VoiceBar(QWidget):
             self._set_status(str(value), error=kind == "error")
 
     def _set_status(self, text: str, *, error: bool = False) -> None:
-        self._status.setStyleSheet(f"color: {DANGER_HEX if error else TEXT_DIM_HEX}; background: transparent;")
+        style = f"color: {DANGER_HEX if error else TEXT_DIM_HEX}; background: transparent;"
+        if self._status.styleSheet() != style:
+            self._status.setStyleSheet(style)
         if self._clip_fallback:
             text = f"Gemini clips | {text}"
         self._status.setText(text)
@@ -621,10 +669,14 @@ class VoiceBar(QWidget):
         self._set_status(f"{speaker}: {preview}", error=False)
 
     def _render_transcript(self) -> None:
-        self._transcript.setPlainText("\n".join(f"{e.speaker}: {e.text}" for e in self._entries))
         sb = self._transcript.verticalScrollBar()
-        if sb is not None:
+        position = sb.value()
+        follow = position == sb.maximum()
+        self._transcript.setPlainText("\n".join(f"{e.speaker}: {e.text}" for e in self._entries))
+        if follow:
             sb.setValue(sb.maximum())
+        else:
+            sb.setValue(position)
 
     def add_transcript(self, speaker: str, text: str, *, now: float | None = None) -> bool:
         """Append or link one transcribed chunk and trigger/queue auto-answer when Other asks a question."""
@@ -634,11 +686,10 @@ class VoiceBar(QWidget):
         now = time.time() if now is None else now
         # A reconnect can replay the last final caption with revised punctuation.
         key = clean.casefold().rstrip(".!?")
-        if self._last_final:
-            who, previous, at = self._last_final
-            if who == speaker and key == previous and 0 <= now - at <= 1.5:
-                return False
-        self._last_final = (speaker, key, now)
+        previous, at = self._last_final.get(speaker, ("", 0.0))
+        if key == previous and 0 <= now - at <= 1.5:
+            return False
+        self._last_final[speaker] = (key, now)
         entry, _merged = append_linked_entry(
             self._entries,
             speaker,
@@ -647,10 +698,10 @@ class VoiceBar(QWidget):
             max_entries=MAX_TRANSCRIPT_ENTRIES,
             answered_turn_id=self._answered_turn_id,
         )
-        self._render_transcript()
-        if not self._transcript.isVisible():
-            self._transcript.show()
-            self.resized.emit()
+        if self._toggle.isChecked():
+            self._render_transcript()
+        if len(self._entries) == 1 and not _merged and self._edit_btn.isHidden():
+            self._toggle.setChecked(True)
         self._ask_btn.setEnabled(True)
         self._clear_btn.setEnabled(True)
         self._edit_btn.setEnabled(True)

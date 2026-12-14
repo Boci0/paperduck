@@ -3194,6 +3194,7 @@ class AiAssistPlugin:
         self.plan = False  # plan mode: research and answer with a plan; every PC-changing tool is refused
         self.yolo = False  # yolo mode: every approval is granted at once, with no reviewer call and no card
         self.screen_thinking = ""  # thinking once an answer drives the screen; "" keeps `thinking`
+        self.interview_view: dict[str, int | bool] = {}
         self.helper_model = ""  # optional faster/cheaper model for review, compaction, and low-effort sub-agents
         self.decision_mode = "balanced"  # Gemini Decisions API safeguard: off, strict, balanced, autonomous
         self.decision_model = "auto"  # "auto" (newest createDecision model) or an explicit model ID
@@ -3331,6 +3332,7 @@ class AiAssistPlugin:
 
     def to_dict(self) -> dict[str, Any]:
         return {"provider": self.provider, "base_url": self.base_url, "model": self.model,
+                **({"interview_view": dict(self.interview_view)} if self.interview_view else {}),
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
                 "helper_model": self.helper_model, "auto": self.auto, "plan": self.plan, "yolo": self.yolo,
                 "decision_mode": self.decision_mode, "decision_model": self.decision_model,
@@ -3361,6 +3363,16 @@ class AiAssistPlugin:
         if self.yolo:
             self.auto = False  # YOLO outranks Auto; an old file could hold both, and two check marks were a lie
         self.screen_thinking = data.get("screen_thinking") if data.get("screen_thinking") in THINKING_LEVELS else ""
+        view = data.get("interview_view")
+        self.interview_view = {}
+        if isinstance(view, dict):
+            for key, low, high in (("pt", 9, 16), ("opacity", 75, 100), ("x", -100000, 100000), ("y", -100000, 100000)):
+                value = view.get(key)
+                if type(value) is int and low <= value <= high:
+                    self.interview_view[key] = value
+            for key in ("wide", "above"):
+                if isinstance(view.get(key), bool):
+                    self.interview_view[key] = view[key]
         hm = data.get("helper_model")
         if isinstance(hm, str) and (hm == "" or valid_model(hm)):
             self.helper_model = hm

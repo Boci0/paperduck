@@ -169,6 +169,7 @@ class _LiveSpeakerSession:
         self._ws: _TlsWebSocket | None = None
         self._reader: threading.Thread | None = None
         self._pcm_buf = bytearray()
+        self._first_packet = True
         self._last_interim = ""
         self._out_q: queue.Queue[bytes | str | None] = queue.Queue(maxsize=80)
         self._sender = threading.Thread(
@@ -273,8 +274,10 @@ class _LiveSpeakerSession:
         if self._stop.is_set() or not pcm_16k:
             return
         self._pcm_buf.extend(pcm_16k)
-        if len(self._pcm_buf) < 3200:  # batch into ~100ms frames (1600 samples * 2 bytes)
+        # Start the WebSocket handshake as soon as speech arrives, even with a short pre-roll.
+        if not self._first_packet and len(self._pcm_buf) < 3200:
             return
+        self._first_packet = False
         chunk = bytes(self._pcm_buf)
         self._pcm_buf.clear()
         self._enqueue(chunk)

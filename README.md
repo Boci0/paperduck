@@ -103,6 +103,21 @@ or screen, a link it made up itself shows you the full address first before it c
   <br><sub>Idle, music, focus, quack, sleep, cheer</sub>
 </p>
 
+### Interview Mode
+
+Enable **Settings > Interview Mode**, then open AI Chat. Choose your audio source and click
+**Listen** to start transcription. Only use meeting audio with permission. **Pause** stops capture
+and keeps the transcript. **Transcript** expands the conversation. Turn **Auto** off to send
+questions manually with **Ask**.
+
+Paperduck displays silent key points. **Shorter**, **Explain** and **Example** request another
+version without a new screenshot. With Gemini 4 Hydrogen selected, leave the helper model unset
+to keep using Hydrogen. The model shown beside the key points is the one that replied.
+
+Interview **Settings** adjusts note length, reading size and opacity. New chat clears the profile,
+practice turns and usage counters. Sent questions and replies can remain in saved chat history.
+Transcription and model calls may incur provider charges.
+
 ## What else it does
 
 - **Click** cycles the HUD: AI Assist, Project (git status), Deadlines, Dev Growth, and Errands.

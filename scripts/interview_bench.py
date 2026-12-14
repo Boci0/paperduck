@@ -16,7 +16,6 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from src.tools import ai_assist, voice_capture as audio, voice_stt
-from src.tools.interview import InterviewUsage
 from src.ui import ai_chat
 
 QUESTIONS = (
@@ -49,6 +48,7 @@ def replay(folder, waves):
         n = len(calls) + 1
         calls.append(body)
         assert QUESTIONS[n-1] in body["input"][-1]["content"][0]["text"]
+        assert body["model"] == "gemini-4-hydrogen"
         assert "tools" not in body and body["generation_config"]["max_output_tokens"] == 1280
 
         def events():
@@ -70,7 +70,7 @@ def replay(folder, waves):
           patch.object(ai_chat.AiChat, "_fetch_models", return_value=None)):
         plugin = ai_assist.AiAssistPlugin()
         plugin.set_provider("gemini")
-        plugin.model = plugin.helper_model = "gemini-4-hydrogen"
+        plugin.model = "gemini-4-hydrogen"
         chat = ai_chat.AiChat(plugin)
         chat.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         chat.set_interview_mode(True)
@@ -107,6 +107,62 @@ def replay(folder, waves):
             app.processEvents()
 
 
+def run_live(folder, url, key):
+    """Exercise the actual voice routing and rendering with only generated audio and an empty profile."""
+    app = QApplication.instance() or QApplication([])
+    fallbacks = 0
+    replies = []
+    previews = []
+
+    def observe(base, token, model, messages, **kwargs):
+        assert base == url and model == "gemini-4-hydrogen"
+        assert kwargs["host"] is None and not kwargs["web"] and not kwargs["google_search"]
+        reply = ai_assist.ask(base, token, model, messages, **kwargs)
+        replies.append(reply)
+        return reply
+
+    with (patch.dict(os.environ, LOCALAPPDATA=str(folder)),
+          patch.object(ai_chat, "ask", observe),
+          patch.object(ai_chat.AiChat, "_fetch_models", return_value=None)):
+        plugin = ai_assist.AiAssistPlugin()
+        plugin.set_provider("gemini")
+        plugin.model = "gemini-4-hydrogen"
+        assert not plugin.helper_model
+        chat = ai_chat.AiChat(plugin)
+        chat.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        chat.set_interview_mode(True)
+        chat.show()
+        try:
+            for n, wav in enumerate(smoke.synthesize(folder, QUESTIONS), 1):
+                kind, text = smoke.live_caption(url, key, smoke.pcm(wav))
+                fallbacks += kind != "live"
+                start = time.perf_counter()
+                if not chat._voice_bar.add_transcript("Other", text, now=n * 10):
+                    raise SystemExit(f"Question {n} failed to trigger.")
+                preview = None
+                while chat._job is not None and time.perf_counter() - start < 75:
+                    QTest.qWait(5)
+                    if preview is None and chat._stream_label and chat._stream_label.toPlainText().strip():
+                        preview = time.perf_counter() - start
+                if chat._job is not None or len(replies) != n:
+                    raise SystemExit(f"Question {n} did not complete.")
+                reply = replies[-1]
+                assert reply.model.removeprefix("models/") == plugin.model and not reply.cut_off
+                assert reply.text.strip() and chat._history[-1]["content"] == reply.text
+                elapsed = time.perf_counter() - start
+                previews.append(preview if preview is not None else elapsed)
+                print(f"{n:02}: first UI text {previews[-1]:.2f}s, "
+                      f"complete {elapsed:.2f}s. {reply.text}")
+            if chat.interview_usage.streamed != len(QUESTIONS):
+                raise SystemExit("Expected a streamed reply for every question.")
+            print(f"Median UI preview {statistics.median(previews):.2f}s, slowest {max(previews):.2f}s")
+        finally:
+            print(chat.interview_usage.summary(), f"Batch fallbacks: {fallbacks}. Transcription costs excluded.", sep="\n")
+            chat.stop()
+            chat.close()
+            app.processEvents()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="16 paid synthetic transcription and Hydrogen requests")
@@ -119,16 +175,6 @@ if __name__ == "__main__":
             key = ai_assist.load_key(url)
             if not key:
                 raise SystemExit("No Gemini key saved.")
-            usage = InterviewUsage()
-            fallbacks = 0
-            transcript = []
-            try:
-                for wav in smoke.synthesize(folder, QUESTIONS):
-                    kind, _ = smoke.live_turn(url, key, smoke.pcm(wav), usage, transcript=transcript)
-                    fallbacks += kind != "live"
-                if usage.completed != len(QUESTIONS) or usage.streamed != len(QUESTIONS):
-                    raise SystemExit("Expected a streamed reply for every question.")
-            finally:
-                print(usage.summary(), f"Batch fallbacks: {fallbacks}. Transcription costs excluded.", sep="\n")
+            run_live(folder, url, key)
         else:
             replay(folder, smoke.synthesize(folder, QUESTIONS))

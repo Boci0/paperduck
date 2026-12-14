@@ -160,6 +160,7 @@ def run(folder):
         return LINES[identify(pcm(data))]
 
     def answer(url, key, model, messages, **kwargs):
+        assert model == "gemini-4-hydrogen"
         n = len(requests)
         requests.append(messages[-1]["content"])
         if n == 0:
@@ -199,7 +200,7 @@ def run(folder):
             window = controller.window
             plugin = controller.state_machine.registry.get_plugin("ai")
             plugin.set_provider("gemini")
-            plugin.model = "gemini-3.5-flash-lite"
+            plugin.model = "gemini-4-hydrogen"
             window.show()
             window.trigger_tool_action("pet:toggle_capture_hide")
             chat = window.ensure_ai_chat()
@@ -284,7 +285,7 @@ def run_live(folder):
         raise SystemExit("Transcription used batch fallback.")
 
 
-def live_turn(url, key, data, usage, *, transcript=None):
+def live_caption(url, key, data):
     print(f"Testing {live.LIVE_TRANSCRIBE_MODEL}...")
     results = queue.Queue()
     stream = live.GeminiLiveTranscriber(
@@ -311,6 +312,11 @@ def live_turn(url, key, data, usage, *, transcript=None):
     print(f"Transcription after speech: {elapsed:.2f}s. Transcript: {text}")
     if not text.strip():
         raise SystemExit("Empty transcript.")
+    return kind, text
+
+
+def live_turn(url, key, data, usage):
+    kind, text = live_caption(url, key, data)
     first = None
     shown = ""
 
@@ -326,9 +332,7 @@ def live_turn(url, key, data, usage, *, transcript=None):
         shown = full
 
     progress.on_text = show
-    if transcript is None:
-        transcript = []
-    transcript.append(voice_stt.TranscriptEntry("Other", text, time.monotonic()))
+    transcript = [voice_stt.TranscriptEntry("Other", text, time.monotonic())]
     prompt = voice_stt.format_interview_prompt(transcript)
     start = time.monotonic()
     print("Testing Gemini 4 Hydrogen...")

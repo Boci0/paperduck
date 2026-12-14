@@ -6,7 +6,7 @@ import time
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel,
-                             QPlainTextEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget)
+                             QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from src.tools.ai_assist import AiJob, ask, fit_thinking, load_key
 from src.tools.interview import LANGUAGES, LENGTHS, InterviewProfile, practice_messages
@@ -51,14 +51,28 @@ class InterviewDialog(QDialog):
         self.length = QComboBox()
         self.length.addItems(list(LENGTHS))
         form.addRow("Reply language", self.language)
-        form.addRow("Answer length", self.length)
+        form.addRow("Note length", self.length)
+        form.addRow(_note("Live suggestions are text only. Adaptive shows up to three short cues."))
+        view = chat._plugin.interview_view
+        self.font_size = QSpinBox()
+        self.font_size.setRange(9, 16)
+        self.font_size.setSuffix(" pt")
+        self.font_size.setValue(view.get("pt", 11))
+        self.opacity = QSpinBox()
+        self.opacity.setRange(75, 100)
+        self.opacity.setSuffix("%")
+        self.opacity.setValue(view.get("opacity", 100))
+        self.font_size.valueChanged.connect(lambda n: chat.set_interview_view("pt", n))
+        self.opacity.valueChanged.connect(lambda n: chat.set_interview_view("opacity", n))
+        form.addRow("Reading size", self.font_size)
+        form.addRow("Window opacity", self.opacity)
         self.resume = QPlainTextEdit()
         self.resume.setPlaceholderText("Paste relevant projects, skills and experience (4,000 characters).")
         self.role = QPlainTextEdit()
         self.role.setPlaceholderText("Paste the job description or practice topic (2,500 characters).")
         form.addRow("Resume", self.resume)
         form.addRow("Target role", self.role)
-        form.addRow(_note("Changes apply immediately. These notes are sent with voice and practice requests. "
+        form.addRow(_note("Display preferences are saved. Profile notes are sent with voice and practice requests. "
                           "New chat clears them. Answers may quote them in saved chat history."))
         self.tabs.addTab(settings, "Answers")
         practice = QWidget()

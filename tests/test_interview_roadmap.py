@@ -58,7 +58,9 @@ def test_malay_logistics(line):
 
 
 def test_dynamic_context():
-    assert "Never invent personal experience" in InterviewProfile().answer_prompt()
+    default = InterviewProfile().answer_prompt()
+    assert "Never invent personal experience" in default
+    assert "No first-person script" in default and "1 to 3 short Markdown bullets" in default
     p = InterviewProfile(language="Bahasa Melayu", length="Brief", role="Developer", resume="x" * 5000)
     prompt = p.answer_prompt()
     assert "Bahasa Melayu" in prompt and "35 words" in prompt and "Developer" in prompt
@@ -235,5 +237,97 @@ def test_only_current_live_disconnect_triggers_fallback(current):
         session._ws = ws if current else None
         session._read_loop(ws)
         assert errors == (["Live transcription disconnected."] if current else [])
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("question", ["Why", "What about space", "Any alternatives?", "Contohnya?", "And how about memory"])
+def test_short_followups_without_full_sentence(question):
+    assert voice_stt.should_auto_answer("Other", question)
+    assert not voice_stt.should_auto_answer("You", question)
+
+
+def test_pause_replay_and_commentary(chat, monkeypatch):
+    bar = chat._voice_bar
+    prompts = []
+    monkeypatch.setattr(chat, "_ask", lambda content, *a, **kw: prompts.append(content))
+    assert not bar.add_transcript("Other", "How would you design a", now=1)
+    assert bar.add_transcript("Other", "rate limiter?", now=2)
+    assert not bar.add_transcript("You", "Sure.", now=2.1)
+    assert not bar.add_transcript("Other", "Rate limiter.", now=2.2)
+    assert not bar.add_transcript("Other", "We already discussed how to test the rate limiter.", now=5)
+    assert len(prompts) == 1 and "design a rate limiter?" in prompts[0]
+    assert bar._transcript.isHidden()
+    bar._toggle.click()
+    assert "design a rate limiter?" in bar._transcript.toPlainText()
+    bar._toggle.click()
+    assert bar._transcript.isHidden() and bar.entries
+
+
+@pytest.mark.parametrize("helper", ["", "gemini-3.5-flash-lite"])
+def test_voice_model_and_one_click_refinement(chat, monkeypatch, helper):
+    from PyQt6.QtWidgets import QPushButton, QLabel
+
+    calls = []
+    chat._plugin.helper_model = helper
+
+    def ask(url, key, model, messages, **kw):
+        calls.append((model, messages, kw))
+        return ai_assist.AiReply("Token bucket", model=model)
+
+    monkeypatch.setattr(ai_chat, "ask", ask)
+    assert chat._voice_bar.add_transcript("Other", "How would you design a rate limiter?")
+    until(lambda: chat._job is None)
+    model = helper or "gemini-4-hydrogen"
+    assert any(model in label.text() and "KEY POINTS" in label.text()
+               for label in chat._thread.findChildren(QLabel))
+    monkeypatch.setattr(chat, "_voice_snapshot", lambda *_: pytest.fail("unexpected screenshot"))
+    buttons = chat._voice_actions.findChildren(QPushButton)
+    assert [b.text() for b in buttons] == ["Shorter", "Explain", "Example"]
+    buttons[2].click()
+    until(lambda: chat._job is None)
+    assert [c[0] for c in calls] == [model, model]
+    prompt = calls[-1][1][-1]["content"]
+    assert "rate limiter" in prompt and "Token bucket" in prompt and "concrete example" in prompt
+    assert all(kw["host"] is None and not kw["web"] and not kw["google_search"] for _, _, kw in calls)
+    assert not chat.user_requests()
+    chat.new_chat()
+    assert not chat._voice_question and chat._voice_actions is None
+
+
+def test_interview_view_persists_only_display_settings(chat):
+    chat._open_interview()
+    dialog = chat._interview_dialog
+    dialog.resume.setPlainText("private info")
+    dialog.font_size.setValue(14)
+    dialog.opacity.setValue(85)
+    chat.toggle_width()
+    chat._remember_drop()
+    data = chat._plugin.to_dict()
+    assert "private info" not in str(data)
+    clone = ai_assist.AiAssistPlugin()
+    clone.load_dict(data)
+    view = clone.interview_view
+    assert view["pt"] == 14 and view["opacity"] == 85 and view["wide"]
+    assert {"x", "y", "above"} <= view.keys()
+    chat.set_interview_mode(False)
+    assert chat.windowOpacity() == 1.0 and not chat.is_wide()
+    clone.load_dict({"interview_view": {"pt": True, "opacity": 0, "x": 1e40, "wide": "false"}})
+    assert not clone.interview_view
+
+
+def test_first_live_packet_is_immediate_and_tail_is_preserved(monkeypatch):
+    from src.tools.voice_live_stt import _LiveSpeakerSession
+
+    packets = []
+    monkeypatch.setattr(_LiveSpeakerSession, "_send_audio_chunk", lambda self, data: packets.append(data))
+    session = _LiveSpeakerSession("Other", "fixture", lambda *_: None, lambda *_: None)
+    try:
+        session.send_pcm(b"a" * 640)
+        until(lambda: bool(packets))
+        session.send_pcm(b"b" * 640)
+        session.end_turn()
+        until(lambda: len(packets) == 2)
+        assert packets == [b"a" * 640, b"b" * 640]
     finally:
         session.close()
