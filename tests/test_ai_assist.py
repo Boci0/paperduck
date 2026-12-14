@@ -487,6 +487,9 @@ def test_new_chat_clears_thread_draft_and_attachments_even_while_waiting(
         notes.write_text("x", encoding="utf-8")
         chat.attach_path(notes)
         chat.insert_text("half typed")
+        # Exercise an in-flight response even when the worker starts after the UI thread.
+        _wait(app, lambda: bool(_Api.seen))
+        assert chat._job is not None
         chat._new_btn.click()  # used to do nothing while a reply was pending, and never cleared draft or chips
         assert chat._job is None and chat._history == [] and chat._draft.toPlainText() == ""
         assert chat._attachments == [] and chat._chip_box.isHidden() and chat._panel.isHidden()

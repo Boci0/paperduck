@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 import os
 import queue
 import socket
@@ -19,8 +18,6 @@ from collections.abc import Callable
 from typing import Any
 
 from src.tools.voice_stt import clean_transcript
-
-logger = logging.getLogger(__name__)
 
 LIVE_TRANSCRIBE_MODEL = "gemini-transcribe-live-1"
 _GEMINI_WS_HOST = "generativelanguage.googleapis.com"
@@ -226,8 +223,12 @@ class _LiveSpeakerSession:
                 msg = ws.recv_json()
                 if msg is None:
                     continue
+                with self._lock:
+                    if self._ws is not ws:
+                        return
                 if "error" in msg:
                     if self._on_error and not self._stop.is_set():
+                        self._stop.set()
                         self._on_error("Live transcription interrupted. Check model access and quota.")
                     break
                 sc = msg.get("serverContent")
@@ -248,8 +249,10 @@ class _LiveSpeakerSession:
         except (EOFError, OSError, json.JSONDecodeError):
             with self._lock:
                 current = self._ws is ws
-            if current and not self._stop.is_set() and self._on_error:
-                self._on_error("Live transcription disconnected.")
+            if current and not self._stop.is_set():
+                self._stop.set()
+                if self._on_error:
+                    self._on_error("Live transcription disconnected.")
         finally:
             ws.close()
             with self._lock:
@@ -312,20 +315,20 @@ class _LiveSpeakerSession:
                 }
             }
         }
-        for attempt in range(2):
-            if self._stop.is_set():
-                return
-            try:
-                ws = self._ensure_connected()
+        if self._stop.is_set():
+            return
+        try:
+            ws = self._ensure_connected()
+            if not self._stop.is_set():
                 ws.send_json(payload)
-                return
-            except Exception as exc:
-                self._drop_ws()
-                if attempt == 1:
-                    logger.warning("Live STT send failed (%s): %s", self._speaker, exc)
-                    if self._on_error is not None and not self._stop.is_set():
-                        self._on_error(str(exc))
-                    self._stop.wait(2.0)  # avoid reconnecting for every 100 ms packet during outages
+        except Exception:
+            # A new socket would only receive the tail of this utterance. Let
+            # VoiceBar replay the whole WAV and retry Live between turns.
+            self._drop_ws()
+            if not self._stop.is_set():
+                self._stop.set()
+                if self._on_error:
+                    self._on_error("Live audio send failed.")
 
     def end_turn(self) -> None:
         if self._stop.is_set():

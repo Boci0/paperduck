@@ -845,6 +845,75 @@ def _host_auto_mode(host: Any) -> bool:
     return bool(getattr(getattr(chat, "_plugin", None), "auto", False))
 
 
+class VoiceCursor:
+    """One explicitly reviewed voice request, restricted to one visible window."""
+
+    names = frozenset({"screen_map", "mouse_click", "mouse_drag", "type_text", "press_key"})
+    keys = frozenset({"ctrl+a", "ctrl+z", "left", "right", "up", "down", "home", "end",
+                      "shift+home", "shift+end", "backspace", "delete", "tab", "escape"})
+
+    def __init__(self, host: AiToolHost, hwnd: int, device: str) -> None:
+        self.host = host
+        self.hwnd = hwnd
+        self.device = device
+        self.cancel = host.cancel
+        self.specs = [s for s in TOOL_SPECS if s["function"]["name"] in self.names]
+        self.mapped = False
+        self.positioned = False
+        host._pointer_target = hwnd
+        host._cursor_scope = self
+        host._ref = None
+        host._items = {}
+        host._shot = ""
+        host.outside = True
+
+    def blocked(self, name: str) -> str | None:
+        if self.cancel.is_set() or self.host.cancel is not self.cancel or self.host._plan_mode():
+            return "error: cursor task stopped"
+        if name not in self.names:
+            return "error: only the confirmed window and cursor tools are available"
+        if computer.front_app() != self.hwnd:
+            return "error: target changed. Stop and ask the user to refocus the window."
+        return None
+
+    def region(self, hwnd: int) -> list[int] | None:
+        from src.tools.desktop_probes import is_private_title
+        from src.ui.pet_remote import private_screen_reason
+
+        if hwnd != self.hwnd or self.blocked("screen_map") or login_vault.typed_password_shown():
+            return None
+        info = computer.window_on_monitor(hwnd)
+        if not info or info[0] != self.device or is_private_title(computer.window_state(hwnd)[0]):
+            return None
+        if computer.foreground_window() != hwnd or private_screen_reason():
+            return None
+        left, top, right, bottom = info[1]
+        return [left, top, right - left, bottom - top]
+
+    def take_image(self) -> str:
+        return "" if self.cancel.is_set() else self.host.take_image()
+
+    def run(self, name: str, args: dict[str, Any]) -> str:
+        if denial := self.blocked(name):
+            return denial
+        if name == "screen_map":
+            result = self.host.run(name, {"window": True, "annotate": True})
+            self.mapped = not result.startswith("error:")
+            return result
+        if not self.mapped:
+            return "error: inspect the window with screen_map first"
+        if name in ("type_text", "press_key") and not self.positioned:
+            return "error: first click or drag in the intended editor"
+        if name == "press_key" and str(args.get("keys", "")).lower() not in self.keys:
+            return "error: only local editing keys are available"
+        if args.get("name"):
+            return "error: use the screen_map id or coordinates for a visible mouse action"
+        result = self.host.run(name, args)
+        if name in ("mouse_click", "mouse_drag"):
+            self.positioned = "error:" not in result
+        return result
+
+
 class AiToolHost(QObject):
     """The ToolHost the chat hands to ask(); `window` is the PetWindow."""
 
@@ -1031,6 +1100,7 @@ class AiToolHost(QObject):
                 pass
 
     def reset_answer(self, cancel: threading.Event) -> None:
+        self._cursor_scope: VoiceCursor | None = None
         self._pointer_target: int | None = None
         self.cancel = cancel
         self.ran = []
@@ -2152,6 +2222,7 @@ class AiToolHost(QObject):
         """Mouse and keyboard on the primary monitor. Every action needs the user's Allow (once or for the chat); a
         delete key or a destructive typed command asks every time. `approved`: the batch it is in was allowed whole."""
         target = getattr(self, "_pointer_target", None)
+        scope = getattr(self, "_cursor_scope", None)
         if target is not None and (not target or computer.front_app() != target):
             return "error: the interview edit target changed. Ask the user to refocus the original app."
         raw_id = args.get("id")
@@ -2203,7 +2274,13 @@ class AiToolHost(QObject):
             if (nx, ny) != (ox, oy):
                 dx, dy = nx - ox, ny - oy
                 args = {**args, "points": [[p[0] + dx, p[1] + dy] for p in args["points"]]}
-        out = self._on_gui(lambda done: self._act(done, name, args), 90.0)  # up to 2000 chars at 20 ms
+        def dispatch(done):
+            if scope and (scope.cancel.is_set() or self._cursor_scope is not scope):
+                done("error: cursor task stopped")
+                return
+            self._act(done, name, args)
+
+        out = self._on_gui(dispatch, 90.0)  # up to 2000 chars at 20 ms
         return note + out if isinstance(out, str) else "error: the action did not finish in time"
 
     @staticmethod
@@ -2226,6 +2303,10 @@ class AiToolHost(QObject):
         """screen_map's text for a grab; the grab becomes what the next click is checked against. `region`
         ([left, top, width, height]) lists only what is inside it and sends just that part as the screenshot: the
         provider charges about the same per image whatever its size, so a crop shows more for the same tokens."""
+        if scope := getattr(self, "_cursor_scope", None):
+            region = scope.region(hwnd)
+            if region is None:
+                return "error: the selected window is unavailable or private"
         q_str = query.strip() if isinstance(query, str) and query.strip() else ""
         if isinstance(control_types, str):
             types_list = [t.strip() for t in control_types.split(",") if t.strip()]
@@ -2678,13 +2759,27 @@ class AiToolHost(QObject):
                 cb.setText(args["text"])  # here on the Qt thread; the worker only presses ctrl+v
 
         target = getattr(self, "_pointer_target", None)
+        scope = getattr(self, "_cursor_scope", None)
+        cancel = self.cancel
 
         def act() -> str:  # on a worker thread: typing takes 8 ms a character and must not freeze the pet
             try:
+                if cancel.is_set():
+                    return "error: stopped"
                 focused = computer.focus_front_app()
                 if target is not None and (not target or focused != target or computer.foreground_window() != target):
                     return "error: interview edit paused because the target app lost focus"
+                if scope is not None:
+                    if not scope.region(focused):
+                        return "error: cursor target changed or private"
+                    if name in ("mouse_click", "mouse_drag"):
+                        if name == "mouse_drag" and not computer.point_in_window(focused, args["to_x"], args["to_y"]):
+                            return "error: drag must stay in the selected window"
+                        if not computer.glide(args["x"], args["y"], focused, cancel):
+                            return "error: cursor interrupted or target covered"
                 before[0] = computer.front_state()
+                if cancel.is_set():
+                    return "error: stopped"
                 if name == "mouse_click":
                     computer.click(args["x"], args["y"], args.get("button") or "left", bool(args.get("double")))
                     result = "clicked"
@@ -2705,7 +2800,7 @@ class AiToolHost(QObject):
                         args["x"], args["y"], args["to_x"], args["to_y"],
                         button=args.get("button") or "left",
                         modifiers=computer.parse_modifiers(args.get("modifiers")),
-                        stop=self.cancel,
+                        stop=cancel,
                     )
                     result = "dragged" if ok_drag else "error: stopped (user moved the mouse or pressed Stop)"
                 elif name == "focus_window":
@@ -2730,19 +2825,19 @@ class AiToolHost(QObject):
                         button=args.get("button") or "left",
                         modifiers=computer.parse_modifiers(args.get("modifiers")),
                         step_px=int(args["step_px"]) if args.get("step_px") is not None else 8,
-                        stop=self.cancel,
+                        stop=cancel,
                     )
-                    result = (f"error: stopped by the user after {done_pts} points" if self.cancel.is_set()
+                    result = (f"error: stopped by the user after {done_pts} points" if cancel.is_set()
                               else f"traced {done_pts}-point path")
                 elif name == "type_text":
                     if target is None:
-                        typed = computer.type_text(args["text"], stop=self.cancel)
+                        typed = computer.type_text(args["text"], stop=cancel)
                     else:
-                        typed = computer.type_text(args["text"], stop=self.cancel,
+                        typed = computer.type_text(args["text"], stop=cancel,
                                                    guard=lambda _: computer.foreground_window() == target)
                         if computer.foreground_window() != target:
                             return f"error: interview edit lost focus after {typed} characters"
-                    result = (f"error: stopped by the user after {typed} characters" if self.cancel.is_set()
+                    result = (f"error: stopped by the user after {typed} characters" if cancel.is_set()
                               else f"typed {typed} characters")
                 elif name == "press_key":
                     computer.press(computer.parse_keys(args["keys"]))
@@ -2770,6 +2865,10 @@ class AiToolHost(QObject):
                         computer.click_through(int(w.winId()), False)
                 except RuntimeError:
                     pass
+            if scope:
+                # Only an explicit scoped map can supply new screen content.
+                done(result)
+                return
             tail = "" if in_batch else " Call screen_map for details."
             base = (result + "." + computer.front_note(before[0], computer.front_state())
                     if not result.startswith("error") else result)

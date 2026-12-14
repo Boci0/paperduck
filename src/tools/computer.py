@@ -194,6 +194,36 @@ def _move(x: int, y: int) -> None:
     time.sleep(0.05)
 
 
+def point_in_window(hwnd: int, x: int, y: int) -> bool:
+    """Check the actual window under a physical pixel, including child controls."""
+    user = _user32()
+    user.WindowFromPoint.argtypes = [wintypes.POINT]
+    user.WindowFromPoint.restype = wintypes.HWND
+    user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.GetAncestor.restype = wintypes.HWND
+    child = user.WindowFromPoint(wintypes.POINT(x, y))
+    return bool(child and user.GetAncestor(child, 2) == hwnd)  # GA_ROOT
+
+
+def glide(x: int, y: int, hwnd: int, stop: threading.Event) -> bool:
+    """Visible approach for a voice-requested click. Yield immediately to manual movement."""
+    x, y = _check_point(x, y)
+    start = cursor_pos()
+    if not start or not point_in_window(hwnd, x, y):
+        return False
+    sx, sy = previous = start
+    steps = min(26, max(6, round(math.hypot(x - sx, y - sy) / 45)))
+    for step in range(1, steps + 1):
+        if stop.wait(.012) or foreground_window() != hwnd or _user_yanked(*previous):
+            return False
+        t = step / steps
+        fraction = t * t * (3 - 2 * t)
+        previous = round(sx + (x - sx) * fraction), round(sy + (y - sy) * fraction)
+        if not _user32().SetCursorPos(*previous):
+            return False
+    return not stop.is_set() and point_in_window(hwnd, x, y) and foreground_window() == hwnd
+
+
 def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
     if button not in _MOUSE_FLAGS:
         raise ValueError("button is left, right or middle")

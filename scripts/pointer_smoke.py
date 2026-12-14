@@ -1,6 +1,7 @@
 """Windows-only local input test. Only click and type in this temporary editor."""
 import ctypes
 import sys
+import threading
 from ctypes import wintypes
 from pathlib import Path
 
@@ -39,10 +40,16 @@ def run():
         return computer.foreground_window() == hwnd and user.WindowFromPoint(wintypes.POINT(x, y)) == hwnd
 
     try:
+        for _ in range(300 if "--wait-focus" in sys.argv else 0):
+            if focused():
+                break
+            QTest.qWait(100)
         if not focused():
             raise SystemExit("Test editor is not in front. No input sent.")
         editor.deselect()
         editor.setCursorPosition(0)
+        if not computer.glide(x, y, hwnd, threading.Event()) or not focused():
+            raise SystemExit("Pointer interrupted or editor unavailable. No click sent.")
         computer.click(x, y)
         QTest.qWait(100)
         if editor.cursorPosition() != 6 or not focused():
@@ -51,7 +58,7 @@ def run():
         QTest.qWait(150)
         if count != 6 or editor.text() != "sampleSuffix":
             raise SystemExit("Text verification failed.")
-        print("PASS native click moved the caret and Windows typed sampleSuffix.")
+        print("PASS cursor glide and native click moved the caret and Windows typed sampleSuffix.")
     except OSError as exc:
         raise SystemExit(f"Native input unavailable: {exc}. Windows error {ctypes.get_last_error()}.") from None
     finally:

@@ -156,7 +156,7 @@ def run(folder):
         def close(self):
             pass
 
-    def batch(url, key, data, model):
+    def batch(url, key, data, model, *, cancel):
         return LINES[identify(pcm(data))]
 
     def answer(url, key, model, messages, **kwargs):

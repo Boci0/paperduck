@@ -839,12 +839,15 @@ class _Timeout(_Transient):
 
 
 def _request(base_url: str, key: str, path: str, body: dict[str, Any] | None, timeout: float,
-             progress: Callable[[str], None] | None = None, patient: bool = False) -> Any:
+             progress: Callable[[str], None] | None = None, patient: bool = False,
+             *, cancel: threading.Event | None = None) -> Any:
     """`_request_once` with up to len(RETRY_DELAYS) more tries when the failure is transient, plus
     PATIENT_DELAYS when `patient` (tools already ran, so giving up loses the job's progress)."""
     delays = RETRY_DELAYS + (PATIENT_DELAYS if patient else ())
     timed_out = False
     for attempt in range(len(delays) + 1):
+        if cancel is not None and cancel.is_set():
+            raise ValueError("stopped")
         try:
             return _request_once(base_url, key, path, body, timeout, progress)
         except _Transient as exc:
@@ -854,7 +857,7 @@ def _request(base_url: str, key: str, path: str, body: dict[str, Any] | None, ti
             timed_out = timed_out or isinstance(exc, _Timeout)
             delay = exc.wait if exc.wait is not None else delays[attempt] * random.uniform(1.0, 1.25)  # jitter
             logger.info("request %s: %s, retrying in %.0f s", path.split("?")[0], exc, delay)
-            cancel = getattr(progress, "cancel", None)
+            cancel = cancel or getattr(progress, "cancel", None)
             if isinstance(cancel, threading.Event):
                 if cancel.wait(delay):
                     raise ValueError("stopped") from None

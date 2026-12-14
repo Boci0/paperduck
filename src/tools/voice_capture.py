@@ -523,6 +523,8 @@ def _run_wasapi_stream(
             raise OSError(f"IAudioCaptureClient failed (0x{hr & 0xFFFFFFFF:08X})")
 
         start_fn = _vtable_fn(client_ptr, 10, ctypes.c_long)
+        if stop.is_set():
+            return
         hr = start_fn(client_ptr)
         if hr < 0:
             raise OSError(f"IAudioClient Start failed (0x{hr & 0xFFFFFFFF:08X})")
@@ -566,9 +568,12 @@ def _run_wasapi_stream(
                 now = time.monotonic()
                 elapsed = now - last_pkt_at
                 last_pkt_at = now
+                speaking = chunker.in_speech
                 clip = chunker.flush_silence(elapsed)
                 if clip is not None:
                     deliver(clip)
+                elif speaking and not chunker.in_speech and on_turn_end is not None:
+                    on_turn_end(speaker)
                 if on_level is not None and now - last_level_at >= 0.12:
                     last_level_at = now
                     on_level(speaker, 0.0)
@@ -606,9 +611,12 @@ def _run_wasapi_stream(
                     if on_level is not None and last_pkt_at - last_level_at >= 0.12:
                         last_level_at = last_pkt_at
                         on_level(speaker, 0.0 if suppressed else rms)
+                    speaking = chunker.in_speech
                     clip = chunker.feed(pcm, suppressed=suppressed, on_live_pcm=live_cb)
                     if clip is not None:
                         deliver(clip)
+                    elif speaking and not chunker.in_speech and on_turn_end is not None:
+                        on_turn_end(speaker)
 
                 pkt_frames = wintypes.UINT(0)
                 if get_next_pkt(cap_ptr, ctypes.byref(pkt_frames)) < 0:
@@ -670,7 +678,9 @@ class VoiceCapture:
     def start(self, source: str = "both", *, streaming: bool = False,
               output_id: str = "", mic_id: str = "") -> None:
         self.stop()
-        src = source if source in self.SOURCES else "both"
+        if source not in self.SOURCES:
+            raise ValueError("Unknown audio source")
+        src = source
         self._source = src
         self._stop = threading.Event()
         echo = _EchoTracker() if src == "both" else None

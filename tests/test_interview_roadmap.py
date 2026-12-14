@@ -279,6 +279,7 @@ def test_voice_model_and_one_click_refinement(chat, monkeypatch, helper):
     assert chat._voice_bar.add_transcript("Other", "How would you design a rate limiter?")
     until(lambda: chat._job is None)
     model = helper or "gemini-4-hydrogen"
+    assert chat._voice_bar._served == model
     assert any(model in label.text() and "KEY POINTS" in label.text()
                for label in chat._thread.findChildren(QLabel))
     monkeypatch.setattr(chat, "_voice_snapshot", lambda *_: pytest.fail("unexpected screenshot"))
@@ -331,3 +332,513 @@ def test_first_live_packet_is_immediate_and_tail_is_preserved(monkeypatch):
         assert packets == [b"a" * 640, b"b" * 640]
     finally:
         session.close()
+
+
+@pytest.fixture
+def audio_session(chat, monkeypatch):
+    from src.ui import voice_bar
+
+    bar = chat._voice_bar
+    devices = {"Other": ("speaker", {"speaker": "Speakers", "hp": "Headphones"}),
+               "You": ("mic", {"mic": "Desk mic", "cam": "Camera mic"})}
+    starts = []
+    monkeypatch.setattr(bar, "_inventory", lambda: devices)
+    monkeypatch.setattr(voice_bar.VoiceCapture, "start", lambda self, source, **kw: starts.append((source, kw)))
+    monkeypatch.setattr(voice_bar.GeminiLiveTranscriber, "feed_pcm", lambda *_: None)
+    monkeypatch.setattr(voice_bar.GeminiLiveTranscriber, "end_turn", lambda *_: None)
+    monkeypatch.setattr(voice_bar, "transcribe_wav", lambda *a, **kw: "Synthetic clip.")
+    bar._auto_chk.setChecked(False)
+    yield bar, devices, starts
+    bar.stop_listening()
+
+
+def test_headphones_and_default_mic_pin(audio_session):
+    bar, devices, starts = audio_session
+    assert bar.start_listening()
+    old = bar._live_stt
+    devices["You"] = ("cam", devices["You"][1])
+    bar._devices_changed()
+    assert len(starts) == 1
+    devices["Other"] = ("hp", devices["Other"][1])
+    bar._devices_changed()
+    assert starts[-1] == ("both", dict(streaming=True, output_id="hp", mic_id="mic"))
+    old._on_final("Other", "Stale")
+    assert not bar.entries
+    devices["You"] = ("cam", {"cam": "Camera mic"})
+    bar._devices_changed()
+    assert starts[-1][0] == "meeting" and not starts[-1][1]["mic_id"]
+    assert "Devices" in bar._status.text()
+    bar.clear_transcript()
+    bar.stop_listening()
+    bar.start_listening()
+    assert all(kw["mic_id"] != "cam" for _, kw in starts)
+
+
+@pytest.mark.parametrize("source,who,device", [(1, "Other", "hp"), (2, "You", "cam")])
+def test_explicit_endpoint_never_follows_default(audio_session, source, who, device):
+    bar, devices, starts = audio_session
+    bar._device_ids[who] = device
+    bar._source.setCurrentIndex(source)
+    bar.start_listening()
+    assert starts[0][0] == ("meeting" if source == 1 else "mic")
+    assert starts[0][1]["output_id" if source == 1 else "mic_id"] == device
+    devices[who][1].pop(device)
+    bar._devices_changed()
+    assert not bar.listening and "Devices" in bar._status.text()
+    assert not bar.start_listening()
+    devices[who][1][device] = "Restored"
+    bar._devices_changed()
+    assert len(starts) == 1
+
+
+def test_sleep_resume_does_not_restore_capture(audio_session):
+    from ctypes import addressof, wintypes
+
+    bar, devices, starts = audio_session
+    for start in (bar.start_listening, bar._test_audio):
+        start()
+        for power in (4, 18, 7):
+            msg = wintypes.MSG(message=0x218, wParam=power)
+            bar._power.nativeEventFilter(b"windows_generic_MSG", addressof(msg))
+            assert not bar.listening and not bar._checking
+        bar._devices_changed()
+        bar._retry_live()
+    assert len(starts) == 2
+
+
+def test_live_interrupt_mid_speech_and_ordered_recovery(audio_session, monkeypatch):
+    from src.ui import voice_bar
+
+    bar, _, starts = audio_session
+    sent = []
+    monkeypatch.setattr(voice_bar, "transcribe_wav", lambda wav, **kw: sent.append(wav) or ("First." if wav == b"one" else "Third."))
+    bar.start_listening()
+    live, capture = bar._live_stt, bar._capture
+    capture._on_utterance("Other", b"one", 1)
+    capture._on_utterance("You", b"two", 1)
+    live._on_final("You", "Second.")
+    assert not bar.entries
+    capture._on_pcm("Other", bytes(640))
+    live._on_error("arbitrary private provider message")
+    until(lambda: len(bar.entries) == 2)
+    assert sent == [b"one"] and [e.text for e in bar.entries] == ["First.", "Second."]
+    bar._retry_live()
+    assert bar._live_stt is None
+    capture._on_utterance("Other", b"three", 1)
+    capture._on_turn_end("Other")
+    until(lambda: not bar._waiting)
+    bar._retry_live()
+    assert len(starts) == 1 and bar._live_stt is not None
+    live._on_final("Other", "Late")
+    live._on_error("stale")
+    capture._on_utterance("You", b"four", 1)
+    bar._live_stt._on_final("You", "Recovered.")
+    assert bar.entries[-1].text == "Recovered." and bar._mode == "Gemini Live"
+    assert sent == [b"one", b"three"] and not bar._waiting
+
+
+def test_bounded_retries_and_backlog(audio_session):
+    from src.ui.voice_bar import MAX_STT_QUEUE, RETRY_SECONDS
+
+    bar, _, starts = audio_session
+    bar.start_listening()
+    for seconds in RETRY_SECONDS:
+        bar._live_stt._on_error("network")
+        assert bar._retry.interval() == seconds * 1000
+        bar._retry.stop()
+        bar._retry_live()
+    bar._live_stt._on_error("network")
+    assert not bar._retry.isActive()
+    queued = []
+    bar._batch = queued.append
+    for _ in range(100):
+        bar._capture._on_utterance("Other", bytes(640), 1)
+    assert len(queued) == len(bar._waiting) == MAX_STT_QUEUE
+    bar.stop_listening()
+    bar._retry_live()
+    assert not bar._waiting and len(starts) == 1
+
+
+@pytest.mark.parametrize("action", ["pause", "clear", "new", "output"])
+def test_interruption_during_stream(chat, audio_session, action, monkeypatch):
+    bar, devices, starts = audio_session
+    returned = threading.Event()
+
+    def ask(*args, **kw):
+        kw["progress"].on_text("First point")
+        kw["cancel"].wait(3)
+        returned.set()
+        return ai_assist.AiReply("Stale answer", model="gemini-4-hydrogen")
+
+    monkeypatch.setattr(ai_chat, "ask", ask)
+    bar._auto_chk.setChecked(True)
+    bar.start_listening()
+    old = bar._live_stt
+    old._on_final("Other", "What is a queue?")
+    until(lambda: chat._stream_label is not None)
+    assert bar._visible_seconds is not None
+    old._on_error("network")
+    devices["Other"] = ("hp", devices["Other"][1])
+    {"pause": bar.stop_listening, "clear": bar.clear_transcript,
+     "new": chat.new_chat, "output": bar._devices_changed}[action]()
+    until(returned.is_set)
+    old._on_final("Other", "Late question?")
+    QTest.qWait(20)
+    assert chat._job is None and chat._stream_label is None
+    assert not any("Stale answer" in str(t) for t in chat._history)
+    assert bar.listening == (action in ("clear", "output"))
+    assert not any("Late" in e.text for e in bar.entries)
+
+
+def test_simulated_long_session(audio_session):
+    from src.ui.voice_bar import MAX_TRANSCRIPT_ENTRIES
+
+    bar, _, starts = audio_session
+    bar.start_listening()
+    for n in range(1200):
+        who = "Other" if n % 2 == 0 else "You"
+        live = bar._live_stt
+        bar._capture._on_utterance(who, bytes(640), 1)
+        live._on_final(who, f"Turn {n}.")
+        live._on_final(who, f"Turn {n}!")
+        if n % 50 == 0:
+            live._on_error("network")
+            bar._retry_live()
+            live._on_final(who, "Stale")
+        assert not bar._waiting and not bar._early_final
+    assert len(starts) == 1 and len(bar.entries) == MAX_TRANSCRIPT_ENTRIES
+    assert bar.entries[-1].turn_id == 1200
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_optional_diagnostics_layout_and_privacy(chat, audio_session, wide):
+    bar, _, _ = audio_session
+    if wide:
+        chat.toggle_width()
+    chat.show()
+    bar.start_listening()
+    assert bar._stats.isHidden()
+    bar._details.click()
+    bar._capture._on_level("You", .25)
+    bar._capture._on_utterance("You", b"private audio", 1)
+    bar._live_stt._on_final("You", "Private words")
+    bar._live_stt._on_error("private key fixture")
+    bar.answer_stats("gemini-4-hydrogen", visible=.30, complete=.50)
+    chat._relayout()
+    QTest.qWait(20)
+    text = bar._stats.text()
+    for field in ("Desk mic", "25%", "Gemini clips", "Connection lost", "gemini-4-hydrogen",
+                  "Transcription", "Visible 0.30s", "Done 0.50s"):
+        assert field in text
+    assert "private" not in text.lower() and "fixture" not in text
+    assert chat.width() == chat._width
+    for widget in (bar._stats, bar._details, bar._clear_btn, bar._options):
+        assert bar.rect().contains(widget.geometry())
+    assert bar._stats.height() >= bar._stats.fontMetrics().lineSpacing() * 6
+    bar._details.click()
+    assert bar._stats.isHidden()
+
+
+def test_socket_write_failure_does_not_resend_partial_audio(monkeypatch):
+    from src.tools.voice_live_stt import _LiveSpeakerSession
+
+    calls, errors = [], []
+
+    class Broken:
+        def send_json(self, payload):
+            calls.append(1)
+            raise ConnectionError("Private provider detail")
+
+        def close(self):
+            pass
+
+    session = _LiveSpeakerSession("Other", "fixture", lambda *_: None, lambda *_: None, errors.append)
+    try:
+        monkeypatch.setattr(session, "_ensure_connected", lambda: Broken())
+        session._send_audio_chunk(bytes(3200))
+        session._send_audio_chunk(bytes(3200))
+        assert calls == [1] and errors == ["Live audio send failed."]
+    finally:
+        session.close()
+
+
+def test_pause_cancels_gemini_clip_retry(audio_session, monkeypatch):
+    from src.ui import voice_bar
+
+    bar, _, _ = audio_session
+    calls, stopped = [], threading.Event()
+
+    def transient(*args):
+        calls.append(1)
+        raise ai_assist._Transient("network")
+
+    def transcribe(*args, **kwargs):
+        try:
+            return voice_stt.transcribe_wav(*args, **kwargs)
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(voice_bar, "transcribe_wav", transcribe)
+    monkeypatch.setattr(ai_assist, "_request_once", transient)
+    monkeypatch.setattr(ai_assist, "RETRY_DELAYS", (60,))
+    bar.start_listening()
+    bar._live_stt._on_error("network")
+    bar._capture._on_utterance("Other", bytes(640), 1)
+    until(lambda: bool(calls))
+    bar.stop_listening()
+    until(stopped.is_set)
+    assert len(calls) == 1 and not bar.entries
+
+
+def test_failed_clip_does_not_block_following_turn(audio_session, monkeypatch):
+    from src.ui import voice_bar
+
+    bar, _, _ = audio_session
+
+    def transcribe(wav, **kw):
+        if wav == b"unavailable":
+            raise ValueError("network")
+        return "Recovered."
+
+    monkeypatch.setattr(voice_bar, "transcribe_wav", transcribe)
+    bar.start_listening()
+    bar._live_stt._on_error("network")
+    for data in (b"unavailable", b"ok"):
+        bar._capture._on_utterance("Other", data, 1)
+    until(lambda: not bar._waiting)
+    assert [e.text for e in bar.entries] == ["Recovered."]
+    bar._retry_live()
+    assert bar._live_stt is not None
+
+
+def test_missing_default_mic_stays_disabled(audio_session):
+    bar, devices, starts = audio_session
+    devices["You"] = ("", {})
+    bar.start_listening()
+    devices["You"] = ("cam", {"cam": "Camera mic"})
+    bar._devices_changed()
+    bar.clear_transcript()
+    assert all(source == "meeting" and not kw["mic_id"] for source, kw in starts)
+
+
+def test_disconnected_capture_discards_queued_batch(audio_session, monkeypatch):
+    from src.ui import voice_bar
+
+    started, done = threading.Event(), threading.Event()
+
+    def transcribe(wav, *, backend, cancel):
+        started.set()
+        cancel.wait(2)
+        done.set()
+        return "Obsolete caption"
+
+    monkeypatch.setattr(voice_bar, "transcribe_wav", transcribe)
+    bar, devices, starts = audio_session
+    bar.start_listening()
+    capture = bar._capture
+    bar._live_stt._on_error("network")
+    capture._on_utterance("Other", bytes(640), 1)
+    until(started.is_set)
+    devices["Other"] = ("hp", devices["Other"][1])
+    capture._on_error("Other: unplugged")
+    until(done.is_set)
+    assert starts[-1][1]["output_id"] == "hp"
+    assert not bar.entries and not bar._waiting
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("listening", [False, True])
+def test_transcript_toggle_restores_composer(chat, audio_session, wide, listening):
+    from PyQt6.QtCore import Qt
+
+    bar, _, starts = audio_session
+    if wide:
+        chat.toggle_width()
+    chat.show()
+    if listening:
+        bar.start_listening()
+    bar.add_transcript("Other", "Sample question?")
+    chat._draft.setPlainText("Unsent draft")
+    QTest.qWait(20)
+    field = chat._draft.parentWidget()
+    for stats in (False, True):
+        bar._details.setChecked(stats)
+        QTest.qWait(10)
+        baseline = chat.size(), field.height(), chat._draft.geometry(), chat._plus.geometry()
+        for _ in range(4):
+            QTest.mouseClick(bar._toggle, Qt.MouseButton.LeftButton)
+            QTest.qWait(10)
+            assert bar._transcript.isVisible() and chat.height() > baseline[0].height()
+            QTest.mouseClick(bar._toggle, Qt.MouseButton.LeftButton)
+            QTest.qWait(10)
+            assert not bar._transcript.isVisible()
+            assert (chat.size(), field.height(), chat._draft.geometry(), chat._plus.geometry()) == baseline
+            assert chat._draft.toPlainText() == "Unsent draft"
+    assert len(starts) == int(listening)
+
+
+@pytest.mark.parametrize("interview", [False, True])
+def test_spoken_prompt_draft_requires_click(chat, interview):
+    chat.set_interview_mode(interview)
+    bar = chat._voice_bar
+    bar.show()
+    chat.show()
+    bar._auto_chk.setChecked(False)
+    assert not bar.add_transcript("You", "Write a project update")
+    QTest.qWait(25)
+    assert bar._actions.isVisible() and bar._heard.text().startswith("You")
+    assert bar.rect().contains(bar._actions.geometry())
+    assert not chat._history and not chat._draft.toPlainText()
+    chat._draft.setPlainText("existing work")
+    bar._prompt_btn.click()
+    assert chat._draft.toPlainText() == "existing work"
+    chat._draft.clear()
+    bar._prompt_btn.click()
+    assert chat._draft.toPlainText() == "Write a project update"
+    assert bar._actions.isHidden() and not chat._history
+    bar.add_transcript("You", "A new request")
+    assert bar._offer == "A new request"
+
+
+@pytest.mark.parametrize("line", ["Could you rename the heading?", "Tolong tukar nama ini"])
+def test_action_offer_follows_requested_turn(chat, line):
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(False)
+    bar.add_transcript("Other", "What is a database?", now=10)
+    assert not bar._offer
+    bar.add_transcript("Other", line, now=20)
+    assert bar._offer == line and not chat._history
+    bar._dismiss_btn.click()
+    assert not bar._offer
+    bar.add_transcript("Other", "Click the second tab", now=30)
+    bar.clear_transcript()
+    assert not bar._offer and bar._actions.isHidden()
+
+
+@pytest.fixture
+def cursor_chat(chat, audio_session, monkeypatch):
+    from PyQt6.QtWidgets import QWidget
+
+    win = QWidget()
+    win._ai_chat = chat
+    host = ai_tool_host.AiToolHost(win)
+    host.chat = chat
+    chat._tool_host = host
+    chat.set_interview_mode(False)
+    bar = chat._voice_bar
+    bar.show()
+    chat.show()
+    bar._source.setCurrentIndex(2)
+    assert bar.start_listening()
+    bar.add_transcript("You", "Type the word hello")
+    target = [42]
+    screen = chat.screen().name()
+    monkeypatch.setattr(computer, "front_app", lambda: target[0])
+    monkeypatch.setattr(computer, "foreground_window", lambda: target[0])
+    monkeypatch.setattr(computer, "window_state", lambda hwnd: ("Example document", False))
+    monkeypatch.setattr(computer, "window_on_monitor", lambda hwnd: (screen, (10, 20, 320, 260), (800, 600)))
+    monkeypatch.setattr(login_vault, "typed_password_shown", lambda: False)
+    monkeypatch.setattr(pet_remote, "private_screen_reason", lambda: "")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    try:
+        yield bar, host, target
+    finally:
+        chat.stop()
+        chat._tool_host = None
+        win.deleteLater()
+
+
+@pytest.mark.parametrize("outcome", ["no", "focus", "speech", "plan"])
+def test_cursor_confirmation_fails_closed(chat, cursor_chat, monkeypatch, outcome):
+    bar, host, target = cursor_chat
+
+    def question(*args):
+        if outcome == "focus":
+            target[0] = 99
+        elif outcome == "speech":
+            bar.add_transcript("You", "New words")
+        return QMessageBox.StandardButton.No if outcome == "no" else QMessageBox.StandardButton.Yes
+
+    chat._plugin.plan = outcome == "plan"
+    monkeypatch.setattr(QMessageBox, "question", question)
+    bar._cursor_btn.click()
+    assert not chat._history and not chat._cursor_active and bar.listening
+
+
+def test_normal_voice_cursor_task_isolated_and_stoppable(chat, cursor_chat, monkeypatch):
+    bar, host, target = cursor_chat
+    calls = []
+
+    def ask(url, key, model, messages, **kw):
+        calls.append((messages, kw))
+        kw["cancel"].wait(3)
+        return ai_assist.AiReply("late")
+
+    monkeypatch.setattr(ai_chat, "ask", ask)
+    chat._history.append({"role": "assistant", "content": "unrelated"})
+    chat._draft.setPlainText("leave intact")
+    bar._cursor_btn.click()
+    until(lambda: bool(calls))
+    assert not bar.listening and chat._cursor_active and bar._cursor_btn.text() == "Stop cursor"
+    messages, kw = calls[0]
+    assert messages[-1]["content"] == "Type the word hello" and "unrelated" not in str(messages)
+    assert not kw["web"] and not kw["google_search"] and not chat.user_requests()
+    scope = kw["host"]
+    assert scope.region(42) == [10, 20, 310, 240]
+    assert scope.run("run_command", {}).startswith("error")
+    assert scope.run("mouse_click", {"x": 50, "y": 50}).startswith("error")
+    target[0] = 43
+    assert scope.run("screen_map", {}).startswith("error")
+    bar._cursor_btn.click()
+    assert kw["cancel"].is_set() and not chat._cursor_active and not bar.listening
+    assert chat._draft.toPlainText() == "leave intact"
+
+
+def test_cursor_glide_yields_to_manual_motion(monkeypatch):
+    from types import SimpleNamespace
+    path = []
+    monkeypatch.setattr(computer, "_user32", lambda: SimpleNamespace(SetCursorPos=lambda x, y: path.append((x, y)) or True))
+    monkeypatch.setattr(computer, "_check_point", lambda x, y: (x, y))
+    monkeypatch.setattr(computer, "point_in_window", lambda *_: True)
+    monkeypatch.setattr(computer, "foreground_window", lambda: 1)
+    monkeypatch.setattr(computer, "cursor_pos", lambda: path[-1] if path else (0, 0))
+    stop = threading.Event()
+    assert computer.glide(600, 200, 1, stop)
+    assert len(path) >= 6 and path[-1] == (600, 200)
+    monkeypatch.setattr(computer, "_user_yanked", lambda *_: True)
+    assert not computer.glide(300, 100, 1, stop)
+    assert path[-1] == (600, 200)
+
+
+def test_reviewed_cursor_job_maps_clicks_and_types(chat, cursor_chat, monkeypatch):
+    bar, host, target = cursor_chat
+    screen = QImage(800, 600, QImage.Format.Format_RGB32)
+    screen.fill(0)
+    events = []
+    monkeypatch.setattr(host, "_grab_screen", lambda done, primary=False: done((screen, 42)))
+    monkeypatch.setattr(host, "_ocr", lambda *_: "")
+    monkeypatch.setattr(host, "_allowed", lambda key, *args: events.append(key) or True)
+    monkeypatch.setattr(computer, "ui_elements", lambda *_: "")
+    monkeypatch.setattr(computer, "uia_focus_note", lambda: "")
+    monkeypatch.setattr(computer, "uia_zero_change_hint", lambda *_: "")
+    monkeypatch.setattr(computer, "click_through", lambda *_: True)
+    monkeypatch.setattr(computer, "focus_front_app", lambda: target[0])
+    monkeypatch.setattr(computer, "front_state", lambda: ("Example document", False))
+    monkeypatch.setattr(computer, "glide", lambda x, y, hwnd, stop: events.append(("move", hwnd, x, y)) or True)
+    monkeypatch.setattr(computer, "click", lambda x, y, *_: events.append(("click", x, y)))
+    monkeypatch.setattr(computer, "type_text", lambda text, **kw: events.append(("type", text)) or len(text))
+
+    def ask(url, token, model, messages, **kw):
+        scope = kw["host"]
+        result = scope.run("screen_map", {"region": [0, 0, 800, 600]})
+        assert "10,20,310x240" in result and scope.take_image()
+        assert scope.run("mouse_click", {"x": 60, "y": 80}).startswith("clicked")
+        assert scope.run("type_text", {"text": "hello"}).startswith("typed")
+        return ai_assist.AiReply("Done", model=model)
+
+    monkeypatch.setattr(ai_chat, "ask", ask)
+    bar._cursor_btn.click()
+    until(lambda: chat._job is None)
+    assert events == ["computer", ("move", 42, 60, 80), ("click", 60, 80), "computer", ("type", "hello")]
+    assert chat._history[-1]["content"] == "Done"
+    assert not bar.listening and not chat._cursor_active and bar._actions.isHidden()

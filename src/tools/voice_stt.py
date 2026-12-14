@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -268,7 +269,8 @@ def _extract_gemini_text(data: Any) -> str:
     return " ".join(p.strip() for p in out if p and p.strip()).strip()
 
 
-def _transcribe_gemini(base_url: str, key: str, wav_bytes: bytes, active_model: str = "") -> str:
+def _transcribe_gemini(base_url: str, key: str, wav_bytes: bytes, active_model: str = "",
+                       *, cancel: threading.Event | None = None) -> str:
     b64 = base64.b64encode(wav_bytes).decode("ascii")
     candidates: list[str] = []
     if cached := _WORKING_GEMINI_STT.get(base_url):
@@ -303,7 +305,7 @@ def _transcribe_gemini(base_url: str, key: str, wav_bytes: bytes, active_model: 
                 "generation_config": {"temperature": 0.0, "max_output_tokens": 256},
             }
         try:
-            data = _request(base_url, key, "/interactions", body, STT_TIMEOUT_S)
+            data = _request(base_url, key, "/interactions", body, STT_TIMEOUT_S, cancel=cancel)
             _WORKING_GEMINI_STT[base_url] = model
             text = clean_transcript(_extract_gemini_text(data))
             logger.info("voice STT %s: %.2fs (%d chars)", model, time.monotonic() - t0, len(text))
@@ -402,12 +404,12 @@ def stt_status_label(active_base_url: str = "", active_model: str = "") -> str:
 
 
 def transcribe_wav(wav_bytes: bytes, active_base_url: str = "", active_model: str = "",
-                   *, backend: tuple[str, str, str, str] | None = None) -> str:
+                   *, backend: tuple[str, str, str, str] | None = None, cancel: threading.Event | None = None) -> str:
     """Use the listening session provider, or resolve one for a standalone clip."""
     backend = backend or resolve_stt_backend(active_base_url, active_model)
     if backend is None:
         raise ValueError("no voice key")
     kind, url, key, model = backend
     if kind == "gemini":
-        return _transcribe_gemini(url, key, wav_bytes, model)
+        return _transcribe_gemini(url, key, wav_bytes, model, cancel=cancel)
     return _transcribe_whisper(url, key, model, wav_bytes)

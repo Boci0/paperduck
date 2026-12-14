@@ -292,7 +292,7 @@ def test_gemini_stt_caches_working_model(monkeypatch: pytest.MonkeyPatch) -> Non
     voice_stt._WORKING_GEMINI_STT.pop(url, None)
     tried: list[str] = []
 
-    def fake_request(_u, _k, _path, body, _timeout):
+    def fake_request(_u, _k, _path, body, _timeout, *, cancel):
         m = body["model"]
         tried.append(m)
         if m == voice_stt.GEMINI_TRANSCRIBE_MODEL:
@@ -418,6 +418,7 @@ def test_voice_discards_stale_capture_and_queued_qt_events(qapp, monkeypatch):
 
     monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
     monkeypatch.setattr(voice_bar, "resolve_stt_backend", lambda *a: ("gemini", "", "fake", ""))
+    monkeypatch.setattr(VoiceBar, "_inventory", lambda self: {w: (w, {w: w}) for w in ("Other", "You")})
     monkeypatch.setattr(voice_capture.VoiceCapture, "start", lambda *a, **kw: None)
     chat = AiChat(ai_assist.AiAssistPlugin())
     bar = chat._voice_bar
@@ -508,6 +509,7 @@ def simulated_voice(qapp, monkeypatch):
 
     monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
     monkeypatch.setattr(voice_bar, "resolve_stt_backend", lambda *a: ("gemini", "test-url", "fake", ""))
+    monkeypatch.setattr(VoiceBar, "_inventory", lambda self: {w: (w, {w: w}) for w in ("Other", "You")})
     monkeypatch.setattr(voice_capture.VoiceCapture, "start", lambda *a, **kw: None)
     bar = VoiceBar(get_provider=lambda: ("", ""), is_chat_busy=lambda: False)
     try:
@@ -522,7 +524,7 @@ def test_live_fallback_preserves_unanswered_only_and_ignores_late_results(simula
     assert bar.start_listening()
     live, capture = bar._live_stt, bar._capture
     queued = []
-    bar._batch = lambda who, clip: queued.append((who, clip))
+    bar._batch = lambda turn: queued.append((turn.speaker, turn.wav))
     capture._on_utterance("Other", b"answered", 1)
     capture._on_utterance("You", b"pending", 1)
     live._on_final("Other", "The first phrase.")
@@ -541,24 +543,23 @@ def test_live_early_caption_and_timeout(simulated_voice):
     bar = simulated_voice
     bar.start_listening()
     queued = []
-    bar._batch = lambda who, clip: queued.append((who, clip))
+    bar._batch = lambda turn: queued.append((turn.speaker, turn.wav))
     bar._live_stt._on_final("You", "Already transcribed.")
     bar._capture._on_utterance("You", b"early", 1)
     assert not bar._waiting
     bar._capture._on_utterance("Other", b"missing", 1)
     bar._check_timeout()
     assert not queued
-    who, wav, at = bar._waiting[0]
-    bar._waiting[0] = (who, wav, at - 13)
+    bar._waiting[0].ended -= 13
     bar._check_timeout()
     assert queued == [("Other", b"missing")]
-    assert not bar._waiting
+    assert len(bar._waiting) == 1  # retained until the clip worker responds
 
 
 def test_fallback_worker_uses_original_provider(simulated_voice, monkeypatch, qapp):
     import time
 
-    def fake_transcribe(url, key, wav, model):
+    def fake_transcribe(url, key, wav, model, *, cancel):
         assert (url, key, wav) == ("test-url", "fake", b"speech")
         return "Captured speech."
 
@@ -598,7 +599,7 @@ def test_device_failure_retains_remaining_source(simulated_voice):
     capture = bar._capture
     capture._on_error("Other: disconnected")
     assert bar.listening and "Other off" in bar._meter.text()
-    capture._on_error("You: disconnected")
+    bar._capture._on_error("You: disconnected")
     assert not bar.listening and bar._devices.isEnabled()
     assert "disconnected" in bar._status.text()
 

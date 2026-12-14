@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import logging
+import ctypes
+import html
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable
+from ctypes import wintypes
+from dataclasses import dataclass
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QAbstractNativeEventFilter, QCoreApplication, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +22,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -49,11 +54,42 @@ from src.ui.theme import (
     ui_font,
 )
 
-logger = logging.getLogger(__name__)
-
 MAX_TRANSCRIPT_ENTRIES = 30
 MAX_STT_QUEUE = 6
 LIVE_TIMEOUT_S = 12.0
+RETRY_SECONDS = (5, 15, 45)
+
+
+@dataclass
+class _Turn:
+    speaker: str
+    wav: bytes
+    ended: float
+    text: str | None = None
+    latency: float | None = None
+
+
+class _PowerEvents(QAbstractNativeEventFilter):
+    def __init__(self, pause: Callable[[], None]) -> None:
+        super().__init__()
+        self.pause = pause
+
+    def nativeEventFilter(self, event_type, message):
+        if event_type == b"windows_generic_MSG":
+            msg = wintypes.MSG.from_address(int(message))
+            # WM_POWERBROADCAST: suspend, critical resume, user resume, automatic resume.
+            if msg.message == 0x218 and msg.wParam in (4, 6, 7, 18):
+                self.pause()
+        return False, 0
+
+
+# Direct requests from meeting audio. Mic prompts can be free-form.
+_ACTION = re.compile(
+    r"^(?:(?:please|now|okay|so|then|just|can you|could you|would you|let['’]s|boleh|tolong|sila)[, ]+)*"
+    r"(?:click|select|type|enter|fill|replace|rename|change|edit|fix|add|insert|write|implement|"
+    r"refactor|update|format|move|drag|open|scroll|highlight|remove|delete|copy|paste|"
+    r"klik|pilih|taip|isi|ubah|tukar|betulkan|tambah|tulis|buka|padam)\b", re.I,
+)
 
 
 class VoiceBar(QWidget):
@@ -61,6 +97,8 @@ class VoiceBar(QWidget):
 
     ask_requested = pyqtSignal(str, str)  # (short bubble label, full linked prompt)
     edit_requested = pyqtSignal(str)
+    prompt_requested = pyqtSignal(str)
+    cursor_requested = pyqtSignal(str)
     new_question = pyqtSignal()
     settings_requested = pyqtSignal()
     resized = pyqtSignal()
@@ -79,6 +117,9 @@ class VoiceBar(QWidget):
         self._get_provider = get_provider
         self._is_chat_busy = is_chat_busy
         self._entries: list[TranscriptEntry] = []
+        self._offer = ""
+        self._offer_speaker = ""
+        self._cursor_running = False
         self._last_final: dict[str, tuple[str, float]] = {}
         self._answered_turn_id: int = 0
         self._turn_updates: int = 0
@@ -88,6 +129,17 @@ class VoiceBar(QWidget):
         self._capture: VoiceCapture | None = None
         self._session: threading.Event | None = None
         self._device_ids = {"Other": "", "You": ""}
+        self._power = _PowerEvents(self.power_pause)
+        self._media = None
+        self._active_ids: dict[str, str] = {}
+        self._pinned_mic: str | None = None
+        self._device_labels: dict[str, str] = {}
+        self._mode = "Idle"
+        self._reason = ""
+        self._stt_seconds: float | None = None
+        self._visible_seconds: float | None = None
+        self._complete_seconds: float | None = None
+        self._served = ""
         self._levels: dict[str, int] = {}
         self._failed_sources: set[str] = set()
         self._checking = False
@@ -97,11 +149,18 @@ class VoiceBar(QWidget):
         self._watchdog = QTimer(self)
         self._watchdog.setInterval(500)
         self._watchdog.timeout.connect(self._check_timeout)
-        self._waiting: list[tuple[str, bytes, float]] = []
+        self._waiting: list[_Turn] = []
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.timeout.connect(self._retry_live)
+        self._attempt = 0
+        self._make_live: Callable[[], GeminiLiveTranscriber] | None = None
+        self._route_lock = threading.Lock()
+        self._speaking: set[str] = set()
+        self._queued_clips = 0
         self._early_final: set[str] = set()
-        self._batch: Callable[[str, bytes], None] | None = None
+        self._batch: Callable[[_Turn], None] | None = None
         self._clip_fallback = False
-        self._live_enabled = threading.Event()
         self._event.connect(self._receive)
 
         self._build_ui()
@@ -243,7 +302,53 @@ class VoiceBar(QWidget):
         self._status.setFont(ui_font(8.0))
         self._status.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
         self._status.setTextFormat(Qt.TextFormat.PlainText)
-        root.addWidget(self._status)
+        self._status.setFixedHeight(self._status.fontMetrics().lineSpacing() * 2 + 4)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self._status, 1)
+        self._details = QPushButton("Stats", self)
+        self._details.setAccessibleName("Audio diagnostics")
+        self._details.setToolTip("Local audio diagnostics and last timings")
+        self._details.setStyleSheet(btn_css)
+        self._details.setCheckable(True)
+        self._details.toggled.connect(self._toggle_details)
+        status_row.addWidget(self._details)
+        root.addLayout(status_row)
+        self._stats = QLabel(self)
+        self._stats.setTextFormat(Qt.TextFormat.PlainText)
+        self._stats.setFont(ui_font(8))
+        self._stats.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
+        self._stats.setMinimumWidth(0)
+        self._stats.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._stats.setToolTip("Last caption from speech end. Visible and Done from answer request.")
+        self._stats.setFixedHeight(self._stats.fontMetrics().lineSpacing() * 6 + 6)
+        self._stats.hide()
+        root.addWidget(self._stats)
+
+        self._actions = QWidget(self)
+        actions = QHBoxLayout(self._actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(4)
+        self._heard = QLabel(self._actions)
+        self._heard.setTextFormat(Qt.TextFormat.PlainText)
+        self._heard.setStyleSheet(f"color: {TEXT_HEX}; background: transparent;")
+        self._heard.setFont(ui_font(8.5))
+        self._heard.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        actions.addWidget(self._heard, 1)
+        self._prompt_btn = QPushButton("Draft", self._actions)
+        self._cursor_btn = QPushButton("Use cursor", self._actions)
+        self._dismiss_btn = QPushButton("×", self._actions)
+        self._dismiss_btn.setAccessibleName("Dismiss spoken request")
+        self._prompt_btn.setToolTip("Put this request in the chat box for review")
+        self._cursor_btn.setToolTip("Review this request and choose whether to control the current window")
+        for button in (self._prompt_btn, self._cursor_btn, self._dismiss_btn):
+            button.setStyleSheet(btn_css)
+            actions.addWidget(button)
+        self._prompt_btn.clicked.connect(lambda: self.prompt_requested.emit(self._offer))
+        self._cursor_btn.clicked.connect(lambda: self.cursor_requested.emit(self._offer))
+        self._dismiss_btn.clicked.connect(self.dismiss_offer)
+        self._cursor_btn.setStyleSheet(self._btn_live_css)
+        self._actions.hide()
+        root.addWidget(self._actions)
 
         self._transcript = QPlainTextEdit(self)
         self._transcript.setReadOnly(True)
@@ -279,6 +384,139 @@ class VoiceBar(QWidget):
         self._status.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
         self._status.setText(stt_status_label(url, model))
 
+    def _toggle_details(self, show: bool) -> None:
+        self._stats.setVisible(show)
+        self._render_stats()
+        self.resized.emit()
+
+    def answer_stats(self, model: str = "", *, visible: float | None = None,
+                     complete: float | None = None) -> None:
+        # Only a model identifier and numeric durations enter this view.
+        safe_id = re.fullmatch(r"[a-zA-Z0-9._:/-]{1,96}", model)
+        self._served = model if safe_id and not model.startswith(("AIza", "sk-", "ghp_")) else ""
+        self._visible_seconds = visible
+        self._complete_seconds = complete
+        self._render_stats()
+
+    def _render_stats(self) -> None:
+        if not self._details.isChecked():
+            return
+
+        def seconds(value):
+            return "-" if value is None else f"{value:.2f}s"
+
+        lines = []
+        for who in ("Other", "You"):
+            state = "unavailable" if who in self._failed_sources else (
+                f"{self._levels[who]}%" if who in self._levels else "off")
+            label = self._device_labels.get(who, "Default")
+            lines.append(f"{who} {state}  |  {label}")
+        lines.extend([
+            self._mode + (f"  |  {self._reason}" if self._reason else ""),
+            f"Answer  {self._served or '-'}",
+            f"Transcription  {seconds(self._stt_seconds)}",
+            f"Visible {seconds(self._visible_seconds)}   "
+            f"Done {seconds(self._complete_seconds)}",
+        ])
+        metrics = self._stats.fontMetrics()
+        width = max(1, self.width() - 6)
+        self._stats.setText("\n".join(metrics.elidedText(line, Qt.TextElideMode.ElideRight, width)
+                                        for line in lines))
+
+    def _render_offer(self) -> None:
+        if self._cursor_running:
+            self._heard.setText("Cursor active")
+        elif self._offer:
+            text = f"{self._offer_speaker}: {self._offer}"
+            self._heard.setText(self._heard.fontMetrics().elidedText(
+                text, Qt.TextElideMode.ElideRight, max(1, self._heard.width())))
+
+    def dismiss_offer(self) -> None:
+        self._offer = self._offer_speaker = ""
+        self._heard.clear()
+        self._heard.setToolTip("")
+        if not self._cursor_running and not self._actions.isHidden():
+            self._actions.hide()
+            self.resized.emit()
+
+    def cursor_running(self, active: bool) -> None:
+        self._cursor_running = active
+        self.dismiss_offer()
+        self._cursor_btn.setText("Stop cursor" if active else "Use cursor")
+        self._cursor_btn.setToolTip("Stop this action" if active else "Review and control the current window")
+        self._prompt_btn.setVisible(not active)
+        self._dismiss_btn.setVisible(not active)
+        self._actions.setVisible(active)
+        self._source.setEnabled(not active)
+        self._listen_btn.setEnabled(not active)
+        self._check.setEnabled(not active)
+        self._render_offer()
+        self.resized.emit()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._render_stats()
+        self._render_offer()
+
+    def _inventory(self):
+        from PyQt6.QtMultimedia import QMediaDevices
+
+        if self._media is None:
+            self._media = QMediaDevices(self)
+            self._media.audioOutputsChanged.connect(self._devices_changed)
+            self._media.audioInputsChanged.connect(self._devices_changed)
+        return {
+            who: (bytes(default.id()).decode(), {bytes(d.id()).decode(): d.description() for d in devices})
+            for who, default, devices in (
+                ("Other", self._media.defaultAudioOutput(), self._media.audioOutputs()),
+                ("You", self._media.defaultAudioInput(), self._media.audioInputs()),
+            )
+        }
+
+    def _selected(self) -> dict[str, str]:
+        inventory = self._inventory()
+        source = self._source.currentData()
+        result = {}
+        for who, kind in (("Other", "meeting"), ("You", "mic")):
+            if source not in ("both", kind):
+                continue
+            default, devices = inventory[who]
+            endpoint = self._device_ids[who]
+            if not endpoint and who == "You":
+                # Resolve once, even across Clear, Pause and automatic output changes.
+                if self._pinned_mic is None:
+                    self._pinned_mic = default if default in devices else ""
+                endpoint = self._pinned_mic
+            elif not endpoint:
+                endpoint = default
+            self._device_labels[who] = devices.get(endpoint, "Disconnected")
+            result[who] = endpoint if endpoint and endpoint in devices else ""
+        return result
+
+    def _devices_changed(self) -> None:
+        if not (self._listening or self._checking):
+            return
+        selected = self._selected()
+        # Never enable a previously missing microphone just because a device appeared.
+        if not self._active_ids.get("You") and selected.get("You"):
+            selected["You"] = ""
+        if selected == self._active_ids:
+            self._render_stats()
+            return
+        checking = self._checking
+        self.stop_listening()
+        if not any(selected.values()):
+            self._unavailable(selected)
+        elif checking:
+            self._set_status("Audio changed. Test again.")
+        else:
+            self.start_listening(selected=selected)
+
+    def power_pause(self) -> None:
+        if self._listening or self._checking:
+            self.stop_listening()
+            self._set_status("Audio paused for sleep. Check Devices, then listen again.")
+
     def _choose_devices(self) -> None:
         # Load QtMultimedia only when requested. Re-enumerate after hot-plug.
         from PyQt6.QtMultimedia import QMediaDevices
@@ -288,26 +526,34 @@ class VoiceBar(QWidget):
         for who, title, devices in (("Other", "Meeting output", QMediaDevices.audioOutputs()),
                                     ("You", "Microphone", QMediaDevices.audioInputs())):
             sub = menu.addMenu(title)
-            endpoints = [("", "Windows default")]
+            endpoints = [("", "Pin current Windows default" if who == "You" else "Follow Windows default")]
             endpoints.extend((bytes(d.id()).decode("utf-8"), d.description()) for d in devices)
             for endpoint, label in endpoints:
                 action = sub.addAction(label.replace("&", "&&"))
                 action.setCheckable(True)
-                action.setChecked(endpoint == self._device_ids[who])
+                pinned = self._pinned_mic if who == "You" else ""
+                action.setChecked(endpoint == (self._device_ids[who] or pinned))
                 choices[action] = (who, endpoint, label)
         chosen = menu.exec(self._devices.mapToGlobal(self._devices.rect().bottomLeft()))
         if chosen in choices:
             who, endpoint, label = choices[chosen]
             self._device_ids[who] = endpoint
+            self._failed_sources.discard(who)
+            self._device_labels[who] = label
+            if who == "You":
+                self._pinned_mic = None if endpoint else bytes(QMediaDevices.defaultAudioInput().id()).decode()
+            self._render_stats()
             self._set_status(f"{who}: {label}")
         menu.deleteLater()
 
-    def _start_capture(self, streaming: bool) -> None:
+    def _start_capture(self, streaming: bool, selected: dict[str, str]) -> None:
         assert self._capture is not None
-        src = str(self._source.currentData() or "both")
-        self._failed_sources.clear()
-        self._levels = {who: 0 for who in ("Other", "You")
-                        if src == "both" or who == ("Other" if src == "meeting" else "You")}
+        QCoreApplication.instance().installNativeEventFilter(self._power)
+        self._active_ids = selected
+        self._failed_sources = {who for who, endpoint in selected.items() if not endpoint}
+        self._levels = dict.fromkeys(selected, 0)
+        src = "both" if all(selected.values()) and len(selected) == 2 else (
+            "meeting" if selected.get("Other") else "mic")
         self._meter.setFixedWidth(self._meter.fontMetrics().horizontalAdvance("Other 100%   You 100%") + 4)
         self._meter.show()
         self._window.setVisible(not self._checking)
@@ -316,10 +562,11 @@ class VoiceBar(QWidget):
         self._check.setVisible(self._checking)
         self._devices.setEnabled(False)
         self._check.setEnabled(self._checking)
-        self._capture.start(src, streaming=streaming, output_id=self._device_ids["Other"],
-                            mic_id=self._device_ids["You"])
+        self._capture.start(src, streaming=streaming, output_id=selected.get("Other", ""),
+                            mic_id=selected.get("You", ""))
 
     def _render_levels(self) -> None:
+        self._render_stats()
         for speaker, gauge in self._gauges.items():
             gauge.setVisible(speaker in self._levels and speaker not in self._failed_sources)
             # Square root scaling keeps quiet speech visible. The text gives the raw percentage.
@@ -340,18 +587,26 @@ class VoiceBar(QWidget):
             return
         if self._listening:
             return
+        selected = self._selected()
+        if not any(selected.values()):
+            self._unavailable(selected)
+            return
+        self._reason = ""
+        self._mode = "Local test"
         self._checking = True
         self._session = stop = threading.Event()
         self._check.setText("End test")
         self._listen_btn.setEnabled(False)
-        self._set_status("Local test for 10 seconds. Speak or play meeting audio.")
+        self._set_status("Local levels only for 10 seconds.")
         self._capture = VoiceCapture(
             on_utterance=lambda *_: None,
             on_level=lambda who, rms: self._post(stop, "level", who, rms),
             on_error=lambda msg: self._post(stop, "device_error", "", msg),
         )
         self._check_timer.start(10000)
-        self._start_capture(False)
+        self._start_capture(False, selected)
+        if self._failed_sources:
+            self._set_status("Source unavailable. End test and check Devices.", error=True)
         self.resized.emit()
 
     def _post(self, stop: threading.Event, kind: str, speaker: str, value: object) -> None:
@@ -362,6 +617,7 @@ class VoiceBar(QWidget):
                 stop.set()
 
     def _on_source_changed(self) -> None:
+        self.dismiss_offer()
         if self._checking:
             self.stop_listening()
         elif self._listening:
@@ -383,7 +639,14 @@ class VoiceBar(QWidget):
         else:
             self.start_listening()
 
-    def start_listening(self) -> bool:
+    def _unavailable(self, selected: dict[str, str]) -> None:
+        self._failed_sources = set(selected)
+        self._render_stats()
+        self._set_status("Audio unavailable. Reconnect or choose Devices, then retry.", error=True)
+
+    def start_listening(self, *, selected: dict[str, str] | None = None) -> bool:
+        if self._cursor_running:
+            return False
         if self._checking:
             self.stop_listening()
         if self._listening:
@@ -393,58 +656,96 @@ class VoiceBar(QWidget):
         if backend is None:
             self._set_status("Save a Gemini, Groq or OpenAI key in Setup to transcribe voice.", error=True)
             return False
+        if selected is None:
+            selected = self._selected()
+            self._last_final.clear()
+        if not any(selected.values()):
+            self._unavailable(selected)
+            return False
+        self.dismiss_offer()
+        self._mode = "Gemini Live" if backend[0] == "gemini" else "Whisper clips"
+        self._reason = ""
         # Capture callbacks and queued Qt deliveries both belong to this Listen cycle.
         stop = threading.Event()
-        self._last_final.clear()
         self._session = stop
         self._listening = True
 
         def post(kind: str, speaker: str, value: object) -> None:
             self._post(stop, kind, speaker, value)
 
-        clips: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=MAX_STT_QUEUE)
+        clips: queue.Queue[_Turn] = queue.Queue(maxsize=MAX_STT_QUEUE)
         worker = threading.Thread(target=self._stt_worker, args=(stop, clips, backend, post),
                                   name="paperduck-stt", daemon=True)
 
-        def enqueue(speaker: str, wav: bytes) -> None:
+        def enqueue(turn: _Turn) -> None:
             if worker.ident is None:
                 worker.start()
-            try:
-                clips.put_nowait((speaker, wav))
-            except queue.Full:
-                post("error", "", "Transcription is behind. One clip was skipped.")
+            clips.put_nowait(turn)  # bounded by _waiting, including the in-flight request
 
-        self._batch = enqueue
-        self._live_enabled = enabled = threading.Event()
-        live = None
-        if backend[0] == "gemini":
-            enabled.set()
+        def make_live() -> GeminiLiveTranscriber:
+            # Tag queued signals with this exact connection, including across retries.
             live = GeminiLiveTranscriber(
                 backend[2],
-                on_interim=lambda who, text: post("interim", who, text),
-                on_final=lambda who, text: post("live_final", who, text),
-                on_error=lambda msg: post("fallback", "", msg),
+                on_interim=lambda who, text: post("interim", who, (live, text)),
+                on_final=lambda who, text: post("live_final", who, (live, text)),
+                on_error=lambda msg: post("fallback", "", (live, msg)),
             )
+            return live
+
+        def pcm(who: str, data: bytes) -> None:
+            with self._route_lock:
+                if stop.is_set():
+                    return
+                self._speaking.add(who)
+                live = self._live_stt
+            if live:
+                live.feed_pcm(who, data)
+
+        def clip(who: str, wav: bytes, duration: float) -> None:
+            with self._route_lock:
+                if stop.is_set():
+                    return
+                if self._queued_clips >= MAX_STT_QUEUE:
+                    return
+                self._queued_clips += 1
+            post("clip", who, _Turn(who, wav, time.monotonic()))
+
+        def end(who: str) -> None:
+            with self._route_lock:
+                if stop.is_set():
+                    return
+                self._speaking.discard(who)
+                live = self._live_stt
+            post("boundary", who, None)
+            if live:
+                live.end_turn(who)
+
+        self._batch = enqueue
+        self._attempt = 0
+        self._make_live = make_live if backend[0] == "gemini" else None
+        self._live_stt = live = make_live() if self._make_live else None
+        if live:
             self._watchdog.start()
-        self._live_stt = live
         self._capture = VoiceCapture(
-            on_utterance=lambda who, wav, dur: post("clip", who, wav),
+            on_utterance=clip,
             on_level=lambda who, rms: post("level", who, rms),
             on_error=lambda msg: post("device_error", "", msg),
-            on_pcm=lambda who, pcm: live.feed_pcm(who, pcm) if live and enabled.is_set() else None,
-            on_turn_end=lambda who: live.end_turn(who) if live and enabled.is_set() else None,
+            on_pcm=pcm, on_turn_end=end,
         )
-        self._start_capture(live is not None)
+        self._start_capture(live is not None, selected)
         self._listen_btn.setText("Pause" if not self._edit_btn.isHidden() else "Stop")
         self._listen_btn.setToolTip("Stop audio capture. The transcript remains available until you clear it.")
         self._listen_btn.setStyleSheet(self._btn_live_css)
         self._transcript.setVisible(self._toggle.isChecked())
         self._set_status("Listening (live)..." if live else "Listening...", error=False)
+        if self._failed_sources:
+            self._set_status("Source unavailable. Pause and check Devices.", error=True)
         self.listening_changed.emit(True)
         self.resized.emit()
         return True
 
     def stop_listening(self) -> None:
+        QCoreApplication.instance().removeNativeEventFilter(self._power)
         was = self._listening
         checking = self._checking
         self._listening = False
@@ -452,7 +753,14 @@ class VoiceBar(QWidget):
         self._check_timer.stop()
         self._watchdog.stop()
         self._clip_fallback = False
-        self._live_enabled.clear()
+        self._retry.stop()
+        self._make_live = None
+        with self._route_lock:
+            if self._session is not None:
+                self._session.set()
+                self._session = None
+            self._speaking.clear()
+            self._queued_clips = 0
         self._waiting.clear()
         self._early_final.clear()
         self._batch = None
@@ -462,8 +770,11 @@ class VoiceBar(QWidget):
         self._meter.clear()
         for gauge in self._gauges.values():
             gauge.hide()
+        self._mode = "Paused"
+        self._active_ids.clear()
         self._levels.clear()
         self._failed_sources.clear()
+        self._render_stats()
         self._check.setText("Test audio")
         self._devices.show()
         self._check.show()
@@ -471,9 +782,6 @@ class VoiceBar(QWidget):
         self._devices.setEnabled(True)
         self._listen_btn.setEnabled(True)
         self.cancel_pending()
-        if self._session is not None:
-            self._session.set()
-            self._session = None
         if self._capture is not None:
             self._capture.stop()
             self._capture = None
@@ -488,33 +796,70 @@ class VoiceBar(QWidget):
             self.resized.emit()
 
     def _close_live(self) -> None:
-        self._live_enabled.clear()
-        live, self._live_stt = self._live_stt, None
+        with self._route_lock:
+            live, self._live_stt = self._live_stt, None
         if live is not None:
             threading.Thread(target=live.close, name="paperduck-live-close", daemon=True).start()
 
     def _check_timeout(self) -> None:
-        if self._waiting and time.monotonic() - self._waiting[0][2] >= LIVE_TIMEOUT_S:
-            self._fallback("No final caption within 12 seconds.")
+        if self._waiting and time.monotonic() - self._waiting[0].ended >= LIVE_TIMEOUT_S:
+            self._fallback("Caption timeout")
 
     def _fallback(self, reason: str) -> None:
         if self._live_stt is None or self._batch is None:
             return
         self._watchdog.stop()
         self._close_live()
-        self._set_status("Live unavailable. Using Gemini audio clips.")
         self._clip_fallback = True
-        self._status.setToolTip(reason)
-        for who, wav, _ in self._waiting:
-            self._batch(who, wav)
-        self._waiting.clear()
+        self._mode = "Gemini clips"
+        self._reason = reason
+        self._render_stats()
+        if self._attempt < len(RETRY_SECONDS):
+            self._retry.start(RETRY_SECONDS[self._attempt] * 1000)
+            self._set_status("Live interrupted. Retrying between turns.")
+        else:
+            self._set_status("Pause and listen again to retry Live.")
+        for turn in self._waiting:
+            if turn.text is None:
+                self._batch(turn)
+
+    def _retry_live(self) -> None:
+        if not self._listening or not self._make_live or not self._clip_fallback:
+            return
+        with self._route_lock:
+            if self._waiting or self._speaking or self._queued_clips:
+                self._retry.start(500)
+                return
+            self._live_stt = self._make_live()
+        self._retry.stop()
         self._early_final.clear()
+        self._attempt += 1
+        self._clip_fallback = False
+        self._mode = "Live retry"
+        self._render_stats()
+        self._watchdog.start()
+        self._set_status("Trying Live on the next turn.")
+
+    def _finish_turn(self, turn: _Turn, text: str) -> None:
+        turn.text = text
+        turn.latency = max(0., time.monotonic() - turn.ended)
+        # Separate speaker sockets can finish out of order. Release only a ready prefix.
+        while self._waiting and self._waiting[0].text is not None:
+            ready = self._waiting.pop(0)
+            if ready.text:
+                self._stt_seconds = ready.latency
+                self._render_stats()
+                self.add_transcript(ready.speaker, ready.text)
 
     def clear_transcript(self) -> None:
         restart = self._listening
         if restart:
             self.stop_listening()
+        self.dismiss_offer()
         self._entries.clear()
+        self._stt_seconds = None
+        self._reason = ""
+        self.answer_stats()
         self._listen_btn.setText("Listen")
         self._last_final.clear()
         self._answered_turn_id = 0
@@ -553,6 +898,7 @@ class VoiceBar(QWidget):
         self.cancel_pending()
         self.ask_requested.emit(bubble, prompt)
         if latest_other is None:
+            self.dismiss_offer()
             self._entries.clear()
             self._transcript.clear()
             self._ask_btn.setEnabled(False)
@@ -586,71 +932,106 @@ class VoiceBar(QWidget):
         return self._emit_interview_ask(is_update=is_update, turn_id=turn_id)
 
     @staticmethod
-    def _stt_worker(stop: threading.Event, clips: queue.Queue[tuple[str, bytes]],
+    def _stt_worker(stop: threading.Event, clips: queue.Queue[_Turn],
                     backend: tuple[str, str, str, str], post: Callable[[str, str, object], None]) -> None:
         while not stop.is_set():
             try:
-                speaker, wav = clips.get(timeout=0.3)
+                turn = clips.get(timeout=0.3)
             except queue.Empty:
                 continue
             if stop.is_set():
                 return
-            post("status", speaker, f"Transcribing {speaker}...")
+            post("status", turn.speaker, f"Transcribing {turn.speaker}...")
             try:
-                text = transcribe_wav(wav, backend=backend)
-            except ValueError as exc:
-                post("error", speaker, f"Voice error ({exc})")
+                text = transcribe_wav(turn.wav, backend=backend, cancel=stop)
             except Exception:
-                logger.exception("STT failed")
-                post("error", speaker, "Transcription failed. Check your connection.")
-            else:
-                if text:
-                    post("final", speaker, text)
-                else:
-                    post("status", speaker, "Listening...")
+                post("error", turn.speaker, "Transcription failed. Check connection and Setup.")
+                text = ""
+            post("final", turn.speaker, (turn, text))
+            del turn
 
     def _receive(self, session: threading.Event, kind: str, speaker: str, value: object) -> None:
         if session is not self._session or session.is_set():
             return
+        if kind in ("fallback", "interim", "live_final"):
+            live, value = value
+            if live is not self._live_stt:
+                return
+        if kind == "clip":
+            with self._route_lock:
+                self._queued_clips -= 1
+        if speaker and (speaker not in self._levels or speaker in self._failed_sources) and kind != "final":
+            return
         if kind == "device_error":
             who = str(value).partition(":")[0]
-            self._failed_sources.update([who] if who in self._levels else self._levels)
-            self._render_levels()
-            if self._failed_sources.issuperset(self._levels):
-                self.stop_listening()
-            self._set_status(str(value), error=True)
+            failed = {who} if who in self._levels else set(self._levels)
+            selected = self._active_ids.copy()
+            for name in failed:
+                selected[name] = ""
+            # A WASAPI failure can precede the Qt topology notification.
+            if "Other" in failed and not self._device_ids["Other"]:
+                replacement = self._selected().get("Other")
+                if replacement and replacement != self._active_ids.get("Other"):
+                    selected["Other"] = replacement
+            checking = self._checking
+            self.stop_listening()
+            if not checking and any(selected.values()):
+                self.start_listening(selected=selected)
+            else:
+                self._failed_sources = {name for name, endpoint in selected.items() if not endpoint}
+                self._render_stats()
+                self._set_status("Audio disconnected. Check Devices and retry.", error=True)
         elif kind == "level" and isinstance(value, (float, int)):
             level = max(0, min(100, round(100 * value)))
             if self._levels.get(speaker) == level:
                 return
             self._levels[speaker] = level
             self._render_levels()
-        elif kind == "clip" and isinstance(value, bytes) and self._batch:
-            if self._live_stt is None:
-                self._batch(speaker, value)
-            elif speaker in self._early_final:
+        elif kind == "clip" and isinstance(value, _Turn) and self._batch:
+            if speaker in self._early_final:
                 self._early_final.remove(speaker)
+            elif len(self._waiting) >= MAX_STT_QUEUE:
+                self._set_status("Transcription is behind. One clip was skipped.", error=True)
             else:
-                self._waiting.append((speaker, value, time.monotonic()))
-                if len(self._waiting) >= MAX_STT_QUEUE:
-                    self._fallback("Live transcription fell behind.")
+                self._waiting.append(value)
+                if self._live_stt is None:
+                    self._batch(value)
+                elif len(self._waiting) >= MAX_STT_QUEUE:
+                    self._fallback("Queue full")
+        elif kind == "boundary":
+            # VAD may reject a short burst after Live already produced a final.
+            self._early_final.discard(speaker)
         elif kind == "fallback":
-            self._fallback(str(value))
+            reasons = {
+                "Live audio queue full.": "Queue full",
+                "Live transcription interrupted. Check model access and quota.": "Provider error",
+                "Live audio send failed.": "Send failed",
+            }
+            self._fallback(reasons.get(str(value), "Connection lost"))
         elif kind == "live_final":
-            if self._live_stt is None:
+            key = clean_transcript(str(value)).casefold().rstrip(".!?")
+            previous, at = self._last_final.get(speaker, ("", 0.0))
+            if key == previous and 0 <= time.time() - at <= 1.5:
                 return
-            for i, (who, _, _) in enumerate(self._waiting):
-                if who == speaker:
-                    self._waiting.pop(i)
+            self._attempt = 0
+            self._mode = "Gemini Live"
+            self._reason = ""
+            for turn in self._waiting:
+                if turn.speaker == speaker and turn.text is None:
+                    self._finish_turn(turn, str(value))
                     break
             else:
                 self._early_final.add(speaker)
-            self.add_transcript(speaker, str(value))
+                early = _Turn(speaker, b"", time.monotonic())
+                self._waiting.append(early)
+                self._finish_turn(early, str(value))
+                if len(self._waiting) >= MAX_STT_QUEUE:
+                    self._fallback("Queue full")
         elif kind == "final":
-            self.add_transcript(speaker, str(value))
+            turn, text = value
+            self._finish_turn(turn, text)
         elif kind == "interim":
-            if self._live_stt is not None:
-                self._on_interim_ui(speaker, str(value))
+            self._on_interim_ui(speaker, str(value))
         else:
             self._set_status(str(value), error=kind == "error")
 
@@ -690,7 +1071,7 @@ class VoiceBar(QWidget):
         if key == previous and 0 <= now - at <= 1.5:
             return False
         self._last_final[speaker] = (key, now)
-        entry, _merged = append_linked_entry(
+        entry, merged = append_linked_entry(
             self._entries,
             speaker,
             clean,
@@ -698,9 +1079,21 @@ class VoiceBar(QWidget):
             max_entries=MAX_TRANSCRIPT_ENTRIES,
             answered_turn_id=self._answered_turn_id,
         )
+        if not self._cursor_running:
+            continuing = merged and self._offer_speaker == speaker and bool(self._offer)
+            if speaker == "You" or _ACTION.match(clean) or continuing:
+                self._offer_speaker = speaker
+                self._offer = f"{self._offer} {clean}" if continuing else clean
+                self._heard.setToolTip("<qt>" + html.escape(self._offer) + "</qt>")
+                if self._actions.isHidden():
+                    self._actions.show()
+                    self.resized.emit()
+                self._render_offer()
+            elif self._offer_speaker == "Other":
+                self.dismiss_offer()
         if self._toggle.isChecked():
             self._render_transcript()
-        if len(self._entries) == 1 and not _merged and self._edit_btn.isHidden():
+        if len(self._entries) == 1 and not merged and self._edit_btn.isHidden():
             self._toggle.setChecked(True)
         self._ask_btn.setEnabled(True)
         self._clear_btn.setEnabled(True)
