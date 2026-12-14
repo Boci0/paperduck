@@ -349,3 +349,381 @@ def test_updater_prerelease_version_ordering() -> None:
     assert is_newer("v3.3.2", "3.3.2-beta.1")
     assert not is_newer("v3.3.2-beta.1", "3.3.2")
     assert not is_newer("v3.3.2-beta.1", "3.3.2-beta.1")
+
+
+def test_voice_queue_tracks_question_and_respects_auto_toggle(qapp, monkeypatch):
+    monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
+    busy = [True]
+    bar = VoiceBar(get_provider=lambda: ("", ""), is_chat_busy=lambda: busy[0])
+    prompts = []
+    bar.ask_requested.connect(lambda label, prompt: prompts.append(prompt))
+    try:
+        bar.add_transcript("Other", "How would you handle retries?", now=1)
+        bar.add_transcript("You", "Let me think.", now=2)
+        bar.add_transcript("Other", "Okay.", now=3)
+        busy[0] = False
+        assert bar.flush_pending()
+        assert prompts[0].endswith("How would you handle retries?")
+        assert not bar.flush_pending()
+        busy[0] = True
+        bar.add_transcript("Other", "How would you test this?", now=12)
+        bar._auto_chk.setChecked(False)
+        bar._auto_chk.setChecked(True)
+        busy[0] = False
+        assert not bar.flush_pending()
+        assert len(prompts) == 1
+    finally:
+        bar.deleteLater()
+
+
+def test_voice_manual_busy_keeps_mic_text(qapp, monkeypatch):
+    monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
+    busy = [True]
+    bar = VoiceBar(get_provider=lambda: ("", ""), is_chat_busy=lambda: busy[0])
+    prompts = []
+    bar.ask_requested.connect(lambda label, prompt: prompts.append(prompt))
+    try:
+        bar.add_transcript("You", "Explain recursion.")
+        bar.ask_now()
+        assert not prompts and bar.entries
+        busy[0] = False
+        bar.ask_now()
+        assert prompts == ["Explain recursion."]
+        assert not bar.entries
+    finally:
+        bar.deleteLater()
+
+
+def test_voice_short_followups_noise_and_replayed_finals(qapp, monkeypatch):
+    monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
+    bar = VoiceBar(get_provider=lambda: ("", ""), is_chat_busy=lambda: False)
+    try:
+        assert not bar.add_transcript("Other", "[BLANK_AUDIO]", now=0)
+        assert not bar.entries
+        assert not bar.add_transcript("Other", "Suppose we have a large array.", now=1)
+        assert bar.add_transcript("Other", "How would you sort it?", now=2)
+        assert not bar.add_transcript("Other", "how would you sort it.", now=2.2)
+        assert len(bar.entries) == 1
+        assert bar.add_transcript("Other", "Without recursion.", now=3)
+        assert not bar.add_transcript("Other", "Only constant space.", now=4)
+        assert bar.add_transcript("Other", "Why?", now=5)
+        assert not bar.add_transcript("You", "Why?", now=6)
+    finally:
+        bar.deleteLater()
+
+
+def test_voice_discards_stale_capture_and_queued_qt_events(qapp, monkeypatch):
+    import threading
+    from src.ui import voice_bar
+
+    monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
+    monkeypatch.setattr(voice_bar, "resolve_stt_backend", lambda *a: ("gemini", "", "fake", ""))
+    monkeypatch.setattr(voice_capture.VoiceCapture, "start", lambda *a, **kw: None)
+    chat = AiChat(ai_assist.AiAssistPlugin())
+    bar = chat._voice_bar
+    try:
+        assert bar.start_listening()
+        old = bar._live_stt
+        worker = threading.Thread(target=old._on_final, args=("You", "Queued caption"))
+        worker.start()
+        worker.join()
+        bar.stop_listening()
+        assert bar.start_listening()
+        old._on_final("You", "Returned after stop")
+        qapp.processEvents()
+        assert not bar.entries
+        current = bar._live_stt
+        current._on_final("You", "Current clip")
+        assert bar.entries[0].text == "Current clip"
+        bar.clear_transcript()
+        current._on_final("You", "Returned after clear")
+        assert bar.listening and not bar.entries
+        before_switch = bar._live_stt
+        bar._source.setCurrentIndex(2)
+        before_switch._on_final("Other", "Wrong source")
+        assert not bar.entries
+        bar.add_transcript("You", "Old chat")
+        chat.new_chat()
+        assert not bar.listening and not bar.entries
+    finally:
+        chat.stop_voice()
+        chat.deleteLater()
+
+
+@pytest.mark.parametrize("response", [None, {"error": {"code": 403}}, {"unexpected": True}])
+def test_live_setup_rejects_missing_ack_and_closes(monkeypatch, response):
+    from src.tools import voice_live_stt as live
+
+    class Socket:
+        closed = False
+        sends = []
+
+        def send_json(self, message):
+            self.sends.append(message)
+
+        def recv_json(self):
+            return response
+
+        def close(self):
+            self.closed = True
+
+    ws = Socket()
+    monkeypatch.setattr(live, "_TlsWebSocket", lambda *args, **kwargs: ws)
+    session = live._LiveSpeakerSession("Other", "fake", lambda *a: None, lambda *a: None)
+    try:
+        with pytest.raises((TimeoutError, ConnectionError)):
+            session._ensure_connected()
+        assert ws.closed and len(ws.sends) == 1
+        assert session._ws is None
+    finally:
+        session.close()
+
+
+def test_packetless_loopback_pause_preserves_last_word():
+    chunker = voice_capture.UtteranceChunker("Other", vad_threshold=0.01, silence_end_s=0.5)
+    speech = _sine_pcm_16k(440, 0.8)
+    chunker.feed(speech)
+    clip = chunker.flush_silence(0.6)
+    assert clip and clip[1].endswith(speech)
+    assert clip[2] == pytest.approx(0.8)
+
+
+def test_echo_suppression_removes_pcm_from_preroll_and_live_audio():
+    chunker = voice_capture.UtteranceChunker("You", vad_threshold=0.01, silence_end_s=0.5, pre_roll_s=0.2)
+    bleed = _sine_pcm_16k(440, 0.1)
+    speech = _sine_pcm_16k(880, 0.7)
+    frames = []
+    chunker.feed(bleed, suppressed=True, on_live_pcm=frames.append)
+    chunker.feed(speech, on_live_pcm=frames.append)
+    chunker.feed(bleed, suppressed=True, on_live_pcm=frames.append)
+    expected = bytes(len(bleed)) + speech + bytes(len(bleed))
+    assert b"".join(frames) == expected
+    clip = chunker.flush()
+    assert clip and clip[1].endswith(expected)
+
+
+@pytest.fixture
+def simulated_voice(qapp, monkeypatch):
+    from src.ui import voice_bar
+
+    monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
+    monkeypatch.setattr(voice_bar, "resolve_stt_backend", lambda *a: ("gemini", "test-url", "fake", ""))
+    monkeypatch.setattr(voice_capture.VoiceCapture, "start", lambda *a, **kw: None)
+    bar = VoiceBar(get_provider=lambda: ("", ""), is_chat_busy=lambda: False)
+    try:
+        yield bar
+    finally:
+        bar.stop_listening()
+        bar.deleteLater()
+
+
+def test_live_fallback_preserves_unanswered_only_and_ignores_late_results(simulated_voice):
+    bar = simulated_voice
+    assert bar.start_listening()
+    live, capture = bar._live_stt, bar._capture
+    queued = []
+    bar._batch = lambda who, clip: queued.append((who, clip))
+    capture._on_utterance("Other", b"answered", 1)
+    capture._on_utterance("You", b"pending", 1)
+    live._on_final("Other", "The first phrase.")
+    live._on_error("Connection lost")
+    assert queued == [("You", b"pending")]
+    assert bar.listening and bar._live_stt is None
+    live._on_final("You", "Stale reply")
+    live._on_error("Repeated error")
+    capture._on_utterance("Other", b"next", 1)
+    assert queued == [("You", b"pending"), ("Other", b"next")]
+    assert [e.text for e in bar.entries] == ["The first phrase."]
+    assert not bar._watchdog.isActive()
+
+
+def test_live_early_caption_and_timeout(simulated_voice):
+    bar = simulated_voice
+    bar.start_listening()
+    queued = []
+    bar._batch = lambda who, clip: queued.append((who, clip))
+    bar._live_stt._on_final("You", "Already transcribed.")
+    bar._capture._on_utterance("You", b"early", 1)
+    assert not bar._waiting
+    bar._capture._on_utterance("Other", b"missing", 1)
+    bar._check_timeout()
+    assert not queued
+    who, wav, at = bar._waiting[0]
+    bar._waiting[0] = (who, wav, at - 13)
+    bar._check_timeout()
+    assert queued == [("Other", b"missing")]
+    assert not bar._waiting
+
+
+def test_fallback_worker_uses_original_provider(simulated_voice, monkeypatch, qapp):
+    import time
+
+    def fake_transcribe(url, key, wav, model):
+        assert (url, key, wav) == ("test-url", "fake", b"speech")
+        return "Captured speech."
+
+    monkeypatch.setattr(voice_stt, "_transcribe_gemini", fake_transcribe)
+    bar = simulated_voice
+    bar.start_listening()
+    bar._live_stt._on_error("Network error")
+    bar._capture._on_utterance("You", b"speech", 1)
+    deadline = time.monotonic() + 2
+    while not bar.entries and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert [e.text for e in bar.entries] == ["Captured speech."]
+    assert "Gemini clips" in bar._status.text()
+
+
+def test_audio_test_is_local_and_stops_on_timeout(simulated_voice, monkeypatch):
+    from src.ui import voice_bar
+
+    bar = simulated_voice
+    monkeypatch.setattr(voice_bar, "resolve_stt_backend", lambda *a: pytest.fail("local test requested a provider"))
+    bar._test_audio()
+    assert bar._checking and not bar.listening and bar._batch is None
+    capture = bar._capture
+    capture._on_level("You", 0.12)
+    capture._on_utterance("You", b"ignored", 1)
+    assert "12%" in bar._meter.text() and not bar.entries
+    assert bar._check_timer.interval() == 10000
+    bar._check_timer.timeout.emit()
+    capture._on_level("Other", 0.4)
+    assert bar._capture is None and not bar._checking and not bar._meter.text()
+
+
+def test_device_failure_retains_remaining_source(simulated_voice):
+    bar = simulated_voice
+    bar.start_listening()
+    capture = bar._capture
+    capture._on_error("Other: disconnected")
+    assert bar.listening and "Other off" in bar._meter.text()
+    capture._on_error("You: disconnected")
+    assert not bar.listening and bar._devices.isEnabled()
+    assert "disconnected" in bar._status.text()
+
+
+def test_selected_endpoints_route_to_correct_capture_thread(monkeypatch):
+    calls = []
+    monkeypatch.setattr(voice_capture, "_run_wasapi_stream", lambda **kw: calls.append(kw))
+    capture = voice_capture.VoiceCapture(lambda *_: None)
+    capture.start(output_id="speakers", mic_id="headset")
+    capture.stop()
+    assert {c["speaker"]: c["device_id"] for c in calls} == {"Other": "speakers", "You": "headset"}
+
+
+def test_interview_edit_stages_review_and_routes_local_send(qapp, monkeypatch):
+    from src.ui import ai_chat
+
+    monkeypatch.setattr(voice_stt, "load_key", lambda url: "")
+    chat = AiChat(ai_assist.AiAssistPlugin())
+    bar = chat._voice_bar
+    jobs = []
+    monkeypatch.setattr(chat, "_ready", lambda: True)
+    monkeypatch.setattr(chat, "_start_job", lambda **kw: jobs.append(kw))
+    monkeypatch.setattr(ai_chat, "play_cue", lambda *_: None)
+    try:
+        chat.set_interview_mode(True)
+        bar.add_transcript("Other", "Can you rename the variable to count?")
+        assert jobs[0]["fast_voice"] and not jobs[0]["pointer_edit"]
+        chat._draft.setPlainText("existing draft")
+        bar._edit_btn.click()
+        assert chat._draft.toPlainText() == "existing draft"
+        chat._draft.clear()
+        bar._edit_btn.click()
+        assert "rename the variable" in chat._draft.toPlainText()
+        assert len(jobs) == 1
+        chat.send()
+        assert jobs[-1]["pointer_edit"] and not jobs[-1]["fast_voice"]
+        chat.send_prompt("Explain recursion")
+        assert not jobs[-1]["pointer_edit"]
+        chat.send_remote("Edit the title")
+        assert not jobs[-1]["pointer_edit"]
+        chat.set_interview_mode(False)
+        assert bar._edit_btn.isHidden()
+        chat.send_prompt("Edit the title")
+        assert not jobs[-1]["pointer_edit"]
+    finally:
+        chat.deleteLater()
+
+
+def test_interview_pointer_preference_is_per_turn_and_checks_focus(qapp, monkeypatch):
+    import threading
+    from PyQt6.QtWidgets import QWidget
+    from src.ui import ai_tool_host
+
+    window = QWidget()
+    host = ai_tool_host.AiToolHost(window)
+    monkeypatch.setattr(ai_tool_host.computer, "front_app", lambda: 123)
+    try:
+        host.prefer_pointer_edit()
+        assert {"screen_inspect", "computer_control"} <= host.tool_groups_loaded
+        guide = host.active_guidance()
+        assert "hwnd=123" in guide and "mouse_click" in guide and "Prefer ui_action" not in guide
+        monkeypatch.setattr(ai_tool_host.computer, "front_app", lambda: 456)
+        assert "target changed" in host._computer("type_text", {"text": "test"})
+        host.reset_answer(threading.Event())
+        assert "Prefer ui_action" in host.active_guidance()
+        monkeypatch.setattr(host, "_plan_mode", lambda: True)
+        host.prefer_pointer_edit()
+        assert "Interview edit preference" not in host.active_guidance()
+    finally:
+        window.deleteLater()
+
+
+def test_interview_pointer_actions_on_temporary_editor(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint, Qt, pyqtSignal
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QLineEdit, QWidget
+    from src.ui.ai_tool_host import AiToolHost, computer
+
+    class Editor(QLineEdit):
+        clicked = pyqtSignal(int, int)
+        typed = pyqtSignal(str)
+
+    editor = Editor("name")
+    editor.clicked.connect(lambda x, y: QTest.mouseClick(editor, Qt.MouseButton.LeftButton, pos=QPoint(x, y)))
+    editor.typed.connect(lambda text: QTest.keyClicks(editor, text))
+    editor.resize(240, 40)
+    editor.show()
+    editor.setCursorPosition(0)
+    window = QWidget()
+    window._ai_chat = None
+    host = AiToolHost(window)
+    current = [123]
+    monkeypatch.setattr(computer, "front_app", lambda: current[0])
+    monkeypatch.setattr(computer, "focus_front_app", lambda: current[0])
+    monkeypatch.setattr(computer, "foreground_window", lambda: current[0])
+    monkeypatch.setattr(computer, "front_state", lambda: ("editor", False))
+    monkeypatch.setattr(computer, "click", lambda x, y, *_: editor.clicked.emit(x, y))
+
+    def type_into_editor(text, *, stop, guard):
+        for i, char in enumerate(text):
+            if not guard(i):
+                return i
+            editor.typed.emit(char)
+        return len(text)
+
+    monkeypatch.setattr(computer, "type_text", type_into_editor)
+    host.prefer_pointer_edit()
+
+    def perform(name, args):
+        results = []
+        host._act(results.append, name, args)
+        for _ in range(100):
+            QTest.qWait(15)
+            if results:
+                return results[0]
+        pytest.fail("Action did not finish")
+
+    try:
+        assert perform("mouse_click", {"x": 180, "y": 20}).startswith("clicked")
+        assert perform("type_text", {"text": "Suffix"}).startswith("typed")
+        assert editor.text() == "nameSuffix"
+        current[0] = 456
+        assert "lost focus" in perform("type_text", {"text": "oops"})
+        assert editor.text() == "nameSuffix"
+    finally:
+        editor.close()
+        editor.deleteLater()
+        window.deleteLater()

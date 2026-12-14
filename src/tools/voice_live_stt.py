@@ -1,4 +1,4 @@
-"""Stdlib-only WebSocket client for Gemini Live Transcription (`gemini-3.5-transcribe-live`).
+"""Stdlib-only WebSocket client for Gemini Live Transcription (`gemini-transcribe-live-1`).
 
 Streams 16 kHz mono Int16 PCM directly while speech is active (zero bytes during silence)
 and receives real-time interim captions + sub-second finalized transcripts.
@@ -22,7 +22,7 @@ from src.tools.voice_stt import clean_transcript
 
 logger = logging.getLogger(__name__)
 
-LIVE_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live"
+LIVE_TRANSCRIBE_MODEL = "gemini-transcribe-live-1"
 _GEMINI_WS_HOST = "generativelanguage.googleapis.com"
 _GEMINI_WS_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 _CONNECT_TIMEOUT_S = 8.0
@@ -131,7 +131,7 @@ class _TlsWebSocket:
                 raise EOFError("WebSocket closed by server")
             if op in (0x1, 0x2):
                 return json.loads(payload.decode("utf-8", "replace"))
-        return None
+        raise EOFError("WebSocket closed")
 
     def close(self) -> None:
         with self._lock:
@@ -185,18 +185,29 @@ class _LiveSpeakerSession:
             _GEMINI_WS_PATH,
             headers={"x-goog-api-key": self._api_key},
         )
-        ws.send_json({
-            "setup": {
-                "model": f"models/{LIVE_TRANSCRIBE_MODEL}",
-                "generationConfig": {"responseModalities": ["TEXT"]},
-                "inputAudioTranscription": {"languageCodes": []},
-            }
-        })
-        # Wait briefly for setupComplete
-        for _ in range(5):
-            ack = ws.recv_json()
-            if ack is not None:
-                break
+        try:
+            ws.send_json({
+                "setup": {
+                    "model": f"models/{LIVE_TRANSCRIBE_MODEL}",
+                    "generationConfig": {"responseModalities": ["TEXT"]},
+                    "inputAudioTranscription": {"languageCodes": []},
+                }
+            })
+            for _ in range(5):
+                if self._stop.is_set():
+                    raise ConnectionError("stopped")
+                ack = ws.recv_json()
+                if ack is None:
+                    continue
+                if "error" in ack:
+                    raise ConnectionError("Live transcription rejected. Check model access and quota.")
+                if "setupComplete" in ack:
+                    break
+            else:
+                raise TimeoutError("Live transcription setup timed out.")
+        except Exception:
+            ws.close()
+            raise
         with self._lock:
             if self._stop.is_set():
                 ws.close()
@@ -214,6 +225,10 @@ class _LiveSpeakerSession:
                 msg = ws.recv_json()
                 if msg is None:
                     continue
+                if "error" in msg:
+                    if self._on_error and not self._stop.is_set():
+                        self._on_error("Live transcription interrupted. Check model access and quota.")
+                    break
                 sc = msg.get("serverContent")
                 if not isinstance(sc, dict):
                     continue
@@ -230,7 +245,10 @@ class _LiveSpeakerSession:
                     if txt:
                         self._on_final(self._speaker, txt)
         except (EOFError, OSError, json.JSONDecodeError):
-            pass
+            with self._lock:
+                current = self._ws is ws
+            if current and not self._stop.is_set() and self._on_error:
+                self._on_error("Live transcription disconnected.")
         finally:
             ws.close()
             with self._lock:
@@ -238,6 +256,9 @@ class _LiveSpeakerSession:
                     self._ws = None
 
     def _enqueue(self, item: bytes | str | None) -> None:
+        if self._out_q.full() and not self._stop.is_set() and self._on_error:
+            self._on_error("Live audio queue full.")
+            return
         while self._out_q.full():
             try:
                 self._out_q.get_nowait()
@@ -274,6 +295,8 @@ class _LiveSpeakerSession:
                         ws.send_json({"realtimeInput": {"audioStreamEnd": True}})
                     except Exception:
                         self._drop_ws()
+                        if not self._stop.is_set() and self._on_error:
+                            self._on_error("Live audio stream ended unexpectedly.")
             elif isinstance(item, bytes):
                 self._send_audio_chunk(item)
 
@@ -287,6 +310,8 @@ class _LiveSpeakerSession:
             }
         }
         for attempt in range(2):
+            if self._stop.is_set():
+                return
             try:
                 ws = self._ensure_connected()
                 ws.send_json(payload)
@@ -297,6 +322,7 @@ class _LiveSpeakerSession:
                     logger.warning("Live STT send failed (%s): %s", self._speaker, exc)
                     if self._on_error is not None and not self._stop.is_set():
                         self._on_error(str(exc))
+                    self._stop.wait(2.0)  # avoid reconnecting for every 100 ms packet during outages
 
     def end_turn(self) -> None:
         if self._stop.is_set():

@@ -748,7 +748,7 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
         progress: Callable[[str], None] | None = None, web: bool = True,
         steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None,
         screen_thinking: str = "", service_tier: str = "", stateful: bool = False,
-        previous_interaction_id: str = "", google_search: bool = True) -> AiReply:
+        previous_interaction_id: str = "", google_search: bool = True, voice_budget: int = 0) -> AiReply:
     """The reply with its model and token details. Raises ValueError with a short, key-free reason.
 
     Claude goes through its native Messages API with its own server-side search and fetch. Every other model
@@ -769,6 +769,7 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
             _check(cancel)
             report(text)
 
+        progress.cancel = cancel  # type: ignore[attr-defined]
         if (on_text := getattr(report, "on_text", None)) is not None:
             progress.on_text = on_text  # type: ignore[attr-defined]
     started = time.monotonic()
@@ -778,7 +779,8 @@ def ask(base_url: str, key: str, model: str, messages: list[dict[str, Any]], *,
     if is_gemini(base_url):
         return _log_usage(_post_gemini(base_url, key, model, messages, thinking, timeout, host, progress, web,
                                        steer, cancel, screen_thinking, service_tier=service_tier, stateful=stateful,
-                                       previous_interaction_id=previous_interaction_id, google_search=google_search),
+                                       previous_interaction_id=previous_interaction_id, google_search=google_search,
+                                       voice_budget=voice_budget),
                           model, thinking, started, host is not None)
     while True:
         tools = (web or host is not None) and (base_url, model) not in _NO_TOOLS
@@ -852,7 +854,12 @@ def _request(base_url: str, key: str, path: str, body: dict[str, Any] | None, ti
             timed_out = timed_out or isinstance(exc, _Timeout)
             delay = exc.wait if exc.wait is not None else delays[attempt] * random.uniform(1.0, 1.25)  # jitter
             logger.info("request %s: %s, retrying in %.0f s", path.split("?")[0], exc, delay)
-            time.sleep(delay)
+            cancel = getattr(progress, "cancel", None)
+            if isinstance(cancel, threading.Event):
+                if cancel.wait(delay):
+                    raise ValueError("stopped") from None
+            else:
+                time.sleep(delay)
         except ValueError as exc:
             if str(exc) != "stopped":  # the user's Stop, not a failure
                 logger.warning("request %s failed: %s", path.split("?")[0], exc)
@@ -1753,7 +1760,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                  progress: Callable[[str], None] | None = None, web: bool = True,
                  steer: Callable[[], list[str]] | None = None, cancel: threading.Event | None = None,
                  screen_thinking: str = "", *, service_tier: str = "", stateful: bool = False,
-                 previous_interaction_id: str = "", google_search: bool = True) -> AiReply:
+                 previous_interaction_id: str = "", google_search: bool = True, voice_budget: int = 0) -> AiReply:
     """One answer from Google's native Interactions API (/v1beta/interactions).
 
     Preserves thought signatures across multi-step tool loops, uses adaptive per-image media_resolution,
@@ -1794,6 +1801,9 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
             "max_output_tokens": MAX_THINKING_TOKENS if thinks else MAX_REPLY_TOKENS,
             **_gemini_thinking(level, model, summaries=host is not None or progress is not None),
         }
+        if voice_budget > 0 and host is None and not web:
+            gen_cfg["max_output_tokens"] = min(voice_budget, gen_cfg["max_output_tokens"])
+            gen_cfg["thinking_summaries"] = "none"
         if tools and answer_only:
             gen_cfg["tool_choice"] = "none"
         use_chain = bool(stateful and chain_id and pending_delta)

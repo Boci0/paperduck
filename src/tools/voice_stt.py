@@ -33,7 +33,7 @@ from src.tools.ai_assist import (
 
 logger = logging.getLogger(__name__)
 
-GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
+GEMINI_TRANSCRIBE_MODEL = "gemini-transcribe-1"
 GEMINI_FAST_ANSWER_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
@@ -46,17 +46,9 @@ UPDATE_LINK_WINDOW_S = 3.5  # merge quick follow-up clarifications onto an answe
 _WORKING_GEMINI_STT: dict[str, str] = {}
 
 _TRANSCRIBE_PROMPT = (
-    "Transcribe the spoken words verbatim with normal punctuation. "
+    "Transcribe verbatim with normal punctuation. Preserve English and Malay code-switching and identifiers. "
     "If there is only silence, noise, filler clicks, or music with no clear speech, return an empty string. "
     "Return only the transcription, no timestamps, no speaker labels, no commentary."
-)
-
-INTERVIEW_SYSTEM_PROMPT = (
-    "You are a fast, silent live-meeting and interview assistant. "
-    "Answer Other's latest question or prompt directly with crisp, scannable bullet points "
-    "(keep prose under ~120 words; include clean code + complexity only for coding questions). "
-    "Link your answer to all prior context from both Other and You in the transcript. "
-    "No greetings, no meta-commentary, do not repeat the question."
 )
 
 # Short acknowledgements, greetings, and logistics checks that should never auto-trigger an answer
@@ -64,10 +56,18 @@ _BACKCHANNEL_RE = re.compile(
     r"^(?:ok(?:ay)?|yeah|yep|yes|no|nope|nah|uh[- ]?huh|mm[- ]?hmm|hmm+|mhm|right|sure|got it|"
     r"i see|makes sense|cool|great|awesome|nice|thanks?|thank you|alright|all right|perfect|"
     r"good|sounds good|interesting|true|exactly|indeed|hello|hi|hey|bye|goodbye|"
+    r"baik(?:lah)?|okey|faham|betul|ya|terima kasih|boleh dengar(?: saya)?|boleh nampak skrin(?: saya)?|"
     r"welcome|of course|no problem|fair enough|understood|"
     r"is that okay|does that sound (?:good|okay|fair)|can you hear me|can you see my screen|"
     r"are you ready|how are you(?: doing)?(?: today)?|ready to (?:begin|start))[.!?\s]*$",
     re.I,
+)
+
+_MALAY_PROMPT = re.compile(
+    r"^(?:(?:jadi|okey|okay|baik|sekarang)[, ]+)?(?:apa(?:kah)?|kenapa|mengapa|bagaimana(?:kah)?|"
+    r"macam mana|bila(?:kah)?|mana(?:kah)?|siapa(?:kah)?|berapa(?:kah)?|adakah|"
+    r"boleh(?:kah)? (?:awak|anda|kamu|you|terangkan|jelaskan|explain|ceritakan|tunjukkan)|"
+    r"terangkan|jelaskan|ceritakan|huraikan|bandingkan|tuliskan|cuba (?:jelaskan|terangkan|explain))\b", re.I
 )
 
 # Explicit question / task / interview prompt cues even when STT omits '?'
@@ -75,7 +75,7 @@ _QUESTION_START_RE = re.compile(
     r"^(?:what|how|why|when|where|which|who|whom|whose|can you|could you|would you|will you|"
     r"do you|did you|have you|are you|is there|are there|tell me|explain|describe|walk me through|"
     r"compare|implement|write|design|solve|optimize|debug|give me|talk about|elaborate|"
-    r"share|let's say|suppose|imagine|assume|what if)\b",
+    r"share|what if)\b",
     re.I,
 )
 _QUESTION_PHRASE_RE = re.compile(
@@ -156,11 +156,15 @@ def should_auto_answer(speaker: str, text: str) -> bool:
     if speaker != "Other":
         return False
     cleaned = clean_transcript(text)
-    if not cleaned or len(cleaned) < 10:
+    if not cleaned:
         return False
     if _BACKCHANNEL_RE.match(cleaned):
         return False
     words = cleaned.split()
+    if _MALAY_PROMPT.match(cleaned) and len(words) >= 3:
+        return True
+    if re.fullmatch(r"(?:kenapa|mengapa|macam mana|why|how|why not|what else|what next|(?:time|space) complexity)[?]", cleaned, re.I):
+        return True
     if cleaned.endswith("?") and len(words) >= 3:
         return True
     if len(words) >= 4 and (_QUESTION_START_RE.search(cleaned) or _QUESTION_PHRASE_RE.search(cleaned)):
@@ -192,7 +196,8 @@ def classify_turn(
             return "answer"
         return "context"
     # Turn was already answered: update only if Other added a new question or substantial constraint (>= 7 words)
-    if should_auto_answer(speaker, chunk) or len(chunk.split()) >= 7:
+    constraint = re.match(r"^(?:and |but )?(?:(?:tanpa|guna|hanya|jangan|without|no|only|use|assume)\s+\w|in place\b|in O\()", chunk, re.I)
+    if should_auto_answer(speaker, chunk) or len(chunk.split()) >= 7 or constraint:
         return "update"
     return "context"
 
@@ -268,7 +273,7 @@ def _transcribe_gemini(base_url: str, key: str, wav_bytes: bytes, active_model: 
             body: dict[str, Any] = {
                 "model": model,
                 "input": [{"type": "audio", "data": b64, "mime_type": "audio/wav"}],
-                "generation_config": {"transcription_config": {"mode": "verbatim"}},
+                "generation_config": {"transcription_config": {"language_codes": []}},
             }
         else:
             body = {
@@ -371,16 +376,17 @@ def stt_status_label(active_base_url: str = "", active_model: str = "") -> str:
     """Short status string for the Voice bar naming the active STT backend (or what key is missing)."""
     backend = resolve_stt_backend(active_base_url, active_model)
     if backend is None:
-        return "Save a Gemini or OpenAI key in Setup for voice"
+        return "Save a Gemini, Groq or OpenAI key in Setup for voice"
     kind, url, _key, _model = backend
     if kind == "gemini":
         return "Voice: Gemini audio"
     return "Voice: Groq Whisper" if "groq.com" in url else "Voice: OpenAI Whisper"
 
 
-def transcribe_wav(wav_bytes: bytes, active_base_url: str = "", active_model: str = "") -> str:
-    """Transcribe a 16 kHz mono WAV clip using the best configured STT backend."""
-    backend = resolve_stt_backend(active_base_url, active_model)
+def transcribe_wav(wav_bytes: bytes, active_base_url: str = "", active_model: str = "",
+                   *, backend: tuple[str, str, str, str] | None = None) -> str:
+    """Use the listening session provider, or resolve one for a standalone clip."""
+    backend = backend or resolve_stt_backend(active_base_url, active_model)
     if backend is None:
         raise ValueError("no voice key")
     kind, url, key, model = backend

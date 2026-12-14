@@ -8,24 +8,26 @@ import threading
 import time
 from collections.abc import Callable
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from src.tools.voice_capture import DEFAULT_MIC_VAD, DEFAULT_SPEAKER_VAD, VoiceCapture
+from src.tools.voice_capture import VoiceCapture
 from src.tools.voice_live_stt import GeminiLiveTranscriber
 from src.tools.voice_stt import (
     TranscriptEntry,
     append_linked_entry,
     classify_turn,
+    clean_transcript,
     format_interview_prompt,
     latest_other_preview,
     resolve_stt_backend,
@@ -50,19 +52,20 @@ logger = logging.getLogger(__name__)
 
 MAX_TRANSCRIPT_ENTRIES = 30
 MAX_STT_QUEUE = 6
+LIVE_TIMEOUT_S = 12.0
 
 
 class VoiceBar(QWidget):
     """Compact silent voice bar: listens to meeting audio (Other) and/or mic (You), links turns, and asks AI fast."""
 
     ask_requested = pyqtSignal(str, str)  # (short bubble label, full linked prompt)
+    edit_requested = pyqtSignal(str)
+    new_question = pyqtSignal()
+    settings_requested = pyqtSignal()
     resized = pyqtSignal()
     listening_changed = pyqtSignal(bool)
 
-    _level_sig = pyqtSignal(str, float)
-    _interim_sig = pyqtSignal(str, str)
-    _transcript_sig = pyqtSignal(str, str)
-    _status_sig = pyqtSignal(str, bool)
+    _event = pyqtSignal(object, str, str, object)  # session, event, speaker, value
 
     def __init__(
         self,
@@ -75,26 +78,30 @@ class VoiceBar(QWidget):
         self._get_provider = get_provider
         self._is_chat_busy = is_chat_busy
         self._entries: list[TranscriptEntry] = []
+        self._last_final: tuple[str, str, float] | None = None
         self._answered_turn_id: int = 0
         self._turn_updates: int = 0
-        self._pending_auto: bool | None = None  # None: idle, False: new answer, True: linked update
+        self._pending_auto: tuple[int, bool] | None = None  # target turn, linked update
         self._listening = False
         self._live_stt: GeminiLiveTranscriber | None = None
-        self._stt_queue: queue.Queue[tuple[str, bytes] | None] = queue.Queue()
-        self._stt_thread: threading.Thread | None = None
-        self._stt_stop = threading.Event()
-        self._capture = VoiceCapture(
-            on_utterance=self._on_utterance_worker,
-            on_level=self._on_level_worker,
-            on_error=self._on_error_worker,
-            on_pcm=self._on_pcm_worker,
-            on_turn_end=self._on_turn_end_worker,
-        )
-
-        self._level_sig.connect(self._on_level_ui)
-        self._interim_sig.connect(self._on_interim_ui)
-        self._transcript_sig.connect(self._on_transcript_ui)
-        self._status_sig.connect(self._on_status_ui)
+        self._capture: VoiceCapture | None = None
+        self._session: threading.Event | None = None
+        self._device_ids = {"Other": "", "You": ""}
+        self._levels: dict[str, int] = {}
+        self._failed_sources: set[str] = set()
+        self._checking = False
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.timeout.connect(self.stop_listening)
+        self._watchdog = QTimer(self)
+        self._watchdog.setInterval(500)
+        self._watchdog.timeout.connect(self._check_timeout)
+        self._waiting: list[tuple[str, bytes, float]] = []
+        self._early_final: set[str] = set()
+        self._batch: Callable[[str, bytes], None] | None = None
+        self._clip_fallback = False
+        self._live_enabled = threading.Event()
+        self._event.connect(self._receive)
 
         self._build_ui()
         self.refresh_status()
@@ -106,19 +113,19 @@ class VoiceBar(QWidget):
 
         btn_css = (
             f"QPushButton {{ color: {TEXT_HEX}; background: transparent; border: 1px solid {rgba_css(OUTLINE_RGBA)};"
-            f" border-radius: 5px; padding: 2px 8px; font-family: \"{FONT_FAMILY}\"; font-size: 8.5pt; }}"
+            f" border-radius: 5px; padding: 3px 6px; font-family: \"{FONT_FAMILY}\"; font-size: 12px; }}"
             f" QPushButton:hover {{ background: {rgba_css(HOVER_RGBA)}; color: {ACCENT_HEX}; }}"
             f" QPushButton:disabled {{ color: {TEXT_DIM_HEX}; }}"
         )
         self._btn_idle_css = btn_css
         self._btn_live_css = (
             f"QPushButton {{ color: {ON_ACCENT_HEX}; background: {ACCENT_HEX}; border: 1px solid {ACCENT_HEX};"
-            f" border-radius: 5px; padding: 2px 8px; font-family: \"{FONT_FAMILY}\"; font-size: 8.5pt; font-weight: 600; }}"
+            f" border-radius: 5px; padding: 3px 6px; font-family: \"{FONT_FAMILY}\"; font-size: 12px; font-weight: 600; }}"
         )
         combo_css = (
             f"QComboBox {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX};"
             f" border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 5px; padding: 2px 6px;"
-            f" font-family: \"{FONT_FAMILY}\"; font-size: 8.5pt; }}"
+            f" font-family: \"{FONT_FAMILY}\"; font-size: 12px; }}"
             f" QComboBox QAbstractItemView {{ background: {rgba_css(GLASS_RAISED_RGBA)}; color: {TEXT_HEX}; }}"
         )
 
@@ -127,6 +134,7 @@ class VoiceBar(QWidget):
         top.setSpacing(4)
 
         self._listen_btn = QPushButton("Listen", self)
+        self._listen_btn.setToolTip("Listen sends selected audio to your transcription provider. Stop ends capture.")
         self._listen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._listen_btn.setStyleSheet(self._btn_idle_css)
         self._listen_btn.clicked.connect(self.toggle_listening)
@@ -139,16 +147,21 @@ class VoiceBar(QWidget):
         self._source.setStyleSheet(combo_css)
         self._source.setToolTip("Other = meeting speaker audio (WASAPI loopback); You = your microphone")
         self._source.currentIndexChanged.connect(self._on_source_changed)
-        top.addWidget(self._source)
+        top.addWidget(self._source, 1)
 
         self._auto_chk = QCheckBox("Auto", self)
         self._auto_chk.setChecked(True)
         self._auto_chk.setFont(ui_font(8.5))
         self._auto_chk.setStyleSheet(f"QCheckBox {{ color: {TEXT_HEX}; spacing: 4px; background: transparent; }}")
         self._auto_chk.setToolTip("Immediately answers when Other asks a question and links follow-up context (never triggers on You)")
+        self._auto_chk.toggled.connect(self._auto_changed)
         top.addWidget(self._auto_chk)
+        self._options = QPushButton("Interview", self)
+        self._options.setStyleSheet(btn_css)
+        self._options.setToolTip("Answer style, profile, mock interview and usage")
+        self._options.clicked.connect(lambda: self.settings_requested.emit())
+        top.addWidget(self._options)
 
-        top.addStretch(1)
 
         self._ask_btn = QPushButton("Ask", self)
         self._ask_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -156,18 +169,52 @@ class VoiceBar(QWidget):
         self._ask_btn.setEnabled(False)
         self._ask_btn.setToolTip("Send the linked transcript to AI Chat now")
         self._ask_btn.clicked.connect(self.ask_now)
-        top.addWidget(self._ask_btn)
 
         self._clear_btn = QPushButton("Clear", self)
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_btn.setStyleSheet(btn_css)
         self._clear_btn.setEnabled(False)
+        self._clear_btn.setToolTip("Clear the live transcript and queued question. Sent chat messages remain.")
         self._clear_btn.clicked.connect(self.clear_transcript)
-        top.addWidget(self._clear_btn)
 
         root.addLayout(top)
 
+        audio = QHBoxLayout()
+        audio.setContentsMargins(0, 0, 0, 0)
+        self._devices = QPushButton("Devices", self)
+        self._devices.setStyleSheet(btn_css)
+        self._devices.clicked.connect(self._choose_devices)
+        audio.addWidget(self._devices)
+        self._check = QPushButton("Test audio", self)
+        self._check.setStyleSheet(btn_css)
+        self._check.setToolTip("Check local audio levels for 10 seconds. No audio is sent or saved.")
+        self._check.clicked.connect(self._test_audio)
+        audio.addWidget(self._check)
+        self._meter = QLabel("", self)
+        self._meter.setToolTip("Current audio level as a percentage of full scale. Off means the device failed.")
+        self._meter.setFont(ui_font(8.0))
+        self._meter.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
+        audio.addWidget(self._meter, 1)
+        self._edit_btn = QPushButton("Edit", self)
+        self._edit_btn.setStyleSheet(btn_css)
+        self._edit_btn.setToolTip("Draft a mouse edit from the latest spoken request. Review it before sending.")
+        self._edit_btn.setEnabled(False)
+        self._edit_btn.hide()
+        self._edit_btn.clicked.connect(self._draft_edit)
+        audio.addWidget(self._edit_btn)
+        audio.addWidget(self._ask_btn)
+        audio.addWidget(self._clear_btn)
+        root.addLayout(audio)
+        self._meter.hide()
+        self._window = QCheckBox("Window", self)
+        self._window.setFont(ui_font(8))
+        self._window.setStyleSheet(f"QCheckBox {{ spacing: 3px; color: {TEXT_HEX}; background: transparent; }}")
+        self._window.setToolTip("Share the current app with your provider only for questions about visible content.")
+        self._window.hide()
+        audio.insertWidget(3, self._window)
+
         self._status = QLabel("", self)
+        self._status.setWordWrap(True)
         self._status.setFont(ui_font(8.0))
         self._status.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
         self._status.setTextFormat(Qt.TextFormat.PlainText)
@@ -194,16 +241,105 @@ class VoiceBar(QWidget):
         return list(self._entries)
 
     def refresh_status(self) -> None:
-        if self._listening:
+        if self._listening or self._checking:
             return
+        self._status.setToolTip("")
         url, model = self._get_provider()
         self._status.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: transparent;")
         self._status.setText(stt_status_label(url, model))
 
-    def _on_source_changed(self) -> None:
+    def _choose_devices(self) -> None:
+        # Load QtMultimedia only when requested. Re-enumerate after hot-plug.
+        from PyQt6.QtMultimedia import QMediaDevices
+
+        menu = QMenu(self)
+        choices = {}
+        for who, title, devices in (("Other", "Meeting output", QMediaDevices.audioOutputs()),
+                                    ("You", "Microphone", QMediaDevices.audioInputs())):
+            sub = menu.addMenu(title)
+            endpoints = [("", "Windows default")]
+            endpoints.extend((bytes(d.id()).decode("utf-8"), d.description()) for d in devices)
+            for endpoint, label in endpoints:
+                action = sub.addAction(label.replace("&", "&&"))
+                action.setCheckable(True)
+                action.setChecked(endpoint == self._device_ids[who])
+                choices[action] = (who, endpoint, label)
+        chosen = menu.exec(self._devices.mapToGlobal(self._devices.rect().bottomLeft()))
+        if chosen in choices:
+            who, endpoint, label = choices[chosen]
+            self._device_ids[who] = endpoint
+            self._set_status(f"{who}: {label}")
+        menu.deleteLater()
+
+    def _start_capture(self, streaming: bool) -> None:
+        assert self._capture is not None
+        src = str(self._source.currentData() or "both")
+        self._failed_sources.clear()
+        self._levels = {who: 0 for who in ("Other", "You")
+                        if src == "both" or who == ("Other" if src == "meeting" else "You")}
+        self._meter.show()
+        self._window.setVisible(not self._checking)
+        self._render_levels()
+        self._devices.hide()
+        self._check.setVisible(self._checking)
+        self._devices.setEnabled(False)
+        self._check.setEnabled(self._checking)
+        self._capture.start(src, streaming=streaming, output_id=self._device_ids["Other"],
+                            mic_id=self._device_ids["You"])
+
+    def _render_levels(self) -> None:
+        self._meter.setText("  ".join(
+            f"{who} {'off' if who in self._failed_sources else str(level) + '%'}"
+            for who, level in self._levels.items()
+        ))
+
+    def hideEvent(self, event) -> None:
+        if self._checking:
+            self.stop_listening()
+        super().hideEvent(event)
+
+    def _test_audio(self) -> None:
+        if self._checking:
+            self.stop_listening()
+            return
         if self._listening:
-            src = str(self._source.currentData() or "both")
-            self._capture.start(src, streaming=self._live_stt is not None)
+            return
+        self._checking = True
+        self._session = stop = threading.Event()
+        self._check.setText("End test")
+        self._listen_btn.setEnabled(False)
+        self._set_status("Local test for 10 seconds. Speak or play meeting audio.")
+        self._capture = VoiceCapture(
+            on_utterance=lambda *_: None,
+            on_level=lambda who, rms: self._post(stop, "level", who, rms),
+            on_error=lambda msg: self._post(stop, "device_error", "", msg),
+        )
+        self._check_timer.start(10000)
+        self._start_capture(False)
+        self.resized.emit()
+
+    def _post(self, stop: threading.Event, kind: str, speaker: str, value: object) -> None:
+        if not stop.is_set():
+            try:
+                self._event.emit(stop, kind, speaker, value)
+            except RuntimeError:
+                stop.set()
+
+    def _on_source_changed(self) -> None:
+        if self._checking:
+            self.stop_listening()
+        elif self._listening:
+            self.stop_listening()
+            self.start_listening()
+
+    def _auto_changed(self, enabled: bool) -> None:
+        if not enabled:
+            self.cancel_pending()
+
+    def cancel_pending(self) -> None:
+        if self._pending_auto is not None:
+            self._pending_auto = None
+            self._ask_btn.setText("Ask")
 
     def toggle_listening(self) -> None:
         if self._listening:
@@ -212,219 +348,277 @@ class VoiceBar(QWidget):
             self.start_listening()
 
     def start_listening(self) -> bool:
+        if self._checking:
+            self.stop_listening()
         if self._listening:
             return True
         url, model = self._get_provider()
         backend = resolve_stt_backend(url, model)
         if backend is None:
-            self._set_status("Save a Gemini or OpenAI key in Setup to transcribe voice.", error=True)
+            self._set_status("Save a Gemini, Groq or OpenAI key in Setup to transcribe voice.", error=True)
             return False
-        kind, _burl, key, _bmodel = backend
-        self._stt_stop.clear()
-        use_live = kind == "gemini"
-        if use_live:
-            self._live_stt = GeminiLiveTranscriber(
-                key,
-                on_interim=self._on_interim_worker,
-                on_final=self._on_final_worker,
-                on_error=self._on_error_worker,
-            )
-        else:
-            self._live_stt = None
-            self._stt_queue = queue.Queue()
-            self._stt_thread = threading.Thread(target=self._stt_worker, name="paperduck-stt", daemon=True)
-            self._stt_thread.start()
-        src = str(self._source.currentData() or "both")
-        self._capture.start(src, streaming=use_live)
+        # Capture callbacks and queued Qt deliveries both belong to this Listen cycle.
+        stop = threading.Event()
+        self._last_final = None
+        self._session = stop
         self._listening = True
+
+        def post(kind: str, speaker: str, value: object) -> None:
+            self._post(stop, kind, speaker, value)
+
+        clips: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=MAX_STT_QUEUE)
+        worker = threading.Thread(target=self._stt_worker, args=(stop, clips, backend, post),
+                                  name="paperduck-stt", daemon=True)
+
+        def enqueue(speaker: str, wav: bytes) -> None:
+            if worker.ident is None:
+                worker.start()
+            try:
+                clips.put_nowait((speaker, wav))
+            except queue.Full:
+                post("error", "", "Transcription is behind. One clip was skipped.")
+
+        self._batch = enqueue
+        self._live_enabled = enabled = threading.Event()
+        live = None
+        if backend[0] == "gemini":
+            enabled.set()
+            live = GeminiLiveTranscriber(
+                backend[2],
+                on_interim=lambda who, text: post("interim", who, text),
+                on_final=lambda who, text: post("live_final", who, text),
+                on_error=lambda msg: post("fallback", "", msg),
+            )
+            self._watchdog.start()
+        self._live_stt = live
+        self._capture = VoiceCapture(
+            on_utterance=lambda who, wav, dur: post("clip", who, wav),
+            on_level=lambda who, rms: post("level", who, rms),
+            on_error=lambda msg: post("device_error", "", msg),
+            on_pcm=lambda who, pcm: live.feed_pcm(who, pcm) if live and enabled.is_set() else None,
+            on_turn_end=lambda who: live.end_turn(who) if live and enabled.is_set() else None,
+        )
+        self._start_capture(live is not None)
         self._listen_btn.setText("Stop")
         self._listen_btn.setStyleSheet(self._btn_live_css)
         self._transcript.show()
-        self._set_status("Listening (live)..." if use_live else "Listening...", error=False)
+        self._set_status("Listening (live)..." if live else "Listening...", error=False)
         self.listening_changed.emit(True)
         self.resized.emit()
         return True
 
     def stop_listening(self) -> None:
         was = self._listening
+        checking = self._checking
         self._listening = False
-        self._pending_auto = None
-        self._capture.stop()
-        self._stt_stop.set()
-        if self._live_stt is not None:
-            self._live_stt.close()
-            self._live_stt = None
-        try:
-            self._stt_queue.put_nowait(None)
-        except queue.Full:
-            pass
-        if self._stt_thread is not None and self._stt_thread.is_alive():
-            self._stt_thread.join(timeout=1.0)
-        self._stt_thread = None
+        self._checking = False
+        self._check_timer.stop()
+        self._watchdog.stop()
+        self._clip_fallback = False
+        self._live_enabled.clear()
+        self._waiting.clear()
+        self._early_final.clear()
+        self._batch = None
+        self._window.setChecked(False)
+        self._window.hide()
+        self._meter.hide()
+        self._meter.clear()
+        self._levels.clear()
+        self._failed_sources.clear()
+        self._check.setText("Test audio")
+        self._devices.show()
+        self._check.show()
+        self._check.setEnabled(True)
+        self._devices.setEnabled(True)
+        self._listen_btn.setEnabled(True)
+        self.cancel_pending()
+        if self._session is not None:
+            self._session.set()
+            self._session = None
+        if self._capture is not None:
+            self._capture.stop()
+            self._capture = None
+        self._close_live()
         self._listen_btn.setText("Listen")
         self._listen_btn.setStyleSheet(self._btn_idle_css)
         self.refresh_status()
         if was:
             self.listening_changed.emit(False)
+        if was or checking:
             self.resized.emit()
 
+    def _close_live(self) -> None:
+        self._live_enabled.clear()
+        live, self._live_stt = self._live_stt, None
+        if live is not None:
+            threading.Thread(target=live.close, name="paperduck-live-close", daemon=True).start()
+
+    def _check_timeout(self) -> None:
+        if self._waiting and time.monotonic() - self._waiting[0][2] >= LIVE_TIMEOUT_S:
+            self._fallback("No final caption within 12 seconds.")
+
+    def _fallback(self, reason: str) -> None:
+        if self._live_stt is None or self._batch is None:
+            return
+        self._watchdog.stop()
+        self._close_live()
+        self._set_status("Live unavailable. Using Gemini audio clips.")
+        self._clip_fallback = True
+        self._status.setToolTip(reason)
+        for who, wav, _ in self._waiting:
+            self._batch(who, wav)
+        self._waiting.clear()
+        self._early_final.clear()
+
     def clear_transcript(self) -> None:
+        restart = self._listening
+        if restart:
+            self.stop_listening()
         self._entries.clear()
+        self._last_final = None
         self._answered_turn_id = 0
         self._turn_updates = 0
-        self._pending_auto = None
+        self.cancel_pending()
         self._transcript.clear()
         self._ask_btn.setEnabled(False)
         self._clear_btn.setEnabled(False)
-        if not self._listening:
+        self._edit_btn.setEnabled(False)
+        if restart:
+            self.start_listening()
+        else:
             self._transcript.hide()
             self.resized.emit()
 
-    def _emit_interview_ask(self, *, is_update: bool) -> bool:
-        if not self._entries:
+    def _emit_interview_ask(self, *, is_update: bool, turn_id: int | None = None) -> bool:
+        entries = self._entries
+        if turn_id is not None:
+            entries = [e for e in entries if e.turn_id <= turn_id]
+        if not entries:
             return False
-        has_other = any(e.speaker == "Other" for e in self._entries)
-        if has_other:
-            prompt = format_interview_prompt(self._entries, is_update=is_update)
-            bubble = latest_other_preview(self._entries)
-            latest_other = next((e for e in reversed(self._entries) if e.speaker == "Other"), None)
-            if latest_other is not None:
-                if latest_other.turn_id != self._answered_turn_id:
-                    self._answered_turn_id = latest_other.turn_id
-                    self._turn_updates = 0
-                elif is_update:
-                    self._turn_updates += 1
+        latest_other = next((e for e in reversed(entries) if e.speaker == "Other"), None)
+        if latest_other is not None:
+            prompt = format_interview_prompt(entries, is_update=is_update)
+            bubble = latest_other_preview(entries)
+            if latest_other.turn_id != self._answered_turn_id:
+                self._answered_turn_id = latest_other.turn_id
+                self._turn_updates = 0
+            elif is_update:
+                self._turn_updates += 1
         else:
             prompt = " ".join(e.text for e in self._entries).strip()
             bubble = prompt
         if not prompt:
             return False
-        self._pending_auto = None
+        self.cancel_pending()
         self.ask_requested.emit(bubble, prompt)
-        if not has_other:
-            self.clear_transcript()
+        if latest_other is None:
+            self._entries.clear()
+            self._transcript.clear()
+            self._ask_btn.setEnabled(False)
+            self._clear_btn.setEnabled(False)
+            self._edit_btn.setEnabled(False)
         return True
 
+    def show_edit_action(self, enabled: bool) -> None:
+        self._edit_btn.setVisible(enabled)
+
+    def _draft_edit(self) -> None:
+        if not self._entries:
+            return
+        latest = next((e for e in reversed(self._entries) if e.speaker == "Other"), self._entries[-1])
+        self.edit_requested.emit(latest.text)
+
     def ask_now(self) -> None:
+        if self._is_chat_busy():
+            self._set_status("Chat is busy. Try Ask again when the reply finishes.")
+            return
         self._emit_interview_ask(is_update=False)
 
     def flush_pending(self) -> bool:
         """Called when AI Chat becomes idle: sends any linked follow-up that arrived mid-answer."""
         if self._pending_auto is None or not self._auto_chk.isChecked() or self._is_chat_busy():
             return False
-        return self._emit_interview_ask(is_update=bool(self._pending_auto))
+        turn_id, is_update = self._pending_auto
+        self.cancel_pending()
+        return self._emit_interview_ask(is_update=is_update, turn_id=turn_id)
 
-    # ------------------------------------------------------------------ worker callbacks
-
-    def _on_pcm_worker(self, speaker: str, pcm_16k: bytes) -> None:
-        live = self._live_stt
-        if live is not None and not self._stt_stop.is_set():
-            live.feed_pcm(speaker, pcm_16k)
-
-    def _on_turn_end_worker(self, speaker: str) -> None:
-        live = self._live_stt
-        if live is not None and not self._stt_stop.is_set():
-            live.end_turn(speaker)
-
-    def _on_interim_worker(self, speaker: str, text: str) -> None:
-        if not self._stt_stop.is_set():
+    @staticmethod
+    def _stt_worker(stop: threading.Event, clips: queue.Queue[tuple[str, bytes]],
+                    backend: tuple[str, str, str, str], post: Callable[[str, str, object], None]) -> None:
+        while not stop.is_set():
             try:
-                self._interim_sig.emit(speaker, text)
-            except RuntimeError:
-                pass
-
-    def _on_final_worker(self, speaker: str, text: str) -> None:
-        if not self._stt_stop.is_set():
-            try:
-                self._transcript_sig.emit(speaker, text)
-            except RuntimeError:
-                pass
-
-    def _on_utterance_worker(self, speaker: str, wav_bytes: bytes, _dur: float) -> None:
-        if self._stt_stop.is_set():
-            return
-        while self._stt_queue.qsize() >= MAX_STT_QUEUE:
-            try:
-                self._stt_queue.get_nowait()
-            except queue.Empty:
-                break
-        self._stt_queue.put((speaker, wav_bytes))
-
-    def _on_level_worker(self, speaker: str, rms: float) -> None:
-        if not self._stt_stop.is_set():
-            try:
-                self._level_sig.emit(speaker, rms)
-            except RuntimeError:
-                pass
-
-    def _on_error_worker(self, err: str) -> None:
-        if not self._stt_stop.is_set():
-            try:
-                self._status_sig.emit(f"Audio error: {err}", True)
-            except RuntimeError:
-                pass
-
-    def _stt_worker(self) -> None:
-        while not self._stt_stop.is_set():
-            try:
-                item = self._stt_queue.get(timeout=0.3)
+                speaker, wav = clips.get(timeout=0.3)
             except queue.Empty:
                 continue
-            if item is None or self._stt_stop.is_set():
-                break
-            speaker, wav_bytes = item
+            if stop.is_set():
+                return
+            post("status", speaker, f"Transcribing {speaker}...")
             try:
-                self._status_sig.emit(f"Transcribing {speaker}...", False)
-            except RuntimeError:
-                break
-            url, model = self._get_provider()
-            try:
-                text = transcribe_wav(wav_bytes, url, model)
+                text = transcribe_wav(wav, backend=backend)
             except ValueError as exc:
-                try:
-                    self._status_sig.emit(f"Voice error ({exc})", True)
-                except RuntimeError:
-                    break
-                continue
-            except Exception as exc:
-                logger.warning("STT failed: %s", exc)
-                continue
-            if text and not self._stt_stop.is_set():
-                try:
-                    self._transcript_sig.emit(speaker, text)
-                except RuntimeError:
-                    break
-            elif not self._stt_stop.is_set():
-                try:
-                    self._status_sig.emit("Listening...", False)
-                except RuntimeError:
-                    break
+                post("error", speaker, f"Voice error ({exc})")
+            except Exception:
+                logger.exception("STT failed")
+                post("error", speaker, "Transcription failed. Check your connection.")
+            else:
+                if text:
+                    post("final", speaker, text)
+                else:
+                    post("status", speaker, "Listening...")
 
-    # ------------------------------------------------------------------ Qt thread handlers
+    def _receive(self, session: threading.Event, kind: str, speaker: str, value: object) -> None:
+        if session is not self._session or session.is_set():
+            return
+        if kind == "device_error":
+            who = str(value).partition(":")[0]
+            self._failed_sources.update([who] if who in self._levels else self._levels)
+            self._render_levels()
+            if self._failed_sources.issuperset(self._levels):
+                self.stop_listening()
+            self._set_status(str(value), error=True)
+        elif kind == "level" and isinstance(value, (float, int)):
+            self._levels[speaker] = min(100, round(100 * value))
+            self._render_levels()
+        elif kind == "clip" and isinstance(value, bytes) and self._batch:
+            if self._live_stt is None:
+                self._batch(speaker, value)
+            elif speaker in self._early_final:
+                self._early_final.remove(speaker)
+            else:
+                self._waiting.append((speaker, value, time.monotonic()))
+                if len(self._waiting) >= MAX_STT_QUEUE:
+                    self._fallback("Live transcription fell behind.")
+        elif kind == "fallback":
+            self._fallback(str(value))
+        elif kind == "live_final":
+            if self._live_stt is None:
+                return
+            for i, (who, _, _) in enumerate(self._waiting):
+                if who == speaker:
+                    self._waiting.pop(i)
+                    break
+            else:
+                self._early_final.add(speaker)
+            self.add_transcript(speaker, str(value))
+        elif kind == "final":
+            self.add_transcript(speaker, str(value))
+        elif kind == "interim":
+            if self._live_stt is not None:
+                self._on_interim_ui(speaker, str(value))
+        else:
+            self._set_status(str(value), error=kind == "error")
 
     def _set_status(self, text: str, *, error: bool = False) -> None:
         self._status.setStyleSheet(f"color: {DANGER_HEX if error else TEXT_DIM_HEX}; background: transparent;")
+        if self._clip_fallback:
+            text = f"Gemini clips | {text}"
         self._status.setText(text)
-
-    def _on_status_ui(self, text: str, error: bool) -> None:
-        if self._listening or error:
-            self._set_status(text, error=error)
 
     def _on_interim_ui(self, speaker: str, text: str) -> None:
         if not self._listening:
             return
         preview = text if len(text) <= 72 else "..." + text[-69:]
         self._set_status(f"{speaker}: {preview}", error=False)
-
-    def _on_level_ui(self, speaker: str, rms: float) -> None:
-        if not self._listening or self._live_stt is not None:
-            return  # live streaming mode shows real-time interim captions instead of generic level text
-        thresh = DEFAULT_SPEAKER_VAD if speaker == "Other" else DEFAULT_MIC_VAD
-        if rms >= thresh:
-            self._set_status(f"Listening ({speaker} speaking...)", error=False)
-
-    def _on_transcript_ui(self, speaker: str, text: str) -> None:
-        self.add_transcript(speaker, text)
 
     def _render_transcript(self) -> None:
         self._transcript.setPlainText("\n".join(f"{e.speaker}: {e.text}" for e in self._entries))
@@ -434,9 +628,17 @@ class VoiceBar(QWidget):
 
     def add_transcript(self, speaker: str, text: str, *, now: float | None = None) -> bool:
         """Append or link one transcribed chunk and trigger/queue auto-answer when Other asks a question."""
-        clean = " ".join((text or "").strip().split())
+        clean = clean_transcript(text)
         if not clean:
             return False
+        now = time.time() if now is None else now
+        # A reconnect can replay the last final caption with revised punctuation.
+        key = clean.casefold().rstrip(".!?")
+        if self._last_final:
+            who, previous, at = self._last_final
+            if who == speaker and key == previous and 0 <= now - at <= 1.5:
+                return False
+        self._last_final = (speaker, key, now)
         entry, _merged = append_linked_entry(
             self._entries,
             speaker,
@@ -451,6 +653,7 @@ class VoiceBar(QWidget):
             self.resized.emit()
         self._ask_btn.setEnabled(True)
         self._clear_btn.setEnabled(True)
+        self._edit_btn.setEnabled(True)
         if self._listening:
             self._set_status("Listening...", error=False)
         if not self._auto_chk.isChecked():
@@ -466,8 +669,11 @@ class VoiceBar(QWidget):
         if action == "update" and self._turn_updates >= 1:
             return False  # cap to at most 1 auto-update per turn to avoid cascading spend
         is_update = action == "update"
+        if not is_update and self._is_chat_busy():
+            self.new_question.emit()
         if self._is_chat_busy():
             # Queue the linked update/question so it fires the instant the current fast reply lands
-            self._pending_auto = is_update if self._pending_auto is None else (self._pending_auto and is_update)
+            self._pending_auto = (entry.turn_id, is_update)
+            self._ask_btn.setText("Queued")
             return False
         return self._emit_interview_ask(is_update=is_update)

@@ -269,6 +269,7 @@ class UtteranceChunker:
         self._speech_bytes = 0
         self._in_speech = False
         self._silence_s = 0.0
+        self._silent_bytes = 0
         self._voiced_s = 0.0
         self._peak_rms = 0.0
 
@@ -285,6 +286,7 @@ class UtteranceChunker:
         self._speech_bytes = 0
         self._in_speech = False
         self._silence_s = 0.0
+        self._silent_bytes = 0
         self._voiced_s = 0.0
         self._peak_rms = 0.0
 
@@ -294,8 +296,10 @@ class UtteranceChunker:
             return None
         pcm = b"".join(self._speech_chunks)
         # Trim excess trailing silence beyond 0.20s so we never bill API audio tokens for dead air
-        if self._silence_s > 0.20:
-            trim_bytes = int((self._silence_s - 0.20) * TARGET_RATE) * SAMPLE_WIDTH
+        # Loopback can stop delivering packets completely. Elapsed time without
+        # samples ends the turn but must never trim actual speech from the WAV.
+        if self._silent_bytes:
+            trim_bytes = self._silent_bytes - int(0.20 * TARGET_RATE) * SAMPLE_WIDTH
             if 0 < trim_bytes < len(pcm):
                 pcm = pcm[:-trim_bytes]
         dur = len(pcm) / (TARGET_RATE * SAMPLE_WIDTH)
@@ -322,6 +326,8 @@ class UtteranceChunker:
         if not pcm_i16:
             return None
         dur = len(pcm_i16) / (TARGET_RATE * SAMPLE_WIDTH)
+        if suppressed:
+            pcm_i16 = bytes(len(pcm_i16))  # keep timing without retaining speaker bleed
         rms = 0.0 if suppressed else pcm_rms(pcm_i16)
         thresh = self.effective_threshold
         voiced = rms >= thresh
@@ -356,11 +362,13 @@ class UtteranceChunker:
             on_live_pcm(pcm_i16)
         if voiced:
             self._silence_s = 0.0
+            self._silent_bytes = 0
             self._voiced_s += dur
             if rms > self._peak_rms:
                 self._peak_rms = rms
         else:
             self._silence_s += dur
+            self._silent_bytes += len(pcm_i16)
 
         total_s = self._speech_bytes / (TARGET_RATE * SAMPLE_WIDTH)
         if self._silence_s >= self.silence_end_s or total_s >= self.max_utterance_s:
@@ -432,6 +440,7 @@ def _run_wasapi_stream(
     on_level: Callable[[str, float], None] | None,
     on_error: Callable[[str], None] | None,
     echo: _EchoTracker | None,
+    device_id: str = "",
 ) -> None:
     if sys.platform != "win32":
         if on_error is not None:
@@ -473,12 +482,15 @@ def _run_wasapi_stream(
         if hr < 0 or not enum_ptr.value:
             raise OSError(f"MMDeviceEnumerator failed (0x{hr & 0xFFFFFFFF:08X})")
 
-        get_default = _vtable_fn(enum_ptr, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
-        flow = _E_RENDER if loopback else _E_CAPTURE
-        hr = get_default(enum_ptr, flow, _E_CONSOLE, ctypes.byref(dev_ptr))
+        if device_id:
+            get_device = _vtable_fn(enum_ptr, 5, ctypes.c_long, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))
+            hr = get_device(enum_ptr, device_id, ctypes.byref(dev_ptr))
+        else:
+            get_default = _vtable_fn(enum_ptr, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+            flow = _E_RENDER if loopback else _E_CAPTURE
+            hr = get_default(enum_ptr, flow, _E_CONSOLE, ctypes.byref(dev_ptr))
         if hr < 0 or not dev_ptr.value:
-            label = "speaker output" if loopback else "microphone"
-            raise OSError(f"No default {label} device found (0x{hr & 0xFFFFFFFF:08X})")
+            raise OSError(f"Device unavailable (0x{hr & 0xFFFFFFFF:08X}). Choose another device.")
 
         activate = _vtable_fn(
             dev_ptr, 3, ctypes.c_long,
@@ -538,21 +550,25 @@ def _run_wasapi_stream(
         last_level_at = 0.0
         last_pkt_at = time.monotonic()
 
+        def deliver(clip: tuple[str, bytes, float]) -> None:
+            # Keep one completed clip available until its live caption arrives.
+            if not stop.is_set():
+                on_utterance(*clip)
+                if on_turn_end is not None:
+                    on_turn_end(speaker)
+
         while not stop.is_set():
             pkt_frames = wintypes.UINT(0)
             hr = get_next_pkt(cap_ptr, ctypes.byref(pkt_frames))
             if hr < 0:
-                break
+                raise OSError(f"Device disconnected (0x{hr & 0xFFFFFFFF:08X}). Reconnect and retry.")
             if pkt_frames.value == 0:
                 now = time.monotonic()
                 elapsed = now - last_pkt_at
                 last_pkt_at = now
                 clip = chunker.flush_silence(elapsed)
                 if clip is not None:
-                    if on_turn_end is not None:
-                        on_turn_end(speaker)
-                    else:
-                        on_utterance(*clip)
+                    deliver(clip)
                 if on_level is not None and now - last_level_at >= 0.12:
                     last_level_at = now
                     on_level(speaker, 0.0)
@@ -567,7 +583,7 @@ def _run_wasapi_stream(
                     cap_ptr, ctypes.byref(data_ptr), ctypes.byref(n_frames), ctypes.byref(buf_flags), None, None
                 )
                 if hr < 0:
-                    break
+                    raise OSError(f"Audio read failed (0x{hr & 0xFFFFFFFF:08X}).")
                 try:
                     n = int(n_frames.value)
                     if n > 0:
@@ -592,25 +608,19 @@ def _run_wasapi_stream(
                         on_level(speaker, 0.0 if suppressed else rms)
                     clip = chunker.feed(pcm, suppressed=suppressed, on_live_pcm=live_cb)
                     if clip is not None:
-                        if on_turn_end is not None:
-                            on_turn_end(speaker)
-                        else:
-                            on_utterance(*clip)
+                        deliver(clip)
 
                 pkt_frames = wintypes.UINT(0)
                 if get_next_pkt(cap_ptr, ctypes.byref(pkt_frames)) < 0:
-                    break
+                    raise OSError("Audio device disconnected. Reconnect and retry.")
 
         tail = chunker.flush()
         if tail is not None:
-            if on_turn_end is not None:
-                on_turn_end(speaker)
-            else:
-                on_utterance(*tail)
+            deliver(tail)
     except Exception as exc:
         logger.warning("WASAPI capture (%s) stopped: %s", speaker, exc)
         if on_error is not None and not stop.is_set():
-            on_error(str(exc))
+            on_error(f"{speaker}: {exc}")
     finally:
         if started and client_ptr.value:
             try:
@@ -657,7 +667,8 @@ class VoiceCapture:
     def source(self) -> str:
         return self._source
 
-    def start(self, source: str = "both", *, streaming: bool = False) -> None:
+    def start(self, source: str = "both", *, streaming: bool = False,
+              output_id: str = "", mic_id: str = "") -> None:
         self.stop()
         src = source if source in self.SOURCES else "both"
         self._source = src
@@ -673,6 +684,7 @@ class VoiceCapture:
                 target=_run_wasapi_stream,
                 kwargs={
                     "loopback": loopback,
+                    "device_id": output_id if loopback else mic_id,
                     "speaker": speaker,
                     "stop": self._stop,
                     "on_utterance": self._on_utterance,
