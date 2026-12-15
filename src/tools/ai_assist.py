@@ -51,7 +51,7 @@ from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from src.engine.models import CompanionState, HudBar, HudData, ToolMenuItem
-from src.tools.ai_tools import (CHAIN_NOTE, SCREEN_TOOLS, MEMORY_HEADER, scratch_dir, LOCAL_DATA_TOOLS, RULES_HEADER,
+from src.tools.ai_tools import (CHAIN_NOTE, COMPUTER_TOOLS, SCREEN_TOOLS, MEMORY_HEADER, scratch_dir, LOCAL_DATA_TOOLS, RULES_HEADER,
                                 _INJECTION, memory_path, memory_prompt, rules_path, rules_prompt, load_skill,
                                 skills_dir, skills_prompt, skills_recall, tool_group_of)
 from src.tools.errands import ERRAND_MARK
@@ -1404,6 +1404,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
                     uses = [b for b in blocks if b.get("type") == "tool_use"]
                 ready = [None] * len(uses) if bad or cut else _run_calls(
                     [(b["name"], b.get("input")) for b in uses], host, _grow_seen(seen_buf, turns) if read_local else None, progress)
+                ui_blocked = False
                 for b, out in zip(uses, ready):
                     _check(cancel)
                     if cut:
@@ -1411,8 +1412,11 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
                     elif b.get("id") in bad:
                         out = (f"error: the arguments for {b['name']} were not valid JSON ({bad[b['id']]}); "
                                "send the call again with a JSON object")
+                    elif ui_blocked and b["name"] in _UI_WRITES:
+                        out = _UI_SKIPPED
                     elif out is None:
                         out = _run_tool(b["name"], b.get("input"), host, _grow_seen(seen_buf, turns) if read_local else None)
+                    ui_blocked = ui_blocked or _ui_failed(b["name"], out)
                     read_local = read_local or b["name"] in LOCAL_DATA_TOOLS or MCP_SEP in b["name"]
                     _note_outside(host, b["name"])
                     shot = _take_shot(host)
@@ -1950,6 +1954,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                               for c in calls]
                 ready = [None] * len(calls) if bad else _run_calls(
                     call_pairs, host, _grow_gemini_seen(seen_buf, history) if read_local else None, progress)
+                ui_blocked = False
                 for c, out in zip(calls, ready):
                     _check(cancel)
                     cid = str(c.get("id") or "")
@@ -1958,9 +1963,12 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                     if cid in bad:
                         out = (f"error: the arguments for {cname} were not valid JSON ({bad[cid]}); "
                                "send the call again with a JSON object")
+                    elif ui_blocked and cname in _UI_WRITES:
+                        out = _UI_SKIPPED
                     elif out is None:
                         out = (_run_tool(cname, cargs, host, _grow_gemini_seen(seen_buf, history) if read_local else None)
                                if host is not None else _run_web(cname, cargs))
+                    ui_blocked = ui_blocked or _ui_failed(cname, out)
                     read_local = read_local or cname in LOCAL_DATA_TOOLS or MCP_SEP in cname
                     _note_outside(host, cname)
                     shot = _take_shot(host)
@@ -2064,6 +2072,8 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
     paid = 0  # billable tokens (see _billable)
     last_prompt = 0
     used: list[tuple[str, str]] = []
+    last_map = ""
+    screen_pending = False
     shot_at: list[tuple[int, str]] = []  # (index in `messages`, shot role) of screenshot messages still sent
     cached, measured, cost, estimate = 0, 0, 0.0, 0.0
     fails: list[Any] = [0, 0, None, [], None, set(), []]
@@ -2076,14 +2086,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
     for round_ in range(MAX_TOOL_ROUNDS + 3):  # the extra round is only the wrap-up after a cut-off (WRAP_NOTE)
         _check(cancel)
         shots: list[str] = []
-        screen_active = bool(
-            screen_thinking
-            and not (is_deepseek(base_url) and thinking == "off")
-            and any(  # screen work: where a cheap level misclicks and gives up
-                c.get("function", {}).get("name") in SCREEN_TOOLS for m in messages[start:]
-                for c in m.get("tool_calls") or []
-            )
-        )
+        screen_active = screen_pending and screen_thinking and not (is_deepseek(base_url) and thinking == "off")
         level = screen_thinking if screen_active else thinking
         if screen_active and level != thinking:
             used_screen = level
@@ -2174,18 +2177,29 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                 ready = [None] * len(calls) if cut else _run_calls(
                     named, host, _grow_seen(seen_buf, messages) if read_local else None, progress)
                 turn_roles: list[str] = []
+                ui_blocked = False
                 for call, result in zip(calls, ready):
                     _check(cancel)
                     fn = call["function"]
                     if cut:
                         result = CUT_CALL_NOTE
+                    elif ui_blocked and fn["name"] in _UI_WRITES:
+                        result = _UI_SKIPPED
                     elif result is None:
                         seen = _grow_seen(seen_buf, messages) if read_local else None
                         if progress is not None:
                             progress(f"Running {fn['name']}")
                         result = _run_tool(fn["name"], fn.get("arguments"), host, seen)
+                    ui_blocked = ui_blocked or _ui_failed(fn["name"], result)
                     last = round_ == cap - 1 and call is calls[-1]  # the next round sends no tools
                     shown_result = _offload_output(fn["name"], result)
+                    # Keep the first complete map in the unchanged prefix. Always run the
+                    # observation and compare the image independently of the control list.
+                    wire_result = shown_result
+                    if fn["name"] == "screen_map":
+                        if len(shown_result) > 256 and shown_result == last_map and not _failed(result):
+                            wire_result = "Map unchanged. Reuse the previous screen_map text."
+                        last_map = shown_result
                     # last round: the answer-only note alone (it already says the span is over). Otherwise the pace
                     # note when due, plus a short countdown so the model can pace itself instead of being told late.
                     end_note = (last_note(cap) if last
@@ -2193,12 +2207,20 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                                 + (budget_left(paid, round_, cap) if (round_ + 1) % BUDGET_EVERY == 0
                                    and call is calls[-1] else ""))
                     messages.append({"role": "tool", "tool_call_id": call["id"],
-                                     "content": shown_result + _steer(fn["name"], _call_key(fn["name"], fn.get("arguments")), result, fails, paid)
+                                     "content": wire_result + _steer(fn["name"], _call_key(fn["name"], fn.get("arguments")), result, fails, paid)
                                      + end_note})
                     read_local = read_local or fn["name"] in LOCAL_DATA_TOOLS or MCP_SEP in fn["name"]
                     _note_outside(host, fn["name"])
                     used.append((tool_note(fn["name"], fn.get("arguments")), shown_result))
                     shot = _take_shot(host)
+                    if fn["name"] in SCREEN_TOOLS and result != _UI_SKIPPED:
+                        # A verified text-only result closes this screen phase. Keep the
+                        # visual budget for new images, unresolved actions and recovery.
+                        screen_pending = not (
+                            is_deepseek(base_url) and thinking == "low" and screen_thinking in ("high", "max")
+                            and len(calls) == 1 and fn["name"] == "computer_batch" and not shot
+                            and not ui_blocked and "\nVerified: " in result
+                        )
                     if shot:
                         role = _shot_role(fn["name"], fn.get("arguments"))
                         # Reuse only a single identical screen still present in this answer.
@@ -2322,6 +2344,14 @@ def _stuck(state: list[Any]) -> bool:
     return max(state[0], state[1]) >= STEER_STOP
 
 
+_UI_WRITES = COMPUTER_TOOLS | {"computer_batch", "browser_click", "browser_type", "browser_navigate", "browser_eval", "type_login"}
+_UI_SKIPPED = "Skipped: an earlier UI step failed. Inspect the current state and resume from the first unfinished step."
+
+
+def _ui_failed(name: str, result: str) -> bool:
+    return (name in SCREEN_TOOLS or name in _UI_WRITES) and _failed(result)
+
+
 def _failed(result: str) -> bool:
     head = result.lstrip()
     if head.startswith("[MCP server"):  # its data label comes first; the server's own error follows
@@ -2329,7 +2359,7 @@ def _failed(result: str) -> bool:
     if head.partition("\n")[0].endswith(CHAIN_NOTE):  # an & probe chain that printed what was asked for
         return False
     head = head[:60]
-    return head.startswith(("error", "stopped after")) or (head.startswith("exit code") and not head.startswith("exit code 0"))
+    return head.startswith(("error", "stopped after", "timeout after")) or (head.startswith("exit code") and not head.startswith("exit code 0"))
 
 
 SKILL_DROPPED = "(the {name} skill was loaded for that answer, then dropped; load_skill it again if needed)"
@@ -2375,6 +2405,8 @@ def _office_note(name: str, call: str, state: list[Any]) -> str:
 
 def _steer(name: str, call: str, result: str, state: list[Any], tokens: int = 0) -> str:
     """`_steer_note` plus, once per Office app, that app's skill when a script drives it without having loaded it."""
+    if result == _UI_SKIPPED:
+        return ""  # skipped inputs are not additional failures
     return _steer_note(name, call, result, state, tokens) + _office_note(name, call, state)
 
 
@@ -2663,6 +2695,8 @@ def _call_key(name: str, arguments: Any) -> str:
 
 
 def _call_parallel_safe(host: ToolHost | None, name: str, raw_args: Any) -> bool:
+    if name in _UI_WRITES:
+        return False
     if name in PARALLEL_SAFE:
         return True
     fn = getattr(host, "can_parallel", None)

@@ -91,13 +91,13 @@ _ACTION = re.compile(
     r"boleh(?:kah)?(?: (?:awak|anda|kamu|you))?|tolong|sila)[, ]+)*"
     r"(?:click|select|type|enter|fill|replace|rename|change|edit|fix|add|insert|write|implement|"
     r"refactor|update|format|move|drag|open|scroll|highlight|remove|delete|copy|paste|"
-    r"klik|pilih|taip|isi|ubah|tukar|betulkan|tambah|tulis|buka|padam|salin|tampal|pindah|seret)\b", re.I,
+    r"save|close|switch|simpan|tutup|klik|pilih|taip|isi|ubah|tukar|betulkan|tambah|tulis|buka|padam|salin|tampal|pindah|seret)\b", re.I,
 )
 
 
-_CORRECTION = re.compile(r"^(?:actually|no[, ]+instead|correction|i mean|maksud saya|sebenarnya|silap)[, :]+(.+)$", re.I)
-_NEXT_STEP = re.compile(r"^(?:and then|then|next|selepas itu|lepas tu|kemudian)[, :]+(.+)$", re.I)
-_CANCEL_OFFER = re.compile(r"(?:cancel that|never mind|nevermind|batalkan|tak jadi)[.!?]*", re.I)
+_CORRECTION = re.compile(r"^(?:actually|no[, ]+instead|sorry[, ]+i mean|correction|i mean|maksud saya|sebenarnya|silap)[, :]+(.+)$", re.I)
+_NEXT_STEP = re.compile(r"^(?:and then|then|next|after that|selepas itu|lepas tu|lepas itu|kemudian|seterusnya|pastu)[, :]+(.+)$", re.I)
+_CANCEL_OFFER = re.compile(r"(?:cancel that|cancel the request|never mind|nevermind|batalkan(?: itu)?|tak jadi|tak payah)[.!?]*", re.I)
 
 
 class VoiceBar(QWidget):
@@ -1178,7 +1178,14 @@ class VoiceBar(QWidget):
             return
         self._offer_speaker = speaker
         self._offer = " ".join(self._offer_steps)
-        self._heard.setPlainText(f"{speaker}: {self._offer}")
+        count = len(self._offer_steps)
+        review = self._offer if count == 1 else "\n".join(
+            f"{i}. {phrase}" for i, phrase in enumerate(self._offer_steps, 1))
+        self._heard.setPlainText(f"{speaker}: {review}")
+        self._heard.setFixedHeight(self._heard.fontMetrics().lineSpacing() * min(4, max(2, count)) + 15)
+        self._heard.verticalScrollBar().setValue(self._heard.verticalScrollBar().maximum())
+        if not self._actions.isHidden():
+            self.resized.emit()
         if self._actions.isHidden():
             self._actions.show()
             self.resized.emit()

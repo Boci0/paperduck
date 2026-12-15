@@ -1088,3 +1088,19 @@ def test_spoken_correction_does_not_cross_speakers_or_long_pauses(chat):
     assert bar._offer == "Then type test"
     bar.add_transcript("You", "Then open notes", now=30)
     assert bar._offer == "Then open notes"
+
+
+def test_mixed_step_review_and_followup(chat):
+    from src.tools.voice_stt import classify_turn, should_auto_answer
+
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(False)
+    bar.add_transcript("Other", "Open editor.", now=10)
+    bar.add_transcript("Other", "Lepas itu simpan fail.", now=17)
+    bar.add_transcript("Other", "Sorry, I mean save a copy.", now=18)
+    assert bar._heard.toPlainText() == "Other: 1. Open editor.\n2. save a copy."
+    assert bar._offer == "Open editor. save a copy."
+    bar.add_transcript("Other", "Tak payah.", now=19)
+    assert not bar._offer
+    assert should_auto_answer("Other", "Contoh lain?")
+    assert classify_turn("Other", "Explain sorting", "Tapi tanpa recursion", already_answered_turn=True) == "update"

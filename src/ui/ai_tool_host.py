@@ -111,6 +111,20 @@ _CODE_EXTS = frozenset({
 _GUI_CONTROL_LOCK = threading.Lock()
 
 
+def _valid_wait(args: Any, *, outcome: bool = False) -> bool:
+    if not isinstance(args, dict):
+        return False
+    names = {"text", "gone_text", "control", "exact_control", "window_title"}
+    timeout = args.get("timeout_s", 8)
+    settle = args.get("settle_ms", 1)
+    return (not args.keys() - names - {"timeout_s", "settle_ms"}
+            and (bool(names.intersection(args)) or (not outcome and "settle_ms" in args))
+            and not ("control" in args and "exact_control" in args)
+            and all(isinstance(args[k], str) and args[k].strip() for k in names.intersection(args))
+            and type(timeout) in (int, float) and 1 <= timeout <= 20
+            and type(settle) is int and 1 <= settle <= 5000 and settle < timeout * 1000)
+
+
 def _given(args: dict[str, Any]) -> dict[str, Any]:
     """Arguments the model really gave: weaker models send null or "" for an optional one they mean to omit."""
     return {k: v for k, v in args.items() if v is not None and v != ""}
@@ -2619,16 +2633,14 @@ class AiToolHost(QObject):
 
     def _wait_for_ui(self, args: dict[str, Any]) -> str:
         """Wait until all requested conditions hold in the same poll."""
-        text_q = args.get("text") if isinstance(args.get("text"), str) and args["text"].strip() else ""
-        gone_q = args.get("gone_text") if isinstance(args.get("gone_text"), str) and args["gone_text"].strip() else ""
-        ctrl_q = args.get("control") if isinstance(args.get("control"), str) and args["control"].strip() else ""
-        title_q = args.get("window_title") if isinstance(args.get("window_title"), str) and args["window_title"].strip() else ""
-        settle_ms = args.get("settle_ms")
-        has_settle = isinstance(settle_ms, int) and not isinstance(settle_ms, bool) and settle_ms > 0
-        if not (text_q or gone_q or ctrl_q or title_q or has_settle):
-            return "error: give at least one condition (text, gone_text, control, window_title, or settle_ms)"
-        raw_t = args.get("timeout_s")
-        timeout_s = min(20.0, max(1.0, float(raw_t))) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) else 8.0
+        if not _valid_wait(args):
+            return "error: invalid UI conditions or wait options"
+        text_q, gone_q = args.get("text", ""), args.get("gone_text", "")
+        ctrl_q = args.get("exact_control") or args.get("control", "")
+        title_q = args.get("window_title", "")
+        settle_ms = args.get("settle_ms", 0)
+        has_settle = settle_ms > 0
+        timeout_s = args.get("timeout_s", 8)
         started = time.monotonic()
         deadline = started + timeout_s
         prev_img: QImage | None = None
@@ -2645,8 +2657,10 @@ class AiToolHost(QObject):
                 else:
                     missing.append("window_title")
             if ctrl_q and not missing:
-                found = find_control(computer.ui_elements(hwnd), "", ctrl_q, "", 99999, 99999) if hwnd else None
-                if isinstance(found, tuple):
+                found = find_control(computer.ui_elements(hwnd, timeout_s=max(0.1, deadline - time.monotonic())),
+                                     "", ctrl_q, "", 99999, 99999) if hwnd else None
+                if isinstance(found, tuple) and ("exact_control" not in args or
+                        " ".join(found[2].split()).casefold() == " ".join(ctrl_q.split()).casefold()):
                     matched.append(f'control "{ctrl_q}" appeared at ({found[0]}, {found[1]})')
                 else:
                     missing.append("control")
@@ -2679,6 +2693,8 @@ class AiToolHost(QObject):
                             matched.append("screen settled")
                         else:
                             missing.append("settle_ms")
+            if hwnd and title_q and not missing and title_q.casefold() not in computer.front_state()[0].casefold():
+                missing.append("stable window title")
             if hwnd and hwnd != computer.front_app():
                 missing.append("stable foreground window")
             if any(reason != "settle_ms" for reason in missing):
@@ -2701,14 +2717,10 @@ class AiToolHost(QObject):
         `_computer`, stopping at the first error or Stop."""
         if not isinstance(steps, list) or not steps or len(steps) > MAX_BATCH_STEPS:
             return f"error: give 1 to {MAX_BATCH_STEPS} steps"
-        if expect is not None:
-            keys = {"text", "gone_text", "control", "window_title"}
-            if (not isinstance(expect, dict) or not keys.intersection(expect)
-                    or expect.keys() - keys - {"timeout_s", "settle_ms"}
-                    or any(not isinstance(expect[k], str) or not expect[k].strip() for k in keys.intersection(expect))
-                    or ("settle_ms" in expect and (type(expect["settle_ms"]) is not int or not 1 <= expect["settle_ms"] <= 5000))
-                    or ("timeout_s" in expect and (type(expect["timeout_s"]) not in (int, float) or not 1 <= expect["timeout_s"] <= 20))):
-                return "error: expect requires text, gone_text, control or window_title and valid wait options"
+        if expect is not None and not _valid_wait(expect, outcome=True):
+            return "error: expect requires a named condition and valid wait options"
+        if verify not in ("none", "peek", "diff", "map"):
+            return "error: verify must be none, peek, diff or map"
         plan, risks, todo = [], [], []
         for i, step in enumerate(steps, 1):
             tool = step.get("tool") if isinstance(step, dict) else None
@@ -2721,10 +2733,12 @@ class AiToolHost(QObject):
                 continue
             if tool == "wait_for_ui":
                 step_args = {k: v for k, v in step.items() if k != "tool"}
-                plan.append(f"{i}. wait_for_ui")
+                if not _valid_wait(step_args):
+                    return f"error: step {i}: invalid UI conditions or wait options"
+                plan.append(f"{i}. wait_for_ui " + json.dumps(step_args, ensure_ascii=False))
                 todo.append((tool, step_args))
                 continue
-            if tool not in COMPUTER_TOOLS:
+            if not isinstance(tool, str) or tool not in COMPUTER_TOOLS:
                 return f"error: step {i} needs \"tool\" set to one of {', '.join(sorted(COMPUTER_TOOLS | {'wait', 'wait_for_ui'}))}"
             raw_step = _given({k: v for k, v in step.items() if k != "tool"})
             raw_id = raw_step.get("id")
@@ -2741,6 +2755,8 @@ class AiToolHost(QObject):
             plan.append(f"{i}. {shown}")
             risks += [risk] if risk else []
             todo.append((tool, args, step_label))
+        if self.cancel.is_set():
+            return "error: stopped by the user"
         if expect:
             plan.append("Check result: " + json.dumps(expect, ensure_ascii=False))
         if not self._allowed("computer", "The model wants to control your computer in these steps:\n\n" + "\n".join(plan),
@@ -2749,13 +2765,20 @@ class AiToolHost(QObject):
         saved_fg = computer.foreground_window() if restore_focus else 0
         saved_pos = computer.cursor_pos() if restore_focus else None
         cancel, lines = self.cancel, []
+
+        def stopped(index: int) -> str:
+            return "\n".join(["error: inspect current state before continuing. Do not replay completed steps.",
+                              *lines, f"error: stopped at step {index} of {len(steps)}"])
+
         self._batch_acted = False
         try:
             for i, entry in enumerate(todo, 1):
                 tool, args = entry[0], entry[1]
                 step_label = entry[2] if len(entry) > 2 else ""
                 if cancel.is_set():
-                    return "\n".join([*lines, "error: stopped by the user"])
+                    if not lines:
+                        return "error: stopped by the user"
+                    return "\n".join(["error: batch interrupted", *lines, "error: stopped by the user"])
                 if tool == "wait":
                     cancel.wait(args["ms"] / 1000)
                     lines.append(f"{i}. waited {args['ms']} ms")
@@ -2764,7 +2787,7 @@ class AiToolHost(QObject):
                     out = self._wait_for_ui(args)
                     lines.append(f"{i}. {out}")
                     if out.startswith(("error", "timeout")):
-                        return "\n".join([*lines, f"error: stopped at step {i} of {len(steps)}"])
+                        return stopped(i)
                     continue
                 self._in_batch = i < len(todo) or bool(expect) or verify in ("peek", "diff", "map")
                 self._batch_label = step_label
@@ -2777,9 +2800,9 @@ class AiToolHost(QObject):
                     if expect and i == len(todo) and out.startswith(("error: button activation unconfirmed",
                                                                     "error: UIA action failed")):
                         break
-                    return "\n".join([*lines, f"error: stopped at step {i} of {len(steps)}"])
+                    return stopped(i)
             if cancel.is_set():
-                return "\n".join([*lines, "error: stopped by the user"])
+                return "\n".join(["error: batch interrupted", *lines, "error: stopped by the user"])
             if expect:
                 observed = self._wait_for_ui(expect)
                 if cancel.is_set():
@@ -2795,7 +2818,7 @@ class AiToolHost(QObject):
                     vnote = self._map(*got) if verify == "map" else self._peek_region(*got, diff=(verify == "diff"))
                     lines.append(vnote)
                 else:
-                    lines.append("error: steps ran but verification capture failed. Inspect the screen before repeating actions.")
+                    return "error: steps ran but verification capture failed. Inspect before retrying.\n" + "\n".join(lines)
             return "\n".join(lines)
         finally:
             self._in_batch = False

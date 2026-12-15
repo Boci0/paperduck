@@ -20,7 +20,7 @@ from src.tools.ai_tools import find_control
 from src.ui.ai_tool_host import AiToolHost
 
 
-def exercise(window, marker, label, outcome):
+def exercise(window, marker, label, outcome, destination):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         matches = [w for w in computer.list_windows() if marker in w["title"]]
@@ -49,10 +49,11 @@ def exercise(window, marker, label, outcome):
     host._allowed = lambda kind, text, *_: (kind == "computer" and label in text
                                             and computer.foreground_window() == hwnd)
     step = dict(tool="ui_action", name=label, action="invoke", x=x, y=y)
+    steps = [dict(tool="wait_for_ui", window_title=marker, exact_control=label, timeout_s=5), step]
     results = []
     started = time.monotonic()
     worker = threading.Thread(target=lambda: results.append(
-        host._batch([step], expect={"window_title": outcome, "timeout_s": 5})), daemon=True)
+        host._batch(steps, expect={"window_title": outcome, "exact_control": destination, "timeout_s": 5})), daemon=True)
     worker.start()
     while worker.is_alive() and time.monotonic() - started < 20:
         QTest.qWait(20)
@@ -60,6 +61,19 @@ def exercise(window, marker, label, outcome):
         host.cancel.set()
         raise RuntimeError("Window outcome was not confirmed: " + str([line.splitlines()[0][:70] for line in results]))
     print(f"PASS verified {label.split('-')[0]} in {time.monotonic() - started:.2f}s", flush=True)
+
+
+def word_preview(tmp):
+    from src.tools.doc_preview import preview_document
+
+    source = Path(tmp) / "fixture.rtf"
+    original = rb"{\rtf1\ansi Paperduck first page\page Paperduck second page}"
+    source.write_bytes(original)
+    start = time.monotonic()
+    note, sheet = preview_document(source)
+    if sheet is None or sheet.isNull() or "pages 1 to 2" not in note or source.read_bytes() != original:
+        raise RuntimeError("Word preview or unchanged source check failed: " + note)
+    print(f"PASS Word two-page preview and unchanged source in {time.monotonic() - start:.2f}s", flush=True)
 
 
 def run():
@@ -71,12 +85,16 @@ def run():
     suffix = uuid.uuid4().hex[:10]
     start, end, button = "Start-" + suffix, "Done-" + suffix, "Confirm-" + suffix
     with tempfile.TemporaryDirectory(prefix="paperduck-workflow-") as tmp:
+        if "--word" in sys.argv:
+            word_preview(tmp)
         root = Path(tmp) / ("Paperduck-" + suffix)
         folder = root / ("Folder-" + suffix)
         folder.mkdir(parents=True)
+        child = folder / ("Child-" + suffix)
+        child.mkdir()
         os.startfile(root)
         try:
-            exercise(window, root.name, folder.name, folder.name)
+            exercise(window, root.name, folder.name, folder.name, child.name)
         finally:
             # Close only the active test tab, never another Explorer window.
             hwnd = computer.foreground_window()
@@ -84,7 +102,10 @@ def run():
                 computer.press(computer.parse_keys("ctrl+w"))
                 QTest.qWait(300)
         page = Path(tmp) / "sample.html"
-        page.write_text(f'<title>{start}</title><button onclick="document.title=\'{end}\'">{button}</button>')
+        destination = "Receipt-" + suffix
+        page.write_text(f"""<title>{start}</title><button onclick="document.title='{end}';
+            this.disabled=true;setTimeout(()=>document.querySelector('#result').textContent='{destination}',850)">
+            {button}</button><button id="result">{destination}-pending</button>""")
         # A dedicated Edge profile keeps the fixture separate from normal browsing.
         browser = subprocess.Popen(["node", "-e", """
 const {chromium} = require('playwright');
@@ -98,7 +119,7 @@ const {chromium} = require('playwright');
 })();
 """, page.as_uri()], stdin=subprocess.PIPE)
         try:
-            exercise(window, start, button, end)
+            exercise(window, start, button, end, destination)
         finally:
             browser.communicate(b"close", timeout=10)
     warm_ps.close_all()

@@ -186,7 +186,7 @@ def should_auto_answer(speaker: str, text: str) -> bool:
     if _MALAY_PROMPT.match(cleaned) and len(words) >= 3:
         return True
     if re.fullmatch(r"(?:kenapa|mengapa|macam mana|why|how|why not|what else|what next|(?:time|space) complexity|"
-                    r"any alternatives|an example|contohnya|why so|then what)[?.]?", cleaned, re.I):
+                    r"any alternatives|an example|contohnya|contoh lain|apa lagi|kenapa pula|why so|then what)[?.]?", cleaned, re.I):
         return True
     if re.match(r"^(?:(?:and|but|so)[, ]+)?(?:what about|how about|bagaimana pula|macam mana pula)\s+\S", cleaned, re.I):
         return True
@@ -221,7 +221,7 @@ def classify_turn(
             return "answer"
         return "context"
     # Turn was already answered: update only if Other added a new question or substantial constraint (>= 7 words)
-    constraint = re.match(r"^(?:and |but )?(?:(?:tanpa|guna|hanya|jangan|without|no|only|use|assume)\s+\w|in place\b|in O\()", chunk, re.I)
+    constraint = re.match(r"^(?:and |but |tapi |dan )?(?:(?:tanpa|guna|gunakan|hanya|jangan|without|no|only|use|assume)\s+\w|in place\b|in O\()", chunk, re.I)
     if should_auto_answer(speaker, chunk) or len(chunk.split()) >= 7 or constraint:
         return "update"
     return "context"

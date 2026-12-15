@@ -398,3 +398,43 @@ def test_warm_worker_does_not_repeat_mutations_on_disconnect(monkeypatch):
     monkeypatch.setattr(worker, "_ask", lambda *args: sent.append(args))
     assert worker.run("action", {}, 1, retry=False) is None and len(sent) == 1
     assert worker.run("query", {}, 1) is None and len(sent) == 3
+
+
+@pytest.mark.parametrize("bad", [{"exact_control": ""}, {"title": "A"}, {"settle_ms": 1000, "timeout_s": 1},
+                                 {"control": "A", "exact_control": "B"}, {"timeout_s": False}, {"tool": []}])
+def test_invalid_late_wait_never_dispatches_earlier_input(bad):
+    from src.ui.ai_tool_host import AiToolHost
+
+    steps = [dict(tool="press_key", keys="enter"), {"tool": "wait_for_ui", **bad}]
+    assert AiToolHost._batch(SimpleNamespace(), steps).startswith("error: step 2")
+
+
+def test_exact_control_rejects_partial_then_accepts_normalized_label(monkeypatch):
+    from src.ui import ai_tool_host as h
+
+    monkeypatch.setattr(h.computer, "front_app", lambda: 7)
+    labels = iter(["Not Ready", "READY"])
+    monkeypatch.setattr(h.computer, "ui_elements", lambda hwnd, **kw: f"1,1,10,10\tButton\t{next(labels)}")
+    result = h.AiToolHost._wait_for_ui(SimpleNamespace(cancel=threading.Event()), {"exact_control": "Ready"})
+    assert "appeared" in result and next(labels, None) is None
+
+
+def test_same_window_navigation_during_control_probe_requires_fresh_poll(monkeypatch):
+    from src.ui import ai_tool_host as h
+
+    titles = iter(["Target", "Different tab", "Target", "Target"])
+    monkeypatch.setattr(h.computer, "front_app", lambda: 7)
+    monkeypatch.setattr(h.computer, "front_state", lambda: (next(titles), False))
+    monkeypatch.setattr(h.computer, "ui_elements", lambda hwnd, **kw: "1,1,10,10\tButton\tNext")
+    fake = SimpleNamespace(cancel=threading.Event())
+    fake.cancel.wait = lambda _: False
+    result = h.AiToolHost._wait_for_ui(fake, {"window_title": "Target", "exact_control": "Next"})
+    assert "appeared" in result and next(titles, None) is None
+
+
+def test_cancelled_batch_does_not_prompt_or_dispatch():
+    from src.ui.ai_tool_host import AiToolHost
+
+    fake = SimpleNamespace(cancel=threading.Event())
+    fake.cancel.set()
+    assert AiToolHost._batch(fake, [dict(tool="press_key", keys="enter")]) == "error: stopped by the user"

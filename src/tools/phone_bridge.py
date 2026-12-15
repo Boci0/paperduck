@@ -3087,10 +3087,10 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
 
   let lastDraftLen = 0;
   let lastDraftH = 0;
-  function fitDraft() {{
+  function fitDraft(force = false) {{
     const len = draft.value.length;
     if (!lastDraftH) lastDraftH = draft.offsetHeight || 44;
-    if (len >= lastDraftLen && draft.scrollHeight <= draft.clientHeight + 2) {{
+    if (!force && len >= lastDraftLen && draft.scrollHeight <= draft.clientHeight + 2) {{
       lastDraftLen = len;
       return;
     }}
@@ -3345,11 +3345,16 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     }};
   }}
 
+  let draftWidth = 0;
   function syncViewportHeight() {{
     const vv = window.visualViewport;
     if (!vv) return;
     const atBottom = isNearBottom();
     document.documentElement.style.setProperty('--app-h', Math.round(vv.height) + 'px');
+    if (draft.clientWidth && draft.clientWidth !== draftWidth) {{
+      draftWidth = draft.clientWidth;
+      fitDraft(true);
+    }}
     if (window.scrollY) window.scrollTo(0, 0);
     if (atBottom && !userTouching) {{
       chatPane.scrollTop = chatPane.scrollHeight;

@@ -31,6 +31,14 @@ const {chromium} = require('playwright');
           rect('sendBtn').bottom,rect('attachBtn').left];
       }, inset));
     }
+    const text = 'Boleh explain this example? '.repeat(4);
+    await page.setViewportSize({width:320,height:568});
+    await page.fill('#draft', text);
+    await page.waitForFunction(() => document.querySelector('#draft').offsetHeight > 80);
+    const narrow = await page.locator('#draft').evaluate(el => el.offsetHeight);
+    await page.setViewportSize({width:844,height:300});
+    await page.waitForFunction(h => document.querySelector('#draft').offsetHeight < h, narrow, {timeout:3000});
+    if (await page.inputValue('#draft') !== text) throw Error('Draft changed on rotation');
     console.log(JSON.stringify(rows));
   } finally { await browser.close(); }
 })().catch(e => {console.error(e); process.exitCode=1});

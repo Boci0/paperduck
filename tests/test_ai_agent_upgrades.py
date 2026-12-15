@@ -324,3 +324,18 @@ def test_an_answer_ending_with_open_layout_problems_is_sent_back_once(monkeypatc
     assert len(sent) == 2 and "2 px from the left edge" in sent[1]["messages"][-1]["content"]
     assert reply.text.startswith("Fixed? No") and reply.wire == []
 
+
+
+@pytest.mark.parametrize("outcome,expected", [("1. ok\nVerified: control ready", "low"),
+                                              ("error: timeout", "high"), ("1. ok", "high")])
+def test_deepseek_screen_effort_resumes_on_new_observation(monkeypatch, outcome, expected):
+    replies = iter([_calls("screen_map"), _calls("computer_batch"), _calls("screen_map"), _text("done")])
+    levels = []
+    monkeypatch.setattr(ai_assist, "_request", lambda *a: levels.append(a[3]["reasoning_effort"]) or next(replies))
+    host = Host()
+    host.specs = [spec for spec in ai_tools.TOOL_SPECS if spec["function"]["name"] in {"screen_map", "computer_batch"}]
+    host.run = lambda name, args: outcome if name == "computer_batch" else "screen"
+    _, url, model = ai_assist.PRESETS["deepseek"]
+    ai_assist._post(url, "fixture", model, [{"role": "user", "content": "go"}], "low", 5, True, host,
+                    web=False, screen_thinking="high")
+    assert levels == ["low", "high", expected, "high"]

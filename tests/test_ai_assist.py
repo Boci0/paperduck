@@ -2146,3 +2146,48 @@ def test_deepseek_workflow_preserves_changed_frame_and_reuses_duplicate(name):
 
     assert workflow(name, False) == ([0, 1, 1, 1, 2], 640)
     assert workflow(name, True) == ([0, 1, 1], 384)
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "gemini", "claude"])
+def test_failed_wait_blocks_same_reply_input_but_allows_inspection(monkeypatch, provider):
+    names = ["wait_for_ui", "press_key", "screen_map", "computer_batch"]
+    host = _CutHost()
+    host.specs = [dict(type="function", function=dict(name=n, description=n, parameters={"type": "object"}))
+                  for n in names]
+    ran = []
+
+    def run(name, args):
+        ran.append(name)
+        return "timeout after 1s" if name == "wait_for_ui" else "observed"
+
+    host.run = run
+    sent = []
+
+    def request(base, key, path, body, *args, **kwargs):
+        sent.append(json.dumps(body))
+        first = len(sent) == 1
+        assert len(sent) <= 2
+        if provider == "claude":
+            return dict(usage={}, stop_reason="tool_use" if first else "end_turn",
+                        content=[dict(type="tool_use", id=n, name=n, input={}) for n in names] if first
+                        else [dict(type="text", text="done")])
+        if provider == "gemini":
+            return dict(id=str(len(sent)), status="requires_action" if first else "completed", usage={},
+                        steps=[dict(type="function_call", id=n, name=n, arguments={}) for n in names] if first
+                        else [dict(type="model_output", content=[dict(type="text", text="done")])])
+        calls = [dict(id=n, function=dict(name=n, arguments="{}")) for n in names]
+        return dict(usage={}, choices=[dict(message=dict(tool_calls=calls) if first else dict(content="done"))])
+
+    monkeypatch.setattr(ai_assist, "_request", request)
+    base, model = (("https://api.anthropic.com/v1", "claude-sonnet-5-5") if provider == "claude"
+                   else ai_assist.PRESETS[provider][1:3])
+    ask(base, KEY, model, T, host=host, web=False)
+    assert ran == ["wait_for_ui", "screen_map"]
+    assert sent[-1].count("Skipped: an earlier UI step") == 2
+
+
+def test_duplicate_map_replay_keeps_single_control_change():
+    from scripts.deepseek_bench import map_replay
+
+    raw, sent = map_replay()
+    assert sent < raw * 0.7

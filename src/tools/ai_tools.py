@@ -129,7 +129,8 @@ def _fn(name: str, description: str, props: dict[str, Any] | None = None, requir
 
 _PATH = {"type": "string", "description": "Any absolute path on the PC, or a path relative to the Project Folder "
          "(the home folder when none is set); empty for that folder itself. ~ is the home folder."}
-_UI_CONDITIONS = {"text": {"type": "string"}, "gone_text": {"type": "string"}, "control": {"type": "string"},
+_UI_CONDITIONS = {"exact_control": {"type": "string", "description": "Unique full UIA label, instead of control substring."},
+                  "text": {"type": "string"}, "gone_text": {"type": "string"}, "control": {"type": "string"},
          "window_title": {"type": "string"}, "settle_ms": {"type": "integer"},
          "timeout_s": {"type": "number", "description": "Max seconds to wait (1-20, default 8)"}}
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -602,7 +603,9 @@ GROUP_GUIDANCE: dict[str, str] = {
     "computer_control": (
         "[Computer Control Rules: Prefer ui_action for direct UIA control actions (forms, toggles, sliders, selections) "
         "and computer_batch with expect (a distinctive window_title, control or text) to verify the outcome locally. "
-        "Use wait_for_ui between dependent steps. Request verify='peek'|'diff'|'map' for visual checks. "
+        "Use wait_for_ui between dependent steps. For browser navigation wait for a destination-only exact_control, "
+        "in Explorer check the folder title and a child item, in editors confirm the document title before typing, "
+        "in Office check for dialogs and preview saved output with preview_document. Request verify='peek'|'diff'|'map' for visual checks. "
         "Use screen_map(annotate=True) on dense/unlabeled toolbars and mouse_hover to read tooltips. When a screen "
         "action reports 0 pixels changed, check focus or target before repeating.]"
     ),

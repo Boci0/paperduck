@@ -115,7 +115,36 @@ def workflow(name, verified):
     return frames, reply.reasoning_tokens
 
 
+def map_replay():
+    """Count map text on the final request, excluding the rest of the prompt."""
+    host = Fixture(3, "low")
+    host.specs = [s for s in TOOL_SPECS if s["function"]["name"] == "screen_map"]
+    original = "".join(f"#{i} Button Item {i}\n" for i in range(150))
+    maps = [original, original, original.replace("Item 75", "Done 75")]
+    sent = []
+
+    def request(url, key, path, body, *args):
+        sent[:] = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        data = host.request(url, key, path, body, *args)
+        for call in data["choices"][0]["message"].get("tool_calls", []):
+            call["function"].update(name="screen_map", arguments="{}")
+        return data
+
+    def run(name, params):
+        assert name == "screen_map"
+        host.reads += 1
+        return maps[host.reads - 1]
+
+    host.run = run
+    with patch.object(ai, "_request", request):
+        ai._post(URL, "fixture", MODEL, [{"role": "user", "content": "Inspect controls"}],
+                 "low", None, tools=True, host=host, web=False)
+    assert len(sent) == 3 and original in sent[0] and "Map unchanged" in sent[1] and maps[2] in sent[2]
+    return sum(map(len, maps)), sum(map(len, sent))
+
+
 if __name__ == "__main__":
+    print("Simulated final map characters, raw and sent:", *map_replay())
     print("Synthetic prefix and token estimates only. Reasoning tokens per request:", THOUGHT)
     print("goal effort cap reads prefix% reasoning budget_used")
     for goal in (1, 8, 45):
