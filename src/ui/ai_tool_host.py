@@ -30,6 +30,7 @@ from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QImage, QPainte
 from PyQt6.QtWidgets import QFileDialog
 
 from src.tools import computer, login_vault
+from src.tools.redemption import Redemptions, receipt, submission
 from src.tools.ai_assist import ask, fit_thinking, is_gemini, load_key, review_action, tool_note
 from src.tools.decision_model import review_action_decision
 from src.tools.ai_sessions import _clean as _clean_secrets
@@ -974,6 +975,7 @@ class AiToolHost(QObject):
         self.last_verify_error: str = ""
         self.mcp = mcp or McpHub()
         self.procs = BackgroundProcs()
+        self.redemptions = Redemptions()
         self.cancel = threading.Event()  # the chat swaps in a fresh one per answer and sets it on Stop
         self.ran: list[tuple[str, str]] = []  # (tool note, output) this answer ran; a fresh list per answer, kept on Stop
         self.approve_s = APPROVE_TIMEOUT_S  # the chat raises it for an errand's answer
@@ -1125,6 +1127,7 @@ class AiToolHost(QObject):
         self._cursor_scope: VoiceCursor | None = None
         self._pointer_target: int | None = None
         self.cancel = cancel
+        self.redemptions = Redemptions()
         self.ran = []
         self.layout_open = ""
         self.edit_gen = 0
@@ -1761,6 +1764,11 @@ class AiToolHost(QObject):
             finally:
                 _GUI_CONTROL_LOCK.release()
         if name in COMPUTER_TOOLS or name == "computer_batch":
+            if book := getattr(self, "redemptions", None):
+                if "uncertain" in book.items.values():
+                    return "error: submission uncertain. Stop and report the last item. " + book.report()
+                if name in COMPUTER_TOOLS and (prior := book.duplicate([{**args, "tool": name}])):
+                    return prior
             if not _GUI_CONTROL_LOCK.acquire(blocking=False):
                 return "error: another chat is currently controlling the screen; try again once it finishes"
             try:
@@ -2712,13 +2720,45 @@ class AiToolHost(QObject):
                 return f"timeout after {timeout_s:g}s: {reason}. Inspect current UI before retrying."
         return "error: stopped by the user"
 
+    def _receipt(self, target: tuple, mode: str, timeout: float, *, before: bool = False) -> str:
+        """Look only in the original foreground window. Never dispatch input during recovery."""
+        hwnd, _ = target
+        deadline = time.monotonic() + timeout
+        while not self.cancel.is_set() and (remaining := deadline - time.monotonic()) > 0:
+            if (computer.foreground_window(), computer.front_state()) != target or login_vault.typed_password_shown():
+                return "uncertain"
+            if mode == "uia":
+                raw = computer.ui_elements(hwnd, timeout_s=remaining, control_types=["Text", "StatusBar", "Button"])
+                lines = [cols[2] for row in raw.splitlines() if len(cols := row.split("\t")) >= 3
+                         and cols[1].casefold() in ("text", "statusbar", "button")]
+            else:
+                image = self._on_gui(lambda done: done(_front_window_shot(hwnd)), timeout=remaining)
+                lines = self._ocr(image, empty="").splitlines() if isinstance(image, QImage) and not image.isNull() else []
+            if self.cancel.is_set() or (computer.foreground_window(), computer.front_state()) != target:
+                return "uncertain"
+            if time.monotonic() >= deadline:
+                break
+            status = receipt(lines)
+            if before:
+                return "clear" if not status and any(s.strip() for s in lines) else "uncertain"
+            if status:
+                return "uncertain" if status == "ambiguous" else status
+            self.cancel.wait(min(0.2, max(0, deadline - time.monotonic())))
+        return "uncertain"
+
     def _batch(self, steps: Any, verify: Any = "none", restore_focus: bool = False,
                expect: Any = None) -> str:
         """computer_batch: one approval listing every step (asked as risky when any step is), then each step through
         `_computer`, stopping at the first error or Stop."""
         if not isinstance(steps, list) or not steps or len(steps) > MAX_BATCH_STEPS:
             return f"error: give 1 to {MAX_BATCH_STEPS} steps"
-        if expect is not None and not _valid_wait(expect, outcome=True):
+        tracking = isinstance(expect, dict) and "redemption" in expect
+        if tracking:
+            if (expect["redemption"] not in ("uia", "ocr") or "window_title" not in expect
+                    or expect.keys() - {"redemption", "window_title", "timeout_s"}
+                    or not _valid_wait({k: v for k, v in expect.items() if k != "redemption"}, outcome=True)):
+                return "error: expect.redemption needs uia or ocr, window_title and optional timeout_s"
+        elif expect is not None and not _valid_wait(expect, outcome=True):
             return "error: expect requires a named condition and valid wait options"
         if verify not in ("none", "peek", "diff", "map"):
             return "error: verify must be none, peek, diff or map"
@@ -2758,11 +2798,26 @@ class AiToolHost(QObject):
             todo.append((tool, args, step_label))
         if self.cancel.is_set():
             return "error: stopped by the user"
+        book = getattr(self, "redemptions", None)
+        if book and (prior := book.duplicate(steps)):
+            return prior
+        if tracking:
+            item = submission(steps)
+            if not item:
+                return "error: finish with one plain code and one submit click, invoke or Enter"
+            if not book:
+                return "error: tracking unavailable"
         if expect:
             plan.append("Check result: " + json.dumps(expect, ensure_ascii=False))
         if not self._allowed("computer", "The model wants to control your computer in these steps:\n\n" + "\n".join(plan),
                              "computer control", ", ".join(risks)):
             return "error: the user declined these actions"
+        if tracking:
+            previous_target = getattr(self, "_pointer_target", None)
+            target = computer.foreground_window(), computer.front_state()
+            if (not target[0] or (previous_target is not None and previous_target != target[0])
+                    or expect["window_title"].casefold() not in target[1][0].casefold()):
+                return "error: redemption window not focused. Inspect before entering an item."
         saved_fg = computer.foreground_window() if restore_focus else 0
         saved_pos = computer.cursor_pos() if restore_focus else None
         cancel, lines = self.cancel, []
@@ -2772,6 +2827,8 @@ class AiToolHost(QObject):
                               *lines, f"error: stopped at step {index} of {len(steps)}"])
 
         self._batch_acted = False
+        if tracking:
+            self._pointer_target = target[0]
         try:
             for i, entry in enumerate(todo, 1):
                 tool, args = entry[0], entry[1]
@@ -2780,6 +2837,15 @@ class AiToolHost(QObject):
                     if not lines:
                         return "error: stopped by the user"
                     return "\n".join(["error: batch interrupted", *lines, "error: stopped by the user"])
+                if tracking and target != (computer.foreground_window(), computer.front_state()):
+                    lines.append("error: redemption window changed")
+                    return stopped(i)
+                if tracking and i in (len(todo) - 1, len(todo)):
+                    if self._receipt(target, expect["redemption"], 3, before=True) != "clear" or cancel.is_set():
+                        lines.append("error: previous receipt still visible or window unreadable. No submission sent.")
+                        return stopped(i)
+                    if i == len(todo):
+                        book.items[item] = "uncertain"
                 if tool == "wait":
                     cancel.wait(args["ms"] / 1000)
                     lines.append(f"{i}. waited {args['ms']} ms")
@@ -2796,6 +2862,9 @@ class AiToolHost(QObject):
                 self._batch_acted = True
                 lines.append(f"{i}. {out}")
                 if out.startswith("error"):
+                    if tracking and i == len(todo) and not out.startswith(("error: button activation unconfirmed",
+                                                                          "error: UIA action failed")):
+                        return "error: submission uncertain. Stop without retrying. " + book.report()
                     # A missing acknowledgement is not permission to invoke the button again.
                     # Only check the approved outcome when there are no steps left to dispatch.
                     if expect and i == len(todo) and out.startswith(("error: button activation unconfirmed",
@@ -2804,7 +2873,15 @@ class AiToolHost(QObject):
                     return stopped(i)
             if cancel.is_set():
                 return "\n".join(["error: batch interrupted", *lines, "error: stopped by the user"])
-            if expect:
+            if tracking:
+                status = self._receipt(target, expect["redemption"], expect.get("timeout_s", 8))
+                if cancel.is_set():
+                    return "error: stopped by the user"
+                book.items[item] = status
+                if status == "uncertain":
+                    return "error: submission uncertain. Stop without retrying. " + book.report()
+                lines.append(f"Verified: item {len(book.items)} {status}. " + book.report())
+            elif expect:
                 observed = self._wait_for_ui(expect)
                 if cancel.is_set():
                     return "error: stopped by the user"
@@ -2824,6 +2901,8 @@ class AiToolHost(QObject):
         finally:
             self._in_batch = False
             self._batch_acted = False
+            if tracking:
+                self._pointer_target = previous_target
             if restore_focus:
                 computer.restore_cursor_and_window(saved_fg, saved_pos)
 

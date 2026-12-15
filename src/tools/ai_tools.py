@@ -292,7 +292,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "object with \"tool\" plus that tool's arguments, e.g. {\"tool\": \"mouse_click\", \"x\": 10, \"y\": 20}. Max "
         f"{MAX_BATCH_STEPS} steps. Optional verify ('peek', 'diff', 'map') captures the screen after the batch.",
         {"steps": {"type": "array", "items": {"type": "object"}},
-         "expect": {"type": "object", "properties": _UI_CONDITIONS,
+         "expect": {"type": "object", "properties": {**_UI_CONDITIONS,
+                    "redemption": {"type": "string", "enum": ["uia", "ocr"],
+                                   "description": "One code per batch. Set window_title. Finish with type_text or paste_text then one submit click, invoke or Enter. Read a fresh receipt locally."}},
                     "description": "Wait locally for all expected results after the last step. Prefer a distinctive control, title or text over another screenshot. Never repeat submitted actions on timeout."},
          "verify": {"type": "string", "enum": ["none", "peek", "diff", "map"],
                     "description": "Optional post-batch screen capture: peek, diff (BEFORE|AFTER), or map"},
@@ -604,7 +606,8 @@ GROUP_GUIDANCE: dict[str, str] = {
         "[Computer Control Rules: Prefer ui_action for direct UIA control actions (forms, toggles, sliders, selections) "
         "and computer_batch with expect (a distinctive window_title, control or text) to verify the outcome locally. "
         "Use wait_for_ui between dependent steps. An unchanged window title says nothing about success. "
-        "Read each result popup before dismissing it. Record each item once. Never retry expired, invalid or "
+        "For codes use expect.redemption=uia (ocr for a game canvas) with window_title. Dismiss the old popup first. "
+        "Read each result before dismissing it. An uncertain submission ends the run. Record each item once. Never retry expired, invalid or "
         "already-used entries. Stop if results are unreadable. For browser navigation wait for a destination-only exact_control, "
         "in Explorer check the folder title and a child item, in editors confirm the document title before typing, "
         "in Office check for dialogs and preview saved output with preview_document. Request verify='peek'|'diff'|'map' for visual checks. "

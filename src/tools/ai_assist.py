@@ -55,6 +55,7 @@ from src.tools.ai_tools import (CHAIN_NOTE, COMPUTER_TOOLS, SCREEN_TOOLS, MEMORY
                                 _INJECTION, memory_path, memory_prompt, rules_path, rules_prompt, load_skill,
                                 skills_dir, skills_prompt, skills_recall, tool_group_of)
 from src.tools.errands import ERRAND_MARK
+from src.tools.redemption import fingerprint
 from src.tools.mcp_client import SEP as MCP_SEP, ensure_config
 from src.tools.qt_relay import emit_later, ensure_relay
 
@@ -2388,11 +2389,26 @@ class _UIRecovery:
     pending: list[dict] = field(default_factory=list)
     unchecked: int = 0
     blocked: int = 0
+    unconfirmed: set[bytes] = field(default_factory=set)
+    recent_actions: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def _action(steps: list[dict]) -> str:
+        # Waiting longer or asking for another screenshot does not change the action.
+        actions = [s for s in steps if s["tool"] not in ("wait", "wait_for_ui", "mouse_hover")]
+        return _call_key("", {"steps": actions}) if any(s["tool"] in ("mouse_click", "ui_action") for s in actions) else ""
 
     def refusal(self, name: str, raw: Any) -> str:
         if name not in _UI_WRITES:
             return ""
         steps = _ui_steps(name, raw)
+        if any(s["tool"] in ("type_text", "paste_text") and isinstance(s.get("text"), str)
+               and fingerprint(s["text"]) in self.unconfirmed for s in steps):
+            return "error: this input already ran. Changing typing to paste cannot confirm the outcome. Check it first."
+        action = self._action(steps)
+        if action and self.recent_actions.count(action) >= 3:
+            return ("error: repeated clicks with only timing or verification changes. Check the destination with "
+                    "wait_for_ui, choose a different target or stop.")
         if any(_call_key("", s) in self.protected for s in steps):
             return ("error: this input already ran or may have completed. Inspect the outcome and send only "
                     "unfinished steps. If the same input is essential, stop and ask the user.")
@@ -2407,6 +2423,12 @@ class _UIRecovery:
             self.blocked += 1
             if self.progress:
                 self.progress("Input paused. Checking the last action before continuing.")
+            return
+        if name == "computer_batch" and result.startswith("error: submission uncertain"):
+            self.blocked = STEER_STOP
+            self.observe_first = True
+            if self.progress:
+                self.progress("Stopped. The last submission could not be confirmed.")
             return
         if _ui_failed(name, result):
             self.observe_first = True
@@ -2425,6 +2447,8 @@ class _UIRecovery:
                     steps = batch
             elif result.startswith(("error: button activation unconfirmed", "error: UIA action failed")):
                 steps = _ui_steps(name, raw)
+            self.unconfirmed.update(fingerprint(s["text"]) for s in steps
+                                    if s["tool"] in ("type_text", "paste_text") and isinstance(s.get("text"), str))
             self.protected.update(_call_key("", s) for s in steps
                                   if s.get("tool") not in ("wait", "wait_for_ui", "focus_window", "mouse_hover"))
             self.pending = []
@@ -2433,15 +2457,20 @@ class _UIRecovery:
             self.pending = []
             if name == "wait_for_ui" and any(k in result for k in ('control "', 'text "')):
                 self.unchecked = 0
+                self.recent_actions.clear()
         elif name in _UI_WRITES:
             self.pending = _ui_steps(name, raw)
-            if any(s["tool"] in COMPUTER_TOOLS for s in self.pending):
+            if any(s["tool"] in COMPUTER_TOOLS - {"mouse_hover", "focus_window"} for s in self.pending):
                 self.blocked = 0
             if name == "computer_batch" and "\nVerified: " in result:
                 self.unchecked = 0
+                self.recent_actions.clear()
                 self.pending = []
+                if self.progress and (item := re.search(r"\nVerified: item (\d+) (redeemed|expired|already used|invalid)\.", result)):
+                    self.progress(f"Item {item[1]} {item[2]}. Ready for the next item.")
             elif any(s.get("tool") in ("mouse_click", "ui_action") for s in self.pending):
                 self.unchecked += 1
+                self.recent_actions = [*self.recent_actions[-7:], self._action(self.pending)]
 
 
 def _ui_failed(name: str, result: str) -> bool:

@@ -437,6 +437,11 @@ if (-not $script:paperduckUiaCond2) {
         $types | ForEach-Object { [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, $_) }))
     $visible = [System.Windows.Automation.PropertyCondition]::new($A::IsOffscreenProperty, $false)
     $script:paperduckUiaCond2 = [System.Windows.Automation.AndCondition]::new($any, $visible)
+    $static = [System.Windows.Automation.OrCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, $CT::Text),
+        [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, $CT::StatusBar))
+    $script:paperduckReceiptCond = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.OrCondition]::new($any, $static), $visible)
     $req = [System.Windows.Automation.CacheRequest]::new()
     $req.TreeScope = [System.Windows.Automation.TreeScope]::Element
     $req.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
@@ -475,6 +480,8 @@ if ($ControlTypes) {
         if ($tt) { [void]$typeFilter.Add($tt) }
     }
 }
+$condition = $script:paperduckUiaCond2
+if ($typeFilter.Contains('text') -or $typeFilter.Contains('statusbar')) { $condition = $script:paperduckReceiptCond }
 $hasQuery = [bool]($Query -and $Query.Trim())
 $needle = if ($hasQuery) { $Query.Trim() } else { '' }
 foreach ($rh in $roots) {
@@ -487,7 +494,7 @@ foreach ($rh in $roots) {
     $scope = $null
     try {
         $scope = $script:paperduckUiaReq.Activate()
-        $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:paperduckUiaCond2)
+        $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
         $useCache = $true
     } catch {
         $useCache = $false
@@ -495,7 +502,7 @@ foreach ($rh in $roots) {
         if ($scope) { $scope.Dispose() }
     }
     if (-not $useCache) {
-        try { $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:paperduckUiaCond2) } catch { continue }
+        try { $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) } catch { continue }
     }
     foreach ($e in $found) {
         try {
