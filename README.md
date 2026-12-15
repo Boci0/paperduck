@@ -138,6 +138,22 @@ or copy colors from the palette. **Mobile** uses Edge or Chrome to render sample
 approvals, the menu and pairing at phone and tablet sizes in both themes. It works without a
 paired phone or an API key.
 
+### Windows desktop tasks
+
+For a task with several steps, ask Paperduck to check each result before continuing.
+When a desktop step fails, Paperduck asks the model to inspect the current window before
+sending more input. Repeated clicks can pause the task. Use **Stop** to interrupt it.
+
+For a list of redemption codes, try this request:
+
+> Use tracked redemption in this window. Submit one code at a time. Read each popup
+> before closing it, skip previously attempted codes, and stop if the result is unclear.
+
+When the model selects tracked redemption, Paperduck checks for common English or Malay
+messages using Windows controls or text recognition. It reports each item's position
+and outcome. The duplicate check lasts for the current answer. Before starting another
+request, check any uncertain submissions in the app.
+
 ### Voice actions
 
 Open the microphone in chat. **Auto speech** prefers the active provider when supported and
@@ -154,7 +170,8 @@ Review the words above the action row in either regular chat or Interview Mode.
 Before running a request, you can add a step or correct the last spoken phrase.
 Try saying "Open the editor", then "Kemudian taip hello", then "Maksud saya, taip hi".
 Use separate phrases within 12 seconds of each other, with the same speaker. Check
-the numbered phrases on the updated card before pressing **Run**. "Cancel that" or "Tak jadi" dismisses your
+the numbered phrases on the updated card before pressing **Run**. Say "Undo last step"
+or "Buang langkah terakhir" to remove just the last phrase. "Cancel that" or "Tak jadi" dismisses your
 pending request. The transcript retains the original words.
 
 Switching modes never starts a task. Running a task pauses listening and leaves any unsent
