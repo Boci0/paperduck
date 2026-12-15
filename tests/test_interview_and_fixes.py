@@ -728,3 +728,49 @@ def test_interview_pointer_actions_on_temporary_editor(qapp, monkeypatch):
         editor.close()
         editor.deleteLater()
         window.deleteLater()
+
+
+def test_switch_skips_intermediate_focus_and_typing_stops_on_drift(qapp, monkeypatch):
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QWidget
+    from src.ui.ai_tool_host import AiToolHost, computer
+
+    window = QWidget()
+    window._ai_chat = None
+    host = AiToolHost(window)
+    active, handoffs, sent = [101], [], []
+    monkeypatch.setattr(computer, "front_app", lambda: active[0])
+    monkeypatch.setattr(computer, "foreground_window", lambda: active[0])
+    monkeypatch.setattr(computer, "focus_front_app", lambda: handoffs.append(active[0]) or active[0])
+    monkeypatch.setattr(computer, "front_state", lambda: ("Test", False))
+
+    def switch(**kwargs):
+        active[0] = kwargs["hwnd"]
+        return "focused"
+
+    def send(*events):
+        sent.append(events)
+        active[0] = 303
+
+    monkeypatch.setattr(computer, "focus_window", switch)
+    monkeypatch.setattr(computer, "_send", send)
+
+    def perform(name, args):
+        results = []
+        host._act(results.append, name, args)
+        for _ in range(100):
+            QTest.qWait(15)
+            if results:
+                return results[0]
+        pytest.fail("Action did not finish")
+
+    try:
+        assert perform("focus_window", {"hwnd": 202}).startswith("focused")
+        assert not handoffs and active[0] == 202
+        assert "interrupted after 1" in perform("type_text", {"text": "abc"})
+        assert len(sent) == 1
+        monkeypatch.setattr(computer, "focus_front_app", lambda: 202)
+        assert "focus changed" in perform("press_key", {"keys": "enter"})
+        assert len(sent) == 1
+    finally:
+        window.deleteLater()

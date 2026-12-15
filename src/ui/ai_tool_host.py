@@ -820,12 +820,19 @@ def follow(old: QImage, new: QImage, x: int, y: int) -> tuple[int, int] | None:
     if old.size() != new.size():
         return None
     strip = QRect(x - ROW_LEFT, y - SPOT_R, ROW_LEFT + ROW_RIGHT + 1, 2 * SPOT_R + 1).intersected(old.rect())
-    want = _rows(old, strip)
+    band = QRect(strip.x(), strip.y() - FOLLOW_PX, strip.width(), strip.height() + 2 * FOLLOW_PX).intersected(old.rect())
+    original = _rows(old, band)
+    top, n = strip.y() - band.y(), strip.height()
+    want = original[top:top + n]
     if len(set(want)) < 2:
         return None
-    have = _rows(new, QRect(strip.x(), 0, strip.width(), new.height()))
-    top, n, hits = strip.y(), len(want), []
-    for start in range(max(0, top - FOLLOW_PX), min(len(have) - n, top + FOLLOW_PX) + 1):
+    # If two identical rows became one, the survivor could be the other row.
+    if any(i != top and original[i] == want[0] and original[i:i + n] == want
+           for i in range(len(original) - n + 1)):
+        return None
+    have = _rows(new, band)
+    hits = []
+    for start in range(len(have) - n + 1):
         if start != top and have[start] == want[0] and have[start:start + n] == want:
             hits.append(start - top)
             if len(hits) > 1:
@@ -863,6 +870,7 @@ class VoiceCursor:
         host._pointer_target = hwnd
         host._cursor_scope = self
         host._ref = None
+        host._item_source = None
         host._items = {}
         host._shot = ""
         host.outside = True
@@ -929,8 +937,7 @@ class AiToolHost(QObject):
         self._shot = ""
         self._ref: QImage | None = None  # the screen as the model last saw it: screen_map, then after each action
         self._prev_ref: QImage | None = None  # screen before the latest action (used by peek_region(diff=True))
-        self._maps = 0
-        self._refused: tuple[int, int, int] | None = None  # (x, y, map) of the last click refused as stale
+        self._item_source: tuple[QImage, int] | None = None
         self._in_batch = False
         self._batch_acted = False
         self._items: dict[int, tuple[int, int, int, int, str]] = {}  # the last screen_map's #id: (x, y, w, h, label)
@@ -1745,7 +1752,7 @@ class AiToolHost(QObject):
             try:
                 return (self._computer(name, args) if name in COMPUTER_TOOLS
                         else self._batch(args.get("steps"), args.get("verify", "none"),
-                                         bool(args.get("restore_focus"))))
+                                         bool(args.get("restore_focus")), args.get("expect")))
             finally:
                 _GUI_CONTROL_LOCK.release()
         if name == "preview_document":  # reads a private copy in a hidden Office instance, so it needs no approval
@@ -2250,14 +2257,13 @@ class AiToolHost(QObject):
                 if isinstance(found, str):  # an error, or pressed without the mouse
                     return found
                 args = {**args, "x": found[0], "y": found[1]}
-            if not getattr(self, "_batch_acted", False):
-                note, x, y = self._stale_click(args["x"], args["y"], target_label)
-                if note.startswith("error"):
-                    return note
-                args = {**args, "x": x, "y": y}
+            note, x, y = self._stale_click(args["x"], args["y"], target_label, "target" in args)
+            if note.startswith("error"):
+                return note
+            args = {**args, "x": x, "y": y}
         elif name == "ui_action":
             if args.get("name") is not None and args.get("x") is None:
-                found = self._find_click(args)
+                found = self._find_click(args, invoke=False)
                 if isinstance(found, str):
                     return found
                 args = {**args, "x": found[0], "y": found[1]}
@@ -2282,7 +2288,9 @@ class AiToolHost(QObject):
             self._act(done, name, args)
 
         out = self._on_gui(dispatch, 90.0)  # up to 2000 chars at 20 ms
-        return note + out if isinstance(out, str) else "error: the action did not finish in time"
+        if not isinstance(out, str):
+            return "error: the action did not finish in time"
+        return out if out.startswith("error") else note + out
 
     @staticmethod
     def _offset_ocr_boxes(raw: str, dx: int, dy: int) -> str:
@@ -2375,7 +2383,8 @@ class AiToolHost(QObject):
         self._shot = image_data_url(composed)
         if self._ref is not None:
             self._prev_ref = self._ref
-        self._ref, self._maps = image, self._maps + 1
+        self._ref = image
+        self._item_source = (image, hwnd) if self._items else None
         if hasattr(self, "_zero_change_streak"):
             self._zero_change_streak = 0
         return out
@@ -2545,9 +2554,8 @@ class AiToolHost(QObject):
                 "background or picture may touch the edge on purpose):\n- " + "\n- ".join(problems)
                 + "\n\n" + listing)
 
-    def _find_click(self, args: dict[str, Any]) -> tuple[int, int] | str:
-        """Where the control `name` (on the row of `near`) is right now, from a fresh look. When something else covers
-        its spot (a cookie bar, a toolbar) it is pressed through UI Automation instead, never under a dialog."""
+    def _find_click(self, args: dict[str, Any], *, invoke: bool = True) -> tuple[int, int] | str:
+        """Resolve a visible control. Prefer Invoke for an exact, plain named button press."""
         got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
         if not isinstance(got, tuple) or not isinstance(got[0], QImage) or got[0].isNull():
             return "error: no screen grab"
@@ -2564,44 +2572,53 @@ class AiToolHost(QObject):
         self._ref = image  # the check right before the click compares against this look
         fold = lambda t: " ".join(t.split()).casefold()  # noqa: E731
         chain = [] if computer.ours_at(x, y) else computer.uia_at(x, y)  # clicks pass through the pet and chat
+        if (invoke and not args.get("double") and args.get("button", "left") == "left"
+                and not getattr(self, "_pointer_target", None) and fold(args["name"]) == fold(label)
+                and any(kind == "button" and fold(n) == fold(label) for kind, n in chain)):
+            if self.cancel.is_set() or not hwnd or computer.foreground_window() != hwnd:
+                return "error: stopped or target window changed before button press"
+            status = computer.invoke_control(hwnd, x, y, label)
+            if status == "invoked":
+                return f'pressed "{label}" through Windows UI Automation'
+            if status != "unsupported":
+                return "error: button activation unconfirmed. Check the outcome before retrying."
         if not chain or any(fold(n) == fold(label) for _kind, n in chain):
             return x, y
         cover = next((n for _kind, n in chain if n.strip()), "something else")[:60]
         if computer.front_state()[1] or any(kind in ("dialog", "alert", "alert dialog") for kind, _n in chain):
             return f'error: not clicked: a dialog ("{cover}") covers "{label}"; answer or close it first'
-        if computer.uia_invoke(hwnd, x, y, label):
-            return (f'pressed "{label}" at ({x}, {y}) through Windows UI Automation, because "{cover}" covers its '
-                    "spot. Call screen_map for details.")
         return f'error: not clicked: "{cover}" covers "{label}" at ({x}, {y}); close it or scroll it out of the way first'
 
-    def _stale_click(self, x: int, y: int, label: str = "") -> tuple[str, int, int]:
+    def _stale_click(self, x: int, y: int, label: str = "", mapped: bool = False) -> tuple[str, int, int]:
         """(note, where to click). The note is an error when the screen at (x, y) changed since the model last saw
         it and the target cannot be found again, so the click could hit the wrong thing; a target that only moved
-        is followed (by row pixels, else local UIA label). A spot that changes again right after a fresh screen_map is
-        animated and gets clicked."""
-        if self._ref is None:
+        is followed (by row pixels, else an exact local UIA label)."""
+        # A post-action grab updates _ref but does not issue new numbered targets.
+        source = getattr(self, "_item_source", None) if mapped else None
+        ref = source[0] if source else self._ref
+        if ref is None:
             return "", x, y
         got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
         if not isinstance(got, tuple) or not isinstance(got[0], QImage) or got[0].isNull():
-            return "", x, y  # no grab to compare: click as before
-        if not spot_changed(self._ref, got[0], x, y):
+            return "error: not clicked: screen unavailable. Get a fresh screen_map.", x, y
+        if source and source[1] != got[1]:
+            return "error: not clicked: the mapped window changed. Get a fresh screen_map.", x, y
+        if not spot_changed(ref, got[0], x, y):
             return "", x, y
-        if (moved := follow(self._ref, got[0], x, y)) is not None:
+        if (moved := follow(ref, got[0], x, y)) is not None:
             return f"The target moved from ({x}, {y}) to {moved} since you looked; followed it and ", *moved
-        if label and got[1]:
+        if label.strip() and got[1] and ref.size() == got[0].size():
             found = find_control(computer.ui_elements(got[1]), "", label, "", got[0].width(), got[0].height())
-            if isinstance(found, tuple) and abs(found[0] - x) <= FOLLOW_PX and abs(found[1] - y) <= FOLLOW_PX:
+            if (isinstance(found, tuple) and " ".join(found[2].split()).casefold() == " ".join(label.split()).casefold()
+                    and abs(found[0] - x) <= FOLLOW_PX and abs(found[1] - y) <= FOLLOW_PX):
                 return f'The control "{label[:40]}" moved from ({x}, {y}) to ({found[0]}, {found[1]}); followed it and ', found[0], found[1]
-        if self._refused is not None and self._refused[:2] == (x, y) and self._refused[2] != self._maps:
-            return "", x, y
-        self._refused = (x, y, self._maps)  # against this map; the one below is a fresh look
         return (f"error: not clicked: the screen at ({x}, {y}) changed since you last looked (the page moved, a list "
                 "row shifted, it scrolled, re-rendered or something covers it), so the click could land on the wrong "
                 "thing. The screen now (a fresh screen_map, no need to call it): find your target again and click its "
                 "new position.\n\n" + self._map(*got), x, y)
 
     def _wait_for_ui(self, args: dict[str, Any]) -> str:
-        """Poll locally (up to 20s) for text, gone_text, control, window_title, or settle_ms."""
+        """Wait until all requested conditions hold in the same poll."""
         text_q = args.get("text") if isinstance(args.get("text"), str) and args["text"].strip() else ""
         gone_q = args.get("gone_text") if isinstance(args.get("gone_text"), str) and args["gone_text"].strip() else ""
         ctrl_q = args.get("control") if isinstance(args.get("control"), str) and args["control"].strip() else ""
@@ -2615,49 +2632,83 @@ class AiToolHost(QObject):
         started = time.monotonic()
         deadline = started + timeout_s
         prev_img: QImage | None = None
-        settled_since: float | None = None
-        need_settle_s = min(5.0, (settle_ms or 500) / 1000.0)
+        settled_since = started
+        need_settle_s = min(5000, settle_ms) / 1000 if has_settle else 0
         while not self.cancel.is_set():
-            elapsed = time.monotonic() - started
+            # Check the target before spending time on OCR. Never combine
+            # successes from different polls or different foreground apps.
+            matched, missing = [], []
+            hwnd = computer.front_app() if ctrl_q or (title_q and (text_q or gone_q or has_settle)) else 0
             if title_q:
-                cur_title, _ = computer.front_state()
-                if title_q.casefold() in cur_title.casefold():
-                    return f'window_title "{title_q}" matched after {elapsed:.1f}s'
-            if ctrl_q:
-                hwnd = computer.front_app()
-                if hwnd:
-                    found = find_control(computer.ui_elements(hwnd), "", ctrl_q, "", 99999, 99999)
-                    if isinstance(found, tuple):
-                        return f'control "{ctrl_q}" appeared at ({found[0]}, {found[1]}) after {elapsed:.1f}s'
-            if text_q or gone_q or has_settle:
+                if title_q.casefold() in computer.front_state()[0].casefold():
+                    matched.append(f'window_title "{title_q}" matched')
+                else:
+                    missing.append("window_title")
+            if ctrl_q and not missing:
+                found = find_control(computer.ui_elements(hwnd), "", ctrl_q, "", 99999, 99999) if hwnd else None
+                if isinstance(found, tuple):
+                    matched.append(f'control "{ctrl_q}" appeared at ({found[0]}, {found[1]})')
+                else:
+                    missing.append("control")
+            if not missing and (text_q or gone_q or has_settle):
                 got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
                 img = got[0] if isinstance(got, tuple) else got
-                if isinstance(img, QImage) and not img.isNull():
+                if not isinstance(img, QImage) or img.isNull():
+                    missing.append("screen capture")
+                else:
                     if text_q or gone_q:
-                        ocr = self._ocr(img, empty="")
-                        if text_q and text_q.casefold() in ocr.casefold():
-                            return f'text "{text_q}" appeared after {elapsed:.1f}s'
-                        if gone_q and gone_q.casefold() not in ocr.casefold():
-                            return f'text "{gone_q}" disappeared after {elapsed:.1f}s'
-                    if has_settle:
-                        if prev_img is not None and changed_region(prev_img, img) == (0, 0, 0, 0, 0):
-                            if settled_since is None:
-                                settled_since = time.monotonic()
-                            if time.monotonic() - settled_since >= need_settle_s:
-                                return f"screen settled after {elapsed:.1f}s"
-                        else:
-                            settled_since = None
+                        ocr = self._ocr(img, empty="").strip().casefold()
+                        # Empty output also means OCR failed. It cannot prove disappearance.
+                        if not ocr:
+                            missing.append("readable screen text")
+                        if text_q and ocr:
+                            if text_q.casefold() in ocr:
+                                matched.append(f'text "{text_q}" appeared')
+                            else:
+                                missing.append("text")
+                        if gone_q and ocr:
+                            if gone_q.casefold() not in ocr:
+                                matched.append(f'text "{gone_q}" disappeared')
+                            else:
+                                missing.append("gone_text")
+                    if has_settle and not missing:
+                        if prev_img is None or changed_region(prev_img, img) != (0, 0, 0, 0, 0):
+                            settled_since = time.monotonic()
                         prev_img = img
+                        if time.monotonic() - settled_since >= need_settle_s:
+                            matched.append("screen settled")
+                        else:
+                            missing.append("settle_ms")
+            if hwnd and hwnd != computer.front_app():
+                missing.append("stable foreground window")
+            if any(reason != "settle_ms" for reason in missing):
+                prev_img = None
+            if self.cancel.is_set():
+                break
+            now = time.monotonic()
+            if not missing and now < deadline:
+                return ", ".join(matched) + f" after {now - started:.1f}s"
+            if now < deadline and self.cancel.wait(min(0.35, deadline - now)):
+                break
             if time.monotonic() >= deadline:
-                return f"timeout after {timeout_s:g}s: condition not met"
-            self.cancel.wait(0.35)
+                reason = ", ".join(missing) or "check exceeded deadline"
+                return f"timeout after {timeout_s:g}s: {reason}. Inspect current UI before retrying."
         return "error: stopped by the user"
 
-    def _batch(self, steps: Any, verify: Any = "none", restore_focus: bool = False) -> str:
+    def _batch(self, steps: Any, verify: Any = "none", restore_focus: bool = False,
+               expect: Any = None) -> str:
         """computer_batch: one approval listing every step (asked as risky when any step is), then each step through
         `_computer`, stopping at the first error or Stop."""
         if not isinstance(steps, list) or not steps or len(steps) > MAX_BATCH_STEPS:
             return f"error: give 1 to {MAX_BATCH_STEPS} steps"
+        if expect is not None:
+            keys = {"text", "gone_text", "control", "window_title"}
+            if (not isinstance(expect, dict) or not keys.intersection(expect)
+                    or expect.keys() - keys - {"timeout_s", "settle_ms"}
+                    or any(not isinstance(expect[k], str) or not expect[k].strip() for k in keys.intersection(expect))
+                    or ("settle_ms" in expect and (type(expect["settle_ms"]) is not int or not 1 <= expect["settle_ms"] <= 5000))
+                    or ("timeout_s" in expect and (type(expect["timeout_s"]) not in (int, float) or not 1 <= expect["timeout_s"] <= 20))):
+                return "error: expect requires text, gone_text, control or window_title and valid wait options"
         plan, risks, todo = [], [], []
         for i, step in enumerate(steps, 1):
             tool = step.get("tool") if isinstance(step, dict) else None
@@ -2690,6 +2741,8 @@ class AiToolHost(QObject):
             plan.append(f"{i}. {shown}")
             risks += [risk] if risk else []
             todo.append((tool, args, step_label))
+        if expect:
+            plan.append("Check result: " + json.dumps(expect, ensure_ascii=False))
         if not self._allowed("computer", "The model wants to control your computer in these steps:\n\n" + "\n".join(plan),
                              "computer control", ", ".join(risks)):
             return "error: the user declined these actions"
@@ -2713,18 +2766,36 @@ class AiToolHost(QObject):
                     if out.startswith(("error", "timeout")):
                         return "\n".join([*lines, f"error: stopped at step {i} of {len(steps)}"])
                     continue
-                self._in_batch = i < len(todo)
+                self._in_batch = i < len(todo) or bool(expect) or verify in ("peek", "diff", "map")
                 self._batch_label = step_label
                 out = self._computer(tool, args, approved=True)
                 self._batch_acted = True
                 lines.append(f"{i}. {out}")
                 if out.startswith("error"):
+                    # A missing acknowledgement is not permission to invoke the button again.
+                    # Only check the approved outcome when there are no steps left to dispatch.
+                    if expect and i == len(todo) and out.startswith(("error: button activation unconfirmed",
+                                                                    "error: UIA action failed")):
+                        break
                     return "\n".join([*lines, f"error: stopped at step {i} of {len(steps)}"])
-            if verify in ("peek", "diff", "map") and hasattr(self, "_on_gui") and hasattr(self, "_grab_screen"):
+            if cancel.is_set():
+                return "\n".join([*lines, "error: stopped by the user"])
+            if expect:
+                observed = self._wait_for_ui(expect)
+                if cancel.is_set():
+                    return "error: stopped by the user"
+                if observed.startswith(("timeout", "error")):
+                    return ("error: steps ran but the expected result was not confirmed. "
+                            "Inspect the current state before continuing. Do not replay completed steps.\n"
+                            + "\n".join([*lines, observed]))
+                lines.append("Verified: " + observed)
+            if verify in ("peek", "diff", "map"):
                 got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
                 if isinstance(got, tuple) and isinstance(got[0], QImage) and not got[0].isNull():
                     vnote = self._map(*got) if verify == "map" else self._peek_region(*got, diff=(verify == "diff"))
                     lines.append(vnote)
+                else:
+                    lines.append("error: steps ran but verification capture failed. Inspect the screen before repeating actions.")
             return "\n".join(lines)
         finally:
             self._in_batch = False
@@ -2767,7 +2838,8 @@ class AiToolHost(QObject):
             try:
                 if cancel.is_set():
                     return "error: stopped"
-                focused = computer.focus_front_app()
+                # Do not give the foreground away to an unrelated app before an explicit switch.
+                focused = computer.front_app() if name == "focus_window" else computer.focus_front_app()
                 if target is not None and (not target or focused != target or computer.foreground_window() != target):
                     return "error: interview edit paused because the target app lost focus"
                 if scope is not None:
@@ -2782,7 +2854,8 @@ class AiToolHost(QObject):
                 if cancel.is_set():
                     return "error: stopped"
                 if name == "mouse_click":
-                    computer.click(args["x"], args["y"], args.get("button") or "left", bool(args.get("double")))
+                    computer.click(args["x"], args["y"], args.get("button") or "left", bool(args.get("double")),
+                                   cancel, target or 0)
                     result = "clicked"
                 elif name == "mouse_hover":
                     wait_ms = int(args["wait_ms"]) if args.get("wait_ms") is not None else 500
@@ -2794,6 +2867,8 @@ class AiToolHost(QObject):
                     result = f"hovered at ({args['x']}, {args['y']}){under}"
                 elif name == "paste_text":
                     time.sleep(0.05)  # the app reads the clipboard on ctrl+v; give the copy a moment to land
+                    if cancel.is_set() or not focused or computer.foreground_window() != focused:
+                        return "error: paste stopped or focus changed"
                     computer.press(computer.parse_keys("ctrl+v"))
                     result = f"pasted {len(args['text'])} characters"
                 elif name == "mouse_drag":
@@ -2831,16 +2906,18 @@ class AiToolHost(QObject):
                     result = (f"error: stopped by the user after {done_pts} points" if cancel.is_set()
                               else f"traced {done_pts}-point path")
                 elif name == "type_text":
-                    if target is None:
-                        typed = computer.type_text(args["text"], stop=cancel)
-                    else:
-                        typed = computer.type_text(args["text"], stop=cancel,
-                                                   guard=lambda _: computer.foreground_window() == target)
-                        if computer.foreground_window() != target:
-                            return f"error: interview edit lost focus after {typed} characters"
+                    if not focused:
+                        return "error: no focused window for typing"
+                    typed = computer.type_text(args["text"], stop=cancel,
+                                               guard=lambda _: computer.foreground_window() == focused)
+                    if not cancel.is_set() and (typed < len(args["text"].replace("\r\n", "\n"))
+                                                or computer.foreground_window() != focused):
+                        return f"error: typing interrupted after {typed} characters. Check focus and text before continuing."
                     result = (f"error: stopped by the user after {typed} characters" if cancel.is_set()
                               else f"typed {typed} characters")
                 elif name == "press_key":
+                    if not focused or computer.foreground_window() != focused:
+                        return "error: focus changed before key press"
                     computer.press(computer.parse_keys(args["keys"]))
                     result = f"pressed {args['keys']}"
                 else:

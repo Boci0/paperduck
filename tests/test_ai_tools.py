@@ -1080,7 +1080,9 @@ def test_click_refused_when_the_screen_changed_since_screen_map() -> None:
     refused = stale(50, 50)[0]
     assert refused.startswith("error: not clicked") and refused.endswith("FRESH MAP")  # no extra screen_map round
     assert stale(50, 50)[0].startswith("error")  # still the same map: refused again
-    fake._maps = 2  # a fresh screen_map, and the spot changed again: animated, so it is clicked
+    fake._maps = 2  # A second change could be another scroll. Wait for a stable view.
+    assert stale(50, 50)[0].startswith("error")
+    fake._ref = moved
     assert stale(50, 50) == ("", 50, 50)
 
     def drawn(*tops: int) -> QImage:  # an order row (label, then its button) at each top
@@ -1096,6 +1098,7 @@ def test_click_refused_when_the_screen_changed_since_screen_map() -> None:
     assert follow(before, drawn(155), 330, 105) == (330, 165)  # a row inserted above pushed it down
     assert follow(before, drawn(35), 330, 105) == (330, 45)  # scrolled up
     assert follow(before, drawn(155, 215), 330, 105) is None  # two matches: which one is unknown
+    assert follow(drawn(95, 155), drawn(155), 330, 105) is None  # the selected row may have disappeared
     assert follow(before, drawn(), 330, 105) is None  # gone
     assert follow(drawn(), drawn(155), 330, 105) is None  # a blank strip matches anywhere
     fake._ref, now[0], fake._refused = before, drawn(155), None

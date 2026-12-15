@@ -129,6 +129,9 @@ def _fn(name: str, description: str, props: dict[str, Any] | None = None, requir
 
 _PATH = {"type": "string", "description": "Any absolute path on the PC, or a path relative to the Project Folder "
          "(the home folder when none is set); empty for that folder itself. ~ is the home folder."}
+_UI_CONDITIONS = {"text": {"type": "string"}, "gone_text": {"type": "string"}, "control": {"type": "string"},
+         "window_title": {"type": "string"}, "settle_ms": {"type": "integer"},
+         "timeout_s": {"type": "number", "description": "Max seconds to wait (1-20, default 8)"}}
 TOOL_SPECS: list[dict[str, Any]] = [
     _fn("run_tests", "Run the project's own test suite and get compact results: how many passed, failed and were "
         "skipped, plus the failing test names. The runner is detected from what the project already configures "
@@ -288,6 +291,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "object with \"tool\" plus that tool's arguments, e.g. {\"tool\": \"mouse_click\", \"x\": 10, \"y\": 20}. Max "
         f"{MAX_BATCH_STEPS} steps. Optional verify ('peek', 'diff', 'map') captures the screen after the batch.",
         {"steps": {"type": "array", "items": {"type": "object"}},
+         "expect": {"type": "object", "properties": _UI_CONDITIONS,
+                    "description": "Wait locally for all expected results after the last step. Prefer a distinctive control, title or text over another screenshot. Never repeat submitted actions on timeout."},
          "verify": {"type": "string", "enum": ["none", "peek", "diff", "map"],
                     "description": "Optional post-batch screen capture: peek, diff (BEFORE|AFTER), or map"},
          "restore_focus": {"type": "boolean", "description": "Restore prior foreground window and cursor after the batch"}}, ("steps",)),
@@ -307,11 +312,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
          "name": {"type": "string"}, "near": {"type": "string"},
          "action": {"type": "string", "enum": ["invoke", "set_value", "toggle", "select", "expand", "collapse", "range", "focus"]},
          "value": {"type": "string", "description": "Text for set_value or number for range"}}, ("action",)),
-    _fn("wait_for_ui", "Wait locally (up to 20s) for a UI condition before continuing: text appears/disappears, a "
-        "control appears, window_title matches, or screen_settles (settle_ms).",
-        {"text": {"type": "string"}, "gone_text": {"type": "string"}, "control": {"type": "string"},
-         "window_title": {"type": "string"}, "settle_ms": {"type": "integer"},
-         "timeout_s": {"type": "number", "description": "Max seconds to wait (1-20, default 8)"}}),
+    _fn("wait_for_ui", "Wait locally (up to 20s) for ALL supplied conditions together: text appears/disappears, a "
+        "control appears, window_title matches, or screen_settles (settle_ms). gone_text requires readable OCR. Check the UI after timeout before retrying.",
+        _UI_CONDITIONS),
     _fn("set_errand", "Wait for something and act on it later: when the trigger happens, the pet runs the "
         "instruction in this chat as a new message to you, even after the user left (the chat may be resumed for it). "
         "Use it for 'when X, do Y', or instead of polling a build, download, server or timer, or asking the user to "
@@ -598,7 +601,8 @@ GROUP_GUIDANCE: dict[str, str] = {
     ),
     "computer_control": (
         "[Computer Control Rules: Prefer ui_action for direct UIA control actions (forms, toggles, sliders, selections) "
-        "and wait_for_ui or computer_batch(..., verify='peek'|'diff'|'map') to avoid blind waits and extra rounds. "
+        "and computer_batch with expect (a distinctive window_title, control or text) to verify the outcome locally. "
+        "Use wait_for_ui between dependent steps. Request verify='peek'|'diff'|'map' for visual checks. "
         "Use screen_map(annotate=True) on dense/unlabeled toolbars and mouse_hover to read tooltips. When a screen "
         "action reports 0 pixels changed, check focus or target before repeating.]"
     ),

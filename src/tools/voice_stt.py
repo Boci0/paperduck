@@ -19,6 +19,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from src.tools.ai_assist import (
     PRESETS,
@@ -61,8 +62,14 @@ _BACKCHANNEL_RE = re.compile(
     re.I,
 )
 
+_MEETING_CHECK = re.compile(
+    r"^(?:(?:okay|okey|so|jadi|baik)[, ]+)*(?:boleh(?:kah)?(?: (?:awak|anda|kamu|you))? "
+    r"(?:dengar(?: saya| suara saya| me)?|nampak (?:skrin|screen)(?: saya)?|hear me|see my screen)|"
+    r"can you (?:hear me|see my screen|dengar saya|nampak skrin saya))(?: (?:tak|now|sekarang))?[.!?\s]*$",
+    re.I,
+)
 _MALAY_PROMPT = re.compile(
-    r"^(?:(?:jadi|okey|okay|baik|sekarang)[, ]+)?(?:apa(?:kah)?|kenapa|mengapa|bagaimana(?:kah)?|"
+    r"^(?:(?:so|jadi|okey|okay|baik|sekarang)[, ]+)*(?:apa(?:kah)?|kenapa|mengapa|bagaimana(?:kah)?|"
     r"macam mana|bila(?:kah)?|mana(?:kah)?|siapa(?:kah)?|berapa(?:kah)?|adakah|"
     r"boleh(?:kah)? (?:awak|anda|kamu|you|terangkan|jelaskan|explain|ceritakan|tunjukkan)|"
     r"terangkan|jelaskan|ceritakan|huraikan|bandingkan|tuliskan|cuba (?:jelaskan|terangkan|explain))\b", re.I
@@ -133,7 +140,7 @@ def append_linked_entry(
         can_merge = (
             (not was_answered and gap <= TURN_LINK_WINDOW_S)
             or (was_answered and gap <= UPDATE_LINK_WINDOW_S and not should_auto_answer(speaker, clean)
-                and not (_unfinished(clean) and _QUESTION_START_RE.match(clean)))
+                and not (_unfinished(clean) and (_QUESTION_START_RE.match(clean) or _MALAY_PROMPT.match(clean))))
         )
         if can_merge:
             prev.text = f"{prev.text} {clean}".strip()
@@ -150,7 +157,8 @@ def append_linked_entry(
 def _unfinished(text: str) -> bool:
     return bool(re.search(
         r"(?:\.\.\.|\u2026|,|\b(?:how would you|can you|could you|what if|what is|tell me about|"
-        r"the|a|an|using|without|and|or|because|such as|boleh awak|macam mana nak)\.?)$", text, re.I
+        r"the|a|an|using|without|and|or|because|such as|boleh(?:kah)? (?:awak|anda|kamu|you)|"
+        r"macam mana nak|tanpa|dengan menggunakan|dan|atau|sebab)\.?)$", text, re.I
     ))
 
 
@@ -170,7 +178,7 @@ def should_auto_answer(speaker: str, text: str) -> bool:
     cleaned = clean_transcript(text)
     if not cleaned:
         return False
-    if _BACKCHANNEL_RE.match(cleaned):
+    if _BACKCHANNEL_RE.match(cleaned) or _MEETING_CHECK.match(cleaned):
         return False
     if _unfinished(cleaned) or _commentary(cleaned):
         return False
@@ -206,7 +214,7 @@ def classify_turn(
     if speaker != "Other":
         return "context"
     chunk = clean_transcript(latest_chunk_text)
-    if not chunk or _BACKCHANNEL_RE.match(chunk) or _unfinished(chunk) or _commentary(chunk):
+    if not chunk or _BACKCHANNEL_RE.match(chunk) or _MEETING_CHECK.match(chunk) or _unfinished(chunk) or _commentary(chunk):
         return "context"
     if not already_answered_turn:
         if should_auto_answer(speaker, chunk) or should_auto_answer(speaker, full_turn_text):
@@ -384,7 +392,9 @@ def resolve_stt_backend(active_base_url: str = "", active_model: str = "",
     }
     # Prefer the active service in Auto, then keep the established fallback order.
     # Never send a saved key or a clip to a custom chat endpoint.
-    for name, (kind, url, model) in sorted(options.items(), key=lambda item: item[1][1] != active_base_url):
+    # Keys are per host. A root chat URL and its /v1 preset share a provider.
+    active_host = urlsplit(active_base_url).netloc.lower()
+    for name, (kind, url, model) in sorted(options.items(), key=lambda item: urlsplit(item[1][1]).netloc.lower() != active_host):
         if provider in ("auto", name) and (key := load_key(url)):
             return kind, url, key, model
     return None

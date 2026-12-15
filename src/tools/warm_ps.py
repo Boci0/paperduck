@@ -42,9 +42,9 @@ class _Worker:
         self.proc: subprocess.Popen[bytes] | None = None
         self.lock = threading.Lock()
 
-    def run(self, script: str, args: dict[str, Any], timeout_s: float) -> str | None:
+    def run(self, script: str, args: dict[str, Any], timeout_s: float, retry: bool = True) -> str | None:
         with self.lock:
-            for _attempt in range(2):  # the worker may have quit while idle: start it once more
+            for _attempt in range(2 if retry else 1):  # the worker may have quit while idle: start it once more
                 if self.proc is None or self.proc.poll() is not None:
                     try:
                         self.proc = subprocess.Popen(
@@ -112,12 +112,12 @@ _workers: dict[str, _Worker] = {}
 _workers_lock = threading.Lock()
 
 
-def run(kind: str, script: str, args: dict[str, Any], timeout_s: float = 25.0) -> str | None:
+def run(kind: str, script: str, args: dict[str, Any], timeout_s: float = 25.0, retry: bool = True) -> str | None:
     """Output of `script` run with named `args` on the warm worker for `kind` ('' when the script failed or timed
     out), or None when no worker could run it."""
     with _workers_lock:
         worker = _workers.setdefault(kind, _Worker())
-    return worker.run(script, args, timeout_s)
+    return worker.run(script, args, timeout_s, retry)
 
 
 def close_all() -> None:

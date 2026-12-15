@@ -114,6 +114,17 @@ or screen, a link it made up itself shows you the full address first before it c
   <br><sub>Idle, music, focus, quack, sleep, cheer</sub>
 </p>
 
+### Computer control
+
+For multi-step tasks, tell Paperduck how to recognize success. For example, ask it to
+open a folder and check that its name appears in the window title. A batch can check
+the result locally with `expect` for a title, control or visible text. If the check
+times out, inspect the current state before repeating anything that might have worked.
+
+Named buttons can use Windows UI Automation. Paperduck checks mapped targets again
+before clicking and stops typing if the window loses focus. If Windows blocks a
+switch, refocus the intended window before continuing.
+
 ### Paperduck Gallery
 
 Open **Settings > Paperduck Gallery** or run `python -m src.main --gallery` in the project
@@ -134,6 +145,12 @@ Review the words above the action row in either regular chat or Interview Mode.
 - **Auto · All apps** lets **Run** use the usual tools and approval settings across apps.
 - **Window only** lets **Use cursor** ask you to confirm one window for keyboard and mouse input.
 - **Draft** copies the request into an empty composer for editing.
+
+Before running a request, you can add a step or correct the last spoken phrase.
+Try saying "Open the editor", then "Kemudian taip hello", then "Maksud saya, taip hi".
+Use separate phrases within 12 seconds of each other, with the same speaker. Check
+the updated card before pressing **Run**. "Cancel that" or "Tak jadi" dismisses your
+pending request. The transcript retains the original words.
 
 Switching modes never starts a task. Running a task pauses listening and leaves any unsent
 draft alone. **Stop** interrupts it. Plan mode keeps actions off.

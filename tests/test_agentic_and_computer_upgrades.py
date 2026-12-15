@@ -199,3 +199,202 @@ def test_host_wait_for_ui_batch_verify_and_helper_routing(monkeypatch: pytest.Mo
                            _waiting=lambda ask: (box := []) or ask(box.append) or box[0])
     assert AiToolHost._allowed(a_fake, "run_command", "run: git status", "commands", fast_review=(True, "read-only command")) is True
     assert seen_reviews == [(True, "read-only command")]
+
+
+def test_batch_wait_requires_all_conditions_and_readable_ocr(monkeypatch):
+    from PyQt6.QtGui import QImage
+    from src.ui import ai_tool_host as host
+
+    monkeypatch.setattr(host.computer, "front_state", lambda: ("Editor", False))
+    monkeypatch.setattr(host.computer, "front_app", lambda: 7)
+    image = QImage(16, 16, QImage.Format.Format_RGB32)
+    samples = iter(["Loading", "", "Ready Loading", "Ready"])
+    seen = []
+    fake = SimpleNamespace(cancel=threading.Event(), _on_gui=lambda fn: (image, 7),
+                           _ocr=lambda *_a, **_kw: next(samples),
+                           _allowed=lambda *_: True, _computer=lambda *a, **kw: seen.append(a) or "ok")
+    fake._wait_for_ui = lambda args: host.AiToolHost._wait_for_ui(fake, args)
+    fake.cancel.wait = lambda _: False
+    steps = [{"tool": "wait_for_ui", "window_title": "Editor", "text": "Ready", "gone_text": "Loading"},
+             {"tool": "press_key", "keys": "enter"}]
+    out = host.AiToolHost._batch(fake, steps)
+    assert 'text "Ready" appeared' in out and 'text "Loading" disappeared' in out
+    assert len(seen) == 1 and next(samples, None) is None
+
+
+def test_wait_cannot_treat_failed_ocr_as_disappearance(monkeypatch):
+    from PyQt6.QtGui import QImage
+    from src.ui import ai_tool_host as host
+
+    image = QImage(16, 16, QImage.Format.Format_RGB32)
+    fake = SimpleNamespace(cancel=threading.Event(), _on_gui=lambda fn: (image, 7), _ocr=lambda *a, **kw: "")
+    ticks = iter([0, 0.1, 1.1])
+    monkeypatch.setattr(host, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    fake.cancel.wait = lambda _: False
+    out = host.AiToolHost._wait_for_ui(fake, {"gone_text": "Saving", "timeout_s": 1})
+    assert out.startswith("timeout") and "readable screen text" in out
+
+
+def test_batch_reports_unverified_actions_and_honors_stop():
+    from src.ui.ai_tool_host import AiToolHost
+
+    fake = SimpleNamespace(cancel=threading.Event(), _allowed=lambda *_: True,
+                           _computer=lambda *a, **kw: "ok", _on_gui=lambda fn: None)
+    steps = [{"tool": "press_key", "keys": "enter"}]
+    assert "verification capture failed" in AiToolHost._batch(fake, steps, verify="map")
+    fake._computer = lambda *a, **kw: fake.cancel.set() or "ok"
+    assert AiToolHost._batch(fake, steps, verify="map").endswith("stopped by the user")
+
+
+def test_relocated_click_failure_stops_batch():
+    from src.ui.ai_tool_host import AiToolHost
+
+    actions = []
+    fake = SimpleNamespace(cancel=threading.Event(), _allowed=lambda *_: True,
+                           _stale_click=lambda *a: ("relocated. ", 10, 20),
+                           _on_gui=lambda *a: actions.append(a) or "error: failed click")
+    fake._computer = lambda *a, **kw: AiToolHost._computer(fake, *a, **kw)
+    out = AiToolHost._batch(fake, [{"tool": "mouse_click", "x": 1, "y": 2},
+                                   {"tool": "press_key", "keys": "enter"}])
+    assert "error: failed click" in out and len(actions) == 1
+
+
+def test_wait_rechecks_foreground_after_ocr(monkeypatch):
+    from PyQt6.QtGui import QImage
+    from src.ui import ai_tool_host as host
+
+    handles = iter([5, 6, 7, 7])
+    monkeypatch.setattr(host.computer, "front_app", lambda: next(handles))
+    monkeypatch.setattr(host.computer, "front_state", lambda: ("Editor", False))
+    image = QImage(16, 16, QImage.Format.Format_RGB32)
+    fake = SimpleNamespace(cancel=threading.Event(), _on_gui=lambda fn: (image, 7), _ocr=lambda *a, **kw: "Ready")
+    fake.cancel.wait = lambda _: False
+    out = host.AiToolHost._wait_for_ui(fake, {"window_title": "Editor", "text": "Ready"})
+    assert "matched" in out and next(handles, None) is None
+
+
+def test_focus_failure_stops_approved_batch_before_typing(monkeypatch):
+    from src.tools import computer
+    from src.ui.ai_tool_host import AiToolHost
+
+    monkeypatch.setattr(computer, "list_windows", lambda: [{"hwnd": 101, "title": "Editor", "exe": "edit.exe"}])
+    monkeypatch.setattr(computer, "_ours", lambda *_: False)
+    monkeypatch.setattr(computer, "_bring_to_front", lambda *_: None)
+    monkeypatch.setattr(computer, "time", SimpleNamespace(sleep=lambda _: None))
+    u32 = SimpleNamespace(IsIconic=lambda _: False, GetForegroundWindow=lambda: 202)
+    monkeypatch.setattr(computer, "_user32", lambda: u32)
+
+    def dispatch(name, args, approved):
+        assert approved and name == "focus_window"
+        return computer.focus_window(**args)
+
+    host = SimpleNamespace(cancel=threading.Event(), _allowed=lambda *_: True, _computer=dispatch)
+    out = AiToolHost._batch(host, [{"tool": "focus_window", "hwnd": 101}, {"tool": "type_text", "text": "sample"}])
+    assert "did not gain focus" in out and out.endswith("stopped at step 1 of 2")
+    handles = iter([202, 101])
+    u32.GetForegroundWindow = lambda: next(handles)
+    assert computer.focus_window(hwnd=101).startswith("focus ")
+
+
+@pytest.mark.parametrize("change", ["cursor", "popup", "focus", "stop", "second"])
+def test_click_rechecks_target_after_motion(monkeypatch, change):
+    from src.tools import computer
+
+    sent = []
+    stop = threading.Event()
+    monkeypatch.setattr(computer, "_check_point", lambda x, y: (x, y))
+    monkeypatch.setattr(computer, "_move", lambda x, y: stop.set() if change == "stop" else None)
+    monkeypatch.setattr(computer, "cursor_pos", lambda: (90, 40) if change == "cursor" else (10, 40))
+    monkeypatch.setattr(computer, "_root_at", lambda x, y: 2 if change == "popup" or sent else 1)
+    monkeypatch.setattr(computer, "foreground_window", lambda: 2 if change == "focus" else 1)
+    monkeypatch.setattr(computer, "_send", lambda event: sent.append(event.mi.flags))
+    monkeypatch.setattr(computer, "time", SimpleNamespace(sleep=lambda _: None))
+    with pytest.raises(ValueError, match="second cancelled" if change == "second" else "not clicked"):
+        computer.click(10, 40, double=True, stop=stop, expected_window=1)
+    assert sent == (list(computer._MOUSE_FLAGS["left"]) if change == "second" else [])
+
+
+def test_old_numbered_target_rechecked_after_first_batch_step(monkeypatch):
+    from PyQt6.QtGui import QImage
+    from src.ui.ai_tool_host import AiToolHost
+    from src.tools import computer
+
+    old = QImage(300, 200, QImage.Format.Format_RGB32)
+    old.fill(0)
+    new = old.copy()
+    new.fill(0xffffff)
+    # The post-action reference is already updated, but #1 came from the original map.
+    host = SimpleNamespace(_items={1: (20, 20, 60, 24, "Save")}, _ref=new, _item_source=(old, 42),
+                           _on_gui=lambda fn, *a: (new, 42), _map=lambda *a: "new map",
+                           _allowed=lambda *_: True, cancel=threading.Event())
+    host._stale_click = lambda *a: AiToolHost._stale_click(host, *a)
+    host._computer = lambda tool, args, approved: ("ok" if tool == "press_key"
+                                                   else AiToolHost._computer(host, tool, args, approved))
+    monkeypatch.setattr(computer, "ui_elements", lambda _: "20,20,60,24\tButton\tSave As")
+    out = AiToolHost._batch(host, [{"tool": "press_key", "keys": "tab"}, {"tool": "mouse_click", "id": 1}])
+    assert "not clicked" in out and out.endswith("stopped at step 2 of 2")
+    host._on_gui = lambda fn: (old, 43)
+    assert "window changed" in host._stale_click(50, 32, "Save", True)[0]
+    host._on_gui = lambda fn: None
+    assert "screen unavailable" in host._stale_click(50, 32, "Save", True)[0]
+
+
+def test_expected_outcome_waits_without_replaying_input(monkeypatch):
+    from src.ui import ai_tool_host as host
+
+    seen, actions, plans = iter(["Working", "Done"]), [], []
+    monkeypatch.setattr(host.computer, "front_state", lambda: (next(seen), False))
+    fake = SimpleNamespace(cancel=threading.Event(), _allowed=lambda k, text, *a: plans.append(text) or True,
+                           _computer=lambda name, *a, **kw: actions.append(name) or "ok")
+    fake.cancel.wait = lambda _: False
+    fake._wait_for_ui = lambda args: host.AiToolHost._wait_for_ui(fake, args)
+    steps = [{"tool": "press_key", "keys": "enter"}]
+    out = host.AiToolHost._batch(fake, steps, expect={"window_title": "Done"})
+    assert "Verified:" in out and actions == ["press_key"] and "Done" in plans[0]
+    fake._wait_for_ui = lambda args: "timeout after 1s"
+    out = host.AiToolHost._batch(fake, steps, expect={"control": "Done"})
+    assert out.startswith("error: steps ran") and "Do not replay" in out and len(actions) == 2
+    for bad in ({}, {"text": " "}, {"control": "Go", "timeout_s": True}, {"settle_ms": 30}, {"other": "bad"}):
+        assert host.AiToolHost._batch(fake, steps, expect=bad).startswith("error: expect")
+    assert len(plans) == len(actions) == 2
+    fake._computer = lambda name, *a, **kw: actions.append(name) or "error: button activation unconfirmed"
+    fake._wait_for_ui = lambda args: "window_title matched"
+    press = {"tool": "mouse_click", "name": "Confirm"}
+    out = host.AiToolHost._batch(fake, [press], expect={"window_title": "Done"})
+    assert "Verified: window_title matched" in out and len(actions) == 3
+    out = host.AiToolHost._batch(fake, [press, *steps], expect={"window_title": "Done"})
+    assert "stopped at step 1" in out and len(actions) == 4
+
+
+
+@pytest.mark.parametrize("status", ["invoked", "unsupported", "", "unavailable"])
+def test_native_button_never_repeats_uncertain_action(monkeypatch, status):
+    from PyQt6.QtGui import QImage
+    from src.ui import ai_tool_host as host
+
+    calls = []
+    fake = SimpleNamespace(cancel=threading.Event(), _on_gui=lambda fn: (QImage(400, 300, QImage.Format.Format_RGB32), 9))
+    monkeypatch.setattr(host.computer, "foreground_window", lambda: 9)
+    monkeypatch.setattr(host.computer, "ui_elements", lambda hwnd: "20,20,60,24\tButton\tConfirm")
+    monkeypatch.setattr(host.computer, "ours_at", lambda *a: False)
+    monkeypatch.setattr(host.computer, "uia_at", lambda *a: [("button", "Confirm")])
+    monkeypatch.setattr(host.computer, "invoke_control", lambda *a: calls.append(a) or status)
+    result = host.AiToolHost._find_click(fake, {"name": "Confirm"})
+    if status == "unsupported":
+        assert result == (50, 32)
+    else:
+        assert result.startswith("pressed" if status == "invoked" else "error")
+    assert host.AiToolHost._find_click(fake, {"name": "Confirm", "double": True}) == (50, 32)
+    assert host.AiToolHost._find_click(fake, {"name": "Confirm"}, invoke=False) == (50, 32)
+    assert len(calls) == 1
+
+
+def test_warm_worker_does_not_repeat_mutations_on_disconnect(monkeypatch):
+    from src.tools import warm_ps
+
+    worker = warm_ps._Worker()
+    worker.proc = SimpleNamespace(poll=lambda: None)
+    sent = []
+    monkeypatch.setattr(worker, "_ask", lambda *args: sent.append(args))
+    assert worker.run("action", {}, 1, retry=False) is None and len(sent) == 1
+    assert worker.run("query", {}, 1) is None and len(sent) == 3

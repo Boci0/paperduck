@@ -1452,7 +1452,7 @@ def test_cache_hits_cost_screenshot_batches_and_deepseek_balance(monkeypatch: py
             return "Screen 10x10."
 
         def take_image(self) -> str:
-            return "data:image/png;base64,AAAA"
+            return f"data:image/png;base64,AAAA{len(sent)}"
 
     monkeypatch.setattr(ai_assist, "_request", fake)
     reply = ask("https://api.example/v1", KEY, "m-batch", T, host=Host(), web=False)
@@ -1586,6 +1586,18 @@ def test_claude_cache_counts_writes_as_misses_and_voice_uses_same_cap(monkeypatc
     _, url, model = ai_assist.PRESETS["anthropic"]
     reply = ask(url, KEY, model, [{"role": "user", "content": "why?"}], web=False, voice_budget=768)
     assert reply.cache_input_tokens == 150 and reply.cache_rate == 50
+
+
+def test_stream_split_usage_retains_cache_and_replaces_running_counts():
+    import io
+    events = (b'data: {"usage":{"prompt_tokens":120,"prompt_cache_hit_tokens":80,"completion_tokens":1}}\n\n'
+              b'data: {"usage":{"completion_tokens_details":{"reasoning_tokens":2}}}\n\n'
+              b'data: {"usage":{"prompt_tokens":null,"completion_tokens":5,"completion_tokens_details":{}}}\n\n'
+              b'data: [DONE]\n\n')
+    usage = ai_assist._read_stream(io.BytesIO(events), lambda _: None)["usage"]
+    assert ai_assist._prompt_usage(usage) == (120, 80, True)
+    assert usage["completion_tokens"] == 5
+    assert usage["completion_tokens_details"]["reasoning_tokens"] == 2
 
 
 def test_stream_usage_only_event_cold_cache():
@@ -2126,3 +2138,11 @@ def test_all_reasoning_keeps_the_newest_rounds_when_the_run_is_long() -> None:
     assert out.startswith("... earlier rounds cut ...")
     assert out.endswith("new")
     assert len(out) <= ai_assist.MAX_REASONING_CHARS + len("... earlier rounds cut ...\n\n")
+
+
+@pytest.mark.parametrize("name", ["Explorer", "Edge", "Editor"])
+def test_deepseek_workflow_preserves_changed_frame_and_reuses_duplicate(name):
+    from scripts.deepseek_bench import workflow
+
+    assert workflow(name, False) == ([0, 1, 1, 1, 2], 640)
+    assert workflow(name, True) == ([0, 1, 1], 384)

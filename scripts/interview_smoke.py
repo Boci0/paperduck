@@ -90,8 +90,14 @@ def similarity(x, y):
                for i in range(-60, 61))
 
 
-def run(folder):
-    waves = synthesize(folder)
+def run(folder, *, mixed=False):
+    lines = [
+        "Macam mana nak design a rate limiter?",
+        "Tanpa database.",
+        "Boleh explain expected traffic?",
+        "Boleh you explain time complexity of a hash table lookup?",
+    ] if mixed else LINES
+    waves = synthesize(folder, lines)
     templates = [envelope(pcm(w)) for w in waves]
     app = QApplication.instance() or QApplication([])
     mic = threading.Event()
@@ -145,7 +151,7 @@ def run(folder):
                 if index == 3:
                     self.messages.put({"error": {"code": 503}})
                 else:
-                    self.messages.put({"serverContent": {"inputTranscription": {"text": LINES[index]}}})
+                    self.messages.put({"serverContent": {"inputTranscription": {"text": lines[index]}}})
 
         def recv_json(self):
             try:
@@ -157,7 +163,7 @@ def run(folder):
             pass
 
     def batch(url, key, data, model, *, cancel):
-        return LINES[identify(pcm(data))]
+        return lines[identify(pcm(data))]
 
     def answer(url, key, model, messages, **kwargs):
         assert model == "gemini-4-hydrogen"
@@ -180,7 +186,7 @@ def run(folder):
         QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
 
     def speak(i):
-        print("Other:", LINES[i], flush=True)
+        print("Other:", lines[i], flush=True)
         player = threading.Thread(target=winsound.PlaySound,
                                   args=(waves[i], winsound.SND_MEMORY | winsound.SND_NODEFAULT))
         player.start()
@@ -217,14 +223,14 @@ def run(folder):
             wait(lambda: bar._pending_auto is not None, "follow-up queued while busy")
             release.set()
             wait(lambda: len(requests) == 2 and chat._job is None, "linked answer finished")
-            assert LINES[0] in requests[0] and LINES[0] in requests[1]
-            assert "Update the answer" in requests[1] and LINES[1] in requests[1]
+            assert lines[0] in requests[0] and lines[0] in requests[1]
+            assert "Update the answer" in requests[1] and lines[1] in requests[1]
             mic.set()
             wait(lambda: any(e.speaker == "You" for e in bar.entries), "candidate speech captured", 10)
             assert len(requests) == 2 and bar._pending_auto is None
             speak(3)
             wait(lambda: len(requests) == 3 and chat._job is None, "fallback answer finished")
-            assert bar._clip_fallback and LINES[2] in requests[2] and LINES[3] in requests[2]
+            assert bar._clip_fallback and lines[2] in requests[2] and lines[3] in requests[2]
             assert [t["content"] for t in chat._history if t["role"] == "assistant"] == ANSWERS
             def rendered():
                 visible = [w.toPlainText().strip() for w in chat.findChildren(ai_chat.ChatText)
@@ -350,7 +356,9 @@ def live_turn(url, key, data, usage):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", help="Use paid Gemini calls with synthetic speech only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true", help="Use paid Gemini calls with synthetic speech only")
+    mode.add_argument("--mixed", action="store_true", help="Play English/Malay phrases with offline caption fixtures")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="paperduck-interview-") as tmp:
         if options.live:
@@ -362,4 +370,4 @@ if __name__ == "__main__":
                          "timeout", "network", "bad reply"}
                 raise SystemExit("Gemini request failed: " + (reason if reason in known else "provider error")) from None
         else:
-            run(Path(tmp))
+            run(Path(tmp), mixed=options.mixed)

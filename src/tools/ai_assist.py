@@ -985,7 +985,8 @@ def _read_stream(resp: Any, progress: Callable[[str], None]) -> dict[str, Any]:
     """
     text, thought, calls = [], [], {}
     ids: dict[str, int] = {}  # tool call id -> its slot in `calls`
-    model = usage = finish = None
+    model = finish = None
+    usage: dict[str, Any] = {}
     written = thinking = wire = 0  # characters kept so far, bytes read
     deadline = time.monotonic() + MAX_STREAM_S
     last_text_at = 0.0
@@ -1011,7 +1012,15 @@ def _read_stream(resp: Any, progress: Callable[[str], None]) -> dict[str, Any]:
             continue
         if event.get("error"):
             raise ValueError("bad reply")
-        model, usage = event.get("model") or model, event.get("usage") or usage
+        model = event.get("model") or model
+        # Usage snapshots can arrive in parts. Replace cumulative counts,
+        # preserving cache and reasoning details omitted from later events.
+        if isinstance(event.get("usage"), dict):
+            for name, value in event["usage"].items():
+                if isinstance(value, dict) and isinstance(usage.get(name), dict):
+                    usage[name].update({k: v for k, v in value.items() if v is not None})
+                elif value is not None:
+                    usage[name] = value
         choices = event.get("choices")
         for choice in choices[:1] if isinstance(choices, list) else []:
             if not isinstance(choice, dict):
@@ -2191,8 +2200,17 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                     used.append((tool_note(fn["name"], fn.get("arguments")), shown_result))
                     shot = _take_shot(host)
                     if shot:
+                        role = _shot_role(fn["name"], fn.get("arguments"))
+                        # Reuse only a single identical screen still present in this answer.
+                        # Never collapse reference images or change the order of multi-image results.
+                        if len(calls) == 1 and role != "ref" and shot_at and shot_at[-1][1] == role:
+                            previous = messages[shot_at[-1][0]]["content"]
+                            if (isinstance(previous, list) and len(previous) == 2
+                                    and previous[1].get("image_url", {}).get("url") == shot):
+                                messages[-1]["content"] += "\nScreen unchanged. Reuse the preceding image."
+                                continue
                         shots.append(shot)
-                        turn_roles.append(_shot_role(fn["name"], fn.get("arguments")))
+                        turn_roles.append(role)
                 _check(cancel)  # a stopped answer must not take steer text meant for the next one
                 if said := _steered(steer, host):
                     messages[-1] = {**messages[-1], "content": messages[-1]["content"] + said}

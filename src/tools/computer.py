@@ -194,15 +194,19 @@ def _move(x: int, y: int) -> None:
     time.sleep(0.05)
 
 
-def point_in_window(hwnd: int, x: int, y: int) -> bool:
-    """Check the actual window under a physical pixel, including child controls."""
+def _root_at(x: int, y: int) -> int:
     user = _user32()
     user.WindowFromPoint.argtypes = [wintypes.POINT]
     user.WindowFromPoint.restype = wintypes.HWND
     user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     user.GetAncestor.restype = wintypes.HWND
     child = user.WindowFromPoint(wintypes.POINT(x, y))
-    return bool(child and user.GetAncestor(child, 2) == hwnd)  # GA_ROOT
+    return int(user.GetAncestor(child, 2) or 0) if child else 0  # GA_ROOT
+
+
+def point_in_window(hwnd: int, x: int, y: int) -> bool:
+    """Check the actual window under a physical pixel, including child controls."""
+    return bool(hwnd and _root_at(x, y) == hwnd)
 
 
 def glide(x: int, y: int, hwnd: int, stop: threading.Event) -> bool:
@@ -224,12 +228,22 @@ def glide(x: int, y: int, hwnd: int, stop: threading.Event) -> bool:
     return not stop.is_set() and point_in_window(hwnd, x, y) and foreground_window() == hwnd
 
 
-def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
+def click(x: int, y: int, button: str = "left", double: bool = False,
+          stop: threading.Event | None = None, expected_window: int = 0) -> None:
     if button not in _MOUSE_FLAGS:
         raise ValueError("button is left, right or middle")
+    x, y = _check_point(x, y)
+    root = expected_window or _root_at(x, y)
+    if not root or (stop and stop.is_set()):
+        raise ValueError("click cancelled or target unavailable")
     _move(x, y)
     down, up = _MOUSE_FLAGS[button]
-    for _ in range(2 if double else 1):
+    for index in range(2 if double else 1):
+        # Hover can open a popup, and the first press can replace the window.
+        if ((stop and stop.is_set()) or cursor_pos() != (x, y) or _root_at(x, y) != root
+                or (expected_window and foreground_window() != expected_window)):
+            which = "first click sent, second cancelled" if index else "not clicked"
+            raise ValueError(f"{which}: stopped, pointer moved or target changed. Inspect the screen again.")
         _send(_mouse(down))
         time.sleep(0.03)
         _send(_mouse(up))
@@ -822,8 +836,12 @@ foreach ($e in $A::FromHandle([IntPtr]$Hwnd).FindAll([System.Windows.Automation.
     $r = $e.Current.BoundingRectangle
     if ([math]::Abs($r.X + $r.Width / 2 - $X) -le 3 -and [math]::Abs($r.Y + $r.Height / 2 - $Y) -le 3) {
         $p = $null
-        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); 'invoked' }
-        break
+        if (-not $e.Current.IsEnabled -or $e.Current.IsOffscreen) { 'unavailable'; return }
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+            $p.Invoke()
+            'invoked'
+        } else { 'unsupported' }
+        return
     }
 }
 """
@@ -837,11 +855,15 @@ def uia_at(x: int, y: int) -> list[tuple[str, str]]:
     return [(kind.casefold(), name) for kind, _tab, name in (line.partition("\t") for line in out.splitlines())]
 
 
-def uia_invoke(hwnd: int, x: int, y: int, name: str) -> bool:
-    """Press the control `name` centred at (x, y) without the mouse (for a target something else covers)."""
+def invoke_control(hwnd: int, x: int, y: int, name: str) -> str:
+    """Only 'unsupported' guarantees that a physical click can safely be attempted instead."""
     from src.tools import warm_ps
 
-    return (warm_ps.run("uia", _UIA_INVOKE_PS, {"Hwnd": hwnd, "X": x, "Y": y, "Name": name}, 10.0) or "").strip() == "invoked"
+    return (warm_ps.run("uia", _UIA_INVOKE_PS, {"Hwnd": hwnd, "X": x, "Y": y, "Name": name}, 10.0, False) or "").strip()
+
+
+def uia_invoke(hwnd: int, x: int, y: int, name: str) -> bool:
+    return invoke_control(hwnd, x, y, name) == "invoked"
 
 
 _UIA_FOCUS_PS = _UIA_HEAD + r"""
@@ -1015,7 +1037,20 @@ def focus_window(hwnd: int | None = None, title: str | None = None, exe: str | N
         if user32.IsIconic(wintypes.HWND(thwnd)):
             user32.ShowWindow(wintypes.HWND(thwnd), 9)
         _bring_to_front(user32, thwnd)
-    return f'{action} "{target["title"]}" ({target["exe"]})'
+    # Windows can decline foreground activation or open a modal instead.
+    # Do not let the rest of an approved batch type into a different window.
+    for attempt in range(4):
+        if action == "minimize":
+            confirmed = user32.IsIconic(wintypes.HWND(thwnd))
+        else:
+            confirmed = user32.GetForegroundWindow() == thwnd
+        if confirmed:
+            return f'{action} "{target["title"]}" ({target["exe"]})'
+        if attempt < 3:
+            time.sleep(0.05)
+    if action == "minimize":
+        return "error: window did not minimize. Check list_windows before retrying."
+    return "error: target did not gain focus. Check list_windows for a dialog or changed target before sending input."
 
 
 def _bring_to_front(user32: Any, hwnd: int) -> None:
@@ -1093,6 +1128,7 @@ if ($Name) {
         if ($target) { break }
     }
 }
+if ($Name -and -not $target) { 'ERR:named control moved or disappeared. Refresh screen_map'; return }
 if (-not $target) {
     try { $target = $A::FromPoint([System.Windows.Point]::new($X, $Y)) } catch { }
 }
@@ -1149,7 +1185,7 @@ def uia_action(hwnd: int, x: int, y: int, name: str, action: str, value: str = "
 
     roots = [*popup_windows(hwnd), hwnd] if hwnd else []
     out = (warm_ps.run("uia", _UIA_ACTION_PS,
-                       {"Roots": ",".join(str(r) for r in roots), "X": x, "Y": y, "Name": name, "Action": action, "Value": value}, 10.0) or "").strip()
+                       {"Roots": ",".join(str(r) for r in roots), "X": x, "Y": y, "Name": name, "Action": action, "Value": value}, 10.0, False) or "").strip()
     if out.startswith("OK:"):
         return True, out[3:]
     if out.startswith("ERR:"):

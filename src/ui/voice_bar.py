@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from PyQt6.QtCore import QAbstractNativeEventFilter, QCoreApplication, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -66,6 +66,7 @@ class _Turn:
     speaker: str
     wav: bytes
     ended: float
+    captured_at: float = field(default_factory=time.time)
     text: str | None = None
     latency: float | None = None
 
@@ -86,11 +87,17 @@ class _PowerEvents(QAbstractNativeEventFilter):
 
 # Direct requests from meeting audio. Mic prompts can be free-form.
 _ACTION = re.compile(
-    r"^(?:(?:please|now|okay|so|then|just|can you|could you|would you|let['’]s|boleh|tolong|sila)[, ]+)*"
+    r"^(?:(?:please|now|okay|okey|jadi|so|then|just|can you|could you|would you|let['’]s|"
+    r"boleh(?:kah)?(?: (?:awak|anda|kamu|you))?|tolong|sila)[, ]+)*"
     r"(?:click|select|type|enter|fill|replace|rename|change|edit|fix|add|insert|write|implement|"
     r"refactor|update|format|move|drag|open|scroll|highlight|remove|delete|copy|paste|"
-    r"klik|pilih|taip|isi|ubah|tukar|betulkan|tambah|tulis|buka|padam)\b", re.I,
+    r"klik|pilih|taip|isi|ubah|tukar|betulkan|tambah|tulis|buka|padam|salin|tampal|pindah|seret)\b", re.I,
 )
+
+
+_CORRECTION = re.compile(r"^(?:actually|no[, ]+instead|correction|i mean|maksud saya|sebenarnya|silap)[, :]+(.+)$", re.I)
+_NEXT_STEP = re.compile(r"^(?:and then|then|next|selepas itu|lepas tu|kemudian)[, :]+(.+)$", re.I)
+_CANCEL_OFFER = re.compile(r"(?:cancel that|never mind|nevermind|batalkan|tak jadi)[.!?]*", re.I)
 
 
 class VoiceBar(QWidget):
@@ -120,6 +127,7 @@ class VoiceBar(QWidget):
         self._is_chat_busy = is_chat_busy
         self._entries: list[TranscriptEntry] = []
         self._offer = ""
+        self._offer_steps: list[str] = []
         self._offer_speaker = ""
         self._action_running = False
         self._pressed_offer = None
@@ -494,6 +502,7 @@ class VoiceBar(QWidget):
 
     def dismiss_offer(self) -> None:
         self._offer = self._offer_speaker = ""
+        self._offer_steps.clear()
         self._heard.clear()
         if not self._action_running and not self._actions.isHidden():
             self._actions.hide()
@@ -927,7 +936,8 @@ class VoiceBar(QWidget):
             if ready.text:
                 self._stt_seconds = ready.latency
                 self._render_stats()
-                self.add_transcript(ready.speaker, ready.text)
+                # Queue delay must not change which phrases form a single request.
+                self.add_transcript(ready.speaker, ready.text, now=ready.captured_at)
 
     def clear_transcript(self) -> None:
         # Clearing text must not activate a source that came back after a disconnect.
@@ -1023,8 +1033,13 @@ class VoiceBar(QWidget):
             post("status", turn.speaker, f"Transcribing {turn.speaker}...")
             try:
                 text = transcribe_wav(turn.wav, backend=backend, cancel=stop)
-            except Exception:
-                post("error", turn.speaker, "Transcription failed. Check connection and Setup.")
+            except Exception as exc:
+                message = {
+                    "bad key": "Speech key rejected. Check Setup.",
+                    "rate limited": "Speech rate limit reached. Try again shortly.",
+                    "network": "Speech service unreachable. Check your connection.",
+                }.get(str(exc), "Transcription failed. Check connection and Setup.")
+                post("error", turn.speaker, message)
                 text = ""
             post("final", turn.speaker, (turn, text))
             del turn
@@ -1092,8 +1107,6 @@ class VoiceBar(QWidget):
         elif kind == "live_final":
             key = clean_transcript(str(value)).casefold().rstrip(".!?")
             previous, at = self._last_final.get(speaker, ("", 0.0))
-            if key == previous and 0 <= time.time() - at <= 1.5:
-                return
             self._attempt = 0
             self._mode = "Gemini Live"
             self._reason = ""
@@ -1102,6 +1115,10 @@ class VoiceBar(QWidget):
                     self._finish_turn(turn, str(value))
                     break
             else:
+                # Only discard unsolicited replays here. A queued clip must
+                # drain even if add_transcript suppresses its duplicate text.
+                if key == previous and 0 <= time.time() - at <= 1.5:
+                    return
                 self._early_final.add(speaker)
                 early = _Turn(speaker, b"", time.monotonic())
                 self._waiting.append(early)
@@ -1140,6 +1157,32 @@ class VoiceBar(QWidget):
         else:
             sb.setValue(position)
 
+    def _update_offer(self, speaker: str, clean: str, merged: bool, recent: bool) -> None:
+        """Edit only the review card. Preserve the verbatim transcript and require a fresh click."""
+        linked = recent and self._offer_speaker == speaker and bool(self._offer_steps)
+        correction = _CORRECTION.match(clean)
+        step = _NEXT_STEP.match(clean)
+        if _CANCEL_OFFER.fullmatch(clean):
+            if self._offer_speaker == speaker:
+                self.dismiss_offer()
+            return
+        if linked and correction and _ACTION.match(correction[1]):
+            self._offer_steps[-1] = correction[1]
+        elif linked and (merged or (step and _ACTION.match(step[1]))):
+            self._offer_steps.append(clean)
+        elif speaker == "You" or _ACTION.match(clean):
+            self._offer_steps = [clean]
+        else:
+            if self._offer_speaker == "Other":
+                self.dismiss_offer()
+            return
+        self._offer_speaker = speaker
+        self._offer = " ".join(self._offer_steps)
+        self._heard.setPlainText(f"{speaker}: {self._offer}")
+        if self._actions.isHidden():
+            self._actions.show()
+            self.resized.emit()
+
     def add_transcript(self, speaker: str, text: str, *, now: float | None = None) -> bool:
         """Append or link one transcribed chunk and trigger/queue auto-answer when Other asks a question."""
         clean = clean_transcript(text)
@@ -1161,16 +1204,8 @@ class VoiceBar(QWidget):
             answered_turn_id=self._answered_turn_id,
         )
         if not self._action_running:
-            continuing = merged and self._offer_speaker == speaker and bool(self._offer)
-            if speaker == "You" or _ACTION.match(clean) or continuing:
-                self._offer_speaker = speaker
-                self._offer = f"{self._offer} {clean}" if continuing else clean
-                self._heard.setPlainText(f"{speaker}: {self._offer}")
-                if self._actions.isHidden():
-                    self._actions.show()
-                    self.resized.emit()
-            elif self._offer_speaker == "Other":
-                self.dismiss_offer()
+            same_speaker = merged or (len(self._entries) > 1 and self._entries[-2].speaker == speaker)
+            self._update_offer(speaker, clean, merged, same_speaker and 0 <= now - at <= 12)
         if self._toggle.isChecked():
             self._render_transcript()
         if len(self._entries) == 1 and not merged and not self._offer and self._edit_btn.isHidden():

@@ -729,7 +729,8 @@ def test_spoken_prompt_draft_requires_click(chat, interview):
     assert bar._offer == "A new request"
 
 
-@pytest.mark.parametrize("line", ["Could you rename the heading?", "Tolong tukar nama ini"])
+@pytest.mark.parametrize("line", ["Could you rename the heading?", "Tolong tukar nama ini",
+                                  "Boleh awak salin tajuk ini", "Jadi, boleh you paste dekat sini"])
 def test_action_offer_follows_requested_turn(chat, line):
     bar = chat._voice_bar
     bar._auto_chk.setChecked(False)
@@ -953,6 +954,8 @@ def test_deepseek_only_speech_and_pinned_provider(monkeypatch):
     keys[ai_assist.PRESETS["gemini"][1]] = "second"
     assert voice_stt.resolve_stt_backend()[0] == "gemini"
     assert voice_stt.resolve_stt_backend(url, "deepseek-flash") == backend
+    assert voice_stt.resolve_stt_backend("https://api.deepseek.com/", "deepseek-flash") == backend
+    assert voice_stt.resolve_stt_backend("https://api.deepseek.com.example.org/v1")[0] == "gemini"
     assert voice_stt.resolve_stt_backend(provider="deepseek") == backend
     calls = []
 
@@ -989,3 +992,99 @@ def test_provider_switch_and_deepseek_voice_budget(monkeypatch):
                       thinking="off", voice_budget=768, web=web)
     assert bodies[0]["max_tokens"] == 768 and "tools" not in bodies[0]
     assert bodies[1]["max_tokens"] > 768 and "tools" in bodies[1]
+
+
+def test_delayed_deepseek_clips_keep_separate_action_offers(audio_session, monkeypatch):
+    from src.ui import voice_bar
+
+    bar, _, _ = audio_session
+    bar._speech.setCurrentIndex(bar._speech.findData("deepseek"))
+    sent = []
+
+    def transcribe(wav, *, backend, cancel):
+        sent.append(backend[0])
+        return wav.decode()
+
+    monkeypatch.setattr(voice_bar, "transcribe_wav", transcribe)
+    bar.start_listening()
+    assert bar._live_stt is None
+    bar._capture._on_utterance("You", b"Open editor", 1)
+    bar._waiting[0].captured_at -= 10
+    bar._capture._on_utterance("You", b"Open calendar", 1)
+    until(lambda: not bar._waiting)
+    assert sent == ["deepseek", "deepseek"]
+    assert len(bar.entries) == 2 and bar._offer == "Open calendar"
+
+
+def test_repeated_live_caption_drains_its_clip(audio_session):
+    bar, _, _ = audio_session
+    bar.start_listening()
+    for line in ("Okay.", "Okay!", "New question"):
+        bar._capture._on_utterance("Other", b"clip", 1)
+        bar._live_stt._on_final("Other", line)
+        assert not bar._waiting
+    assert bar.entries[-1].text == "Okay. New question"
+
+
+@pytest.mark.parametrize("line", ["Okay, boleh you hear me now?", "Boleh dengar suara saya tak?",
+                                  "Can you nampak skrin saya?", "So, boleh awak", "Boleh explain tanpa"])
+def test_mixed_checks_and_fragments_do_not_trigger_paid_followups(line):
+    assert not voice_stt.should_auto_answer("Other", line)
+    assert voice_stt.classify_turn("Other", "Explain the algorithm. " + line, line,
+                                   already_answered_turn=True) == "context"
+
+
+def test_mixed_split_question_after_answer():
+    entries = [voice_stt.TranscriptEntry("Other", "What is a queue?", 1, 1)]
+    for chunk in ("So, boleh awak", "explain FIFO"):
+        entry, merged = voice_stt.append_linked_entry(entries, "Other", chunk, now=2, answered_turn_id=1)
+    assert merged and entry.turn_id == 2 and entry.text == "So, boleh awak explain FIFO"
+    assert voice_stt.classify_turn("Other", entry.text, chunk, already_answered_turn=False) == "answer"
+
+
+@pytest.mark.parametrize("error, expected", [("rate limited", "rate limit"), ("bad key", "key rejected"),
+                                             ("private service detail", "Transcription failed")])
+def test_clip_errors_are_actionable_and_private(audio_session, monkeypatch, error, expected):
+    from src.ui import voice_bar
+
+    bar, _, _ = audio_session
+    bar._speech.setCurrentIndex(bar._speech.findData("deepseek"))
+
+    def fail(*args, **kwargs):
+        raise ValueError(error)
+
+    monkeypatch.setattr(voice_bar, "transcribe_wav", fail)
+    bar.start_listening()
+    bar._capture._on_utterance("Other", b"clip", 1)
+    until(lambda: not bar._waiting)
+    assert expected in bar._status.text() and "private" not in bar._status.text()
+
+
+@pytest.mark.parametrize("speaker", ["You", "Other"])
+def test_multistep_review_corrects_only_last_action(chat, speaker):
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(False)
+    bar.add_transcript(speaker, "Open the editor.", now=10)
+    bar.add_transcript(speaker, "Kemudian taip hello.", now=18)
+    bar._remember_offer()
+    fired = []
+    bar.action_requested.connect(lambda *args: fired.append(args))
+    bar.add_transcript(speaker, "Maksud saya, taip hi.", now=19)
+    assert bar._offer == "Open the editor. taip hi."
+    assert "hello" in bar.entries[-1].text
+    bar._run_offer()
+    assert not fired and not chat._history
+    bar.add_transcript(speaker, "Tak jadi.", now=20)
+    assert not bar._offer and bar._actions.isHidden()
+
+
+def test_spoken_correction_does_not_cross_speakers_or_long_pauses(chat):
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(False)
+    bar.add_transcript("You", "Open editor", now=10)
+    bar.add_transcript("Other", "Actually, open browser", now=11)
+    assert bar._offer == "Open editor"
+    bar.add_transcript("You", "Then type test", now=12)
+    assert bar._offer == "Then type test"
+    bar.add_transcript("You", "Then open notes", now=30)
+    assert bar._offer == "Then open notes"
