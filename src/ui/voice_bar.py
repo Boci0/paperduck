@@ -95,9 +95,9 @@ _ACTION = re.compile(
 )
 
 
-_CORRECTION = re.compile(r"^(?:actually|no[, ]+instead|sorry[, ]+i mean|correction|i mean|maksud saya|sebenarnya|silap)[, :]+(.+)$", re.I)
-_NEXT_STEP = re.compile(r"^(?:and then|then|next|after that|selepas itu|lepas tu|lepas itu|kemudian|seterusnya|pastu)[, :]+(.+)$", re.I)
-_CANCEL_OFFER = re.compile(r"(?:cancel that|cancel the request|never mind|nevermind|batalkan(?: itu)?|tak jadi|tak payah)[.!?]*", re.I)
+_CORRECTION = re.compile(r"^(?:actually|no[, ]+instead|sorry[, ]+i mean|correction|i mean|maksud saya|bukan[, ]+maksud saya|sebenarnya|silap|sorry[, ]+instead)[, :]+(.+)$", re.I)
+_NEXT_STEP = re.compile(r"^(?:and then|then|next|after that|selepas itu|lepas tu terus|lepas tu|lepas itu|kemudian|seterusnya|pastu|dan kemudian|and also)[, :]+(.+)$", re.I)
+_CANCEL_OFFER = re.compile(r"(?:cancel that|cancel the request|never mind|nevermind|batalkan(?: itu| semua)?|tak jadi|tak payah|cancel all|stop that|berhenti)[.!?]*", re.I)
 
 
 class VoiceBar(QWidget):
@@ -502,6 +502,7 @@ class VoiceBar(QWidget):
 
     def dismiss_offer(self) -> None:
         self._offer = self._offer_speaker = ""
+        self._pressed_offer = None
         self._offer_steps.clear()
         self._heard.clear()
         if not self._action_running and not self._actions.isHidden():
@@ -1166,7 +1167,12 @@ class VoiceBar(QWidget):
             if self._offer_speaker == speaker:
                 self.dismiss_offer()
             return
-        if linked and correction and _ACTION.match(correction[1]):
+        if linked and re.fullmatch(r"(?:undo last step|remove last step|buang langkah terakhir|batal langkah terakhir)[.!?]*", clean, re.I):
+            self._offer_steps.pop()
+            if not self._offer_steps:
+                self.dismiss_offer()
+                return
+        elif linked and correction and _ACTION.match(correction[1]):
             self._offer_steps[-1] = correction[1]
         elif linked and (merged or (step and _ACTION.match(step[1]))):
             self._offer_steps.append(clean)

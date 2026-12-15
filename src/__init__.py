@@ -1,4 +1,4 @@
 ﻿"""Paperduck desktop companion package."""
 
-__version__ = "3.3.3-beta.3"
+__version__ = "3.3.3-beta.4"
 

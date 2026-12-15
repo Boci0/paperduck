@@ -20,7 +20,7 @@ from src.tools.ai_tools import find_control
 from src.ui.ai_tool_host import AiToolHost
 
 
-def exercise(window, marker, label, outcome, destination):
+def exercise(window, marker, label, outcome, destination, *, late=False):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         matches = [w for w in computer.list_windows() if marker in w["title"]]
@@ -52,8 +52,20 @@ def exercise(window, marker, label, outcome, destination):
     steps = [dict(tool="wait_for_ui", window_title=marker, exact_control=label, timeout_s=5), step]
     results = []
     started = time.monotonic()
-    worker = threading.Thread(target=lambda: results.append(
-        host._batch(steps, expect={"window_title": outcome, "exact_control": destination, "timeout_s": 5})), daemon=True)
+
+    def dispatch():
+        goal = {"window_title": outcome, "exact_control": destination}
+        result = host._batch(steps, expect={**goal, "timeout_s": 1 if late else 5})
+        if late:
+            if not result.startswith("error: steps ran") or "timeout after" not in result:
+                results.append("Expected a timeout after dispatch")
+                return
+            observed = host._wait_for_ui({**goal, "timeout_s": 6})
+            if not observed.startswith(("timeout", "error")):
+                result = "Verified: " + observed
+        results.append(result)
+
+    worker = threading.Thread(target=dispatch, daemon=True)
     worker.start()
     while worker.is_alive() and time.monotonic() - started < 20:
         QTest.qWait(20)
@@ -92,6 +104,8 @@ def run():
         folder.mkdir(parents=True)
         child = folder / ("Child-" + suffix)
         child.mkdir()
+        sentinel = root / "untouched.txt"
+        sentinel.write_bytes(b"unchanged")
         os.startfile(root)
         try:
             exercise(window, root.name, folder.name, folder.name, child.name)
@@ -101,27 +115,41 @@ def run():
             if hwnd and any(n in computer.window_state(hwnd)[0] for n in (root.name, folder.name)):
                 computer.press(computer.parse_keys("ctrl+w"))
                 QTest.qWait(300)
+        assert sentinel.read_bytes() == b"unchanged" and child.is_dir()
         page = Path(tmp) / "sample.html"
         destination = "Receipt-" + suffix
         page.write_text(f"""<title>{start}</title><button onclick="document.title='{end}';
-            this.disabled=true;setTimeout(()=>document.querySelector('#result').textContent='{destination}',850)">
-            {button}</button><button id="result">{destination}-pending</button>""")
+            window.count=(window.count||0)+1;this.disabled=true;
+            setTimeout(()=>document.querySelector('dialog').showModal(),2300)">
+            {button}</button><button>{destination}-pending</button>
+            <dialog><p>Request complete</p><button id="result">{destination}</button></dialog>""")
         # A dedicated Edge profile keeps the fixture separate from normal browsing.
         browser = subprocess.Popen(["node", "-e", """
 const {chromium} = require('playwright');
 (async () => {
  const browser = await chromium.launch({channel:'msedge',headless:false,args:['--force-renderer-accessibility']});
  try {
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const other = await context.newPage();
+  await other.setContent('<title>Unrelated</title><input value="unchanged">');
+  const page = await context.newPage();
   await page.goto(process.argv[1]);
   await new Promise(resolve => {process.stdin.once('data',resolve);setTimeout(resolve,45000).unref()});
- } finally {await browser.close();process.exit(0)}
+  if (await page.evaluate(() => window.count) !== 1 ||
+      !await page.locator('dialog[open]').isVisible() ||
+      await page.locator('#result').innerText() !== process.argv[2] ||
+      await other.locator('input').inputValue() !== 'unchanged' || await other.title() !== 'Unrelated')
+    throw Error('Unexpected dispatch count, receipt or background tab change');
+  console.log('PASS Edge single dispatch after timeout, delayed receipt and unchanged other tab');
+ } finally {await browser.close()}
 })();
-""", page.as_uri()], stdin=subprocess.PIPE)
+""", page.as_uri(), destination], stdin=subprocess.PIPE)
         try:
-            exercise(window, start, button, end, destination)
+            exercise(window, start, button, end, destination, late=True)
         finally:
             browser.communicate(b"close", timeout=10)
+        if browser.returncode:
+            raise RuntimeError("Independent Edge checks failed")
     warm_ps.close_all()
     window.close()
     app.processEvents()

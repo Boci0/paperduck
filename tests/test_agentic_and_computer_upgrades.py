@@ -438,3 +438,32 @@ def test_cancelled_batch_does_not_prompt_or_dispatch():
     fake = SimpleNamespace(cancel=threading.Event())
     fake.cancel.set()
     assert AiToolHost._batch(fake, [dict(tool="press_key", keys="enter")]) == "error: stopped by the user"
+
+
+def test_control_only_wait_rejects_tab_switch_and_late_popup(monkeypatch):
+    from src.ui import ai_tool_host as h
+
+    states = iter([("Tab A", False), ("Tab B", False), ("Tab B", False), ("Tab B", True),
+                   ("Tab B", False), ("Tab B", False)])
+    monkeypatch.setattr(h.computer, "front_app", lambda: 7)
+    monkeypatch.setattr(h.computer, "front_state", lambda: next(states))
+    monkeypatch.setattr(h.computer, "ui_elements", lambda hwnd, **kw: "1,1,10,10\tButton\tNext")
+    fake = SimpleNamespace(cancel=threading.Event())
+    fake.cancel.wait = lambda _: False
+    assert "appeared" in h.AiToolHost._wait_for_ui(fake, {"exact_control": "Next"})
+    assert next(states, None) is None
+
+
+def test_mapped_move_requires_unique_label_even_with_pixel_match(monkeypatch):
+    from src.ui import ai_tool_host as h
+    from PyQt6.QtGui import QImage
+
+    img = QImage(300, 200, QImage.Format.Format_RGB32)
+    fake = SimpleNamespace(_item_source=(img, 7), _on_gui=lambda fn: (img, 7), _map=lambda *a: "new")
+    monkeypatch.setattr(h, "spot_changed", lambda *a: True)
+    monkeypatch.setattr(h, "follow", lambda *a: (60, 30))
+    row = "50,20,20,20\tButton\tConfirm"
+    monkeypatch.setattr(h.computer, "ui_elements", lambda hwnd: row + "\n80,20,20,20\tButton\tConfirm")
+    assert "not clicked" in h.AiToolHost._stale_click(fake, 50, 30, "Confirm", True)[0]
+    monkeypatch.setattr(h.computer, "ui_elements", lambda hwnd: row)
+    assert h.AiToolHost._stale_click(fake, 50, 30, "Confirm", True)[1:] == (60, 30)

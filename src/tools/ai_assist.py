@@ -1349,6 +1349,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
     reasoning: list[str] = []
     used: list[tuple[str, str]] = []
     tool_rounds = hits = measured = 0
+    recovery = _UIRecovery(progress)
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     # set once a tool has returned the user's own data; a sub-agent (`local_data`) starts set: its task may hold some
     read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
@@ -1367,7 +1368,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
         if voice_budget > 0 and host is None and not web:
             body["max_tokens"] = min(voice_budget, body["max_tokens"])
         _check(cancel)
-        if tools and (tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or paid >= MAX_ANSWER_TOKENS):  # same tool list (thinking is bound to it), but answer-only
+        if tools and (tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or recovery.blocked >= STEER_STOP or paid >= MAX_ANSWER_TOKENS):  # same tool list (thinking is bound to it), but answer-only
             body["tool_choice"] = {"type": "none"}
         data = _request(base_url, key, "/messages", body, timeout or THINKING_TIMEOUT_S, progress, bool(used))
         try:
@@ -1404,7 +1405,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
                     uses = [b for b in blocks if b.get("type") == "tool_use"]
                 ready = [None] * len(uses) if bad or cut else _run_calls(
                     [(b["name"], b.get("input")) for b in uses], host, _grow_seen(seen_buf, turns) if read_local else None, progress)
-                ui_blocked = False
+                ui_blocked = recovery.observe_first
                 for b, out in zip(uses, ready):
                     _check(cancel)
                     if cut:
@@ -1414,8 +1415,11 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
                                "send the call again with a JSON object")
                     elif ui_blocked and b["name"] in _UI_WRITES:
                         out = _UI_SKIPPED
+                    elif refusal := recovery.refusal(b["name"], b.get("input")):
+                        out = refusal
                     elif out is None:
                         out = _run_tool(b["name"], b.get("input"), host, _grow_seen(seen_buf, turns) if read_local else None)
+                    recovery.record(b["name"], b.get("input"), out)
                     ui_blocked = ui_blocked or _ui_failed(b["name"], out)
                     read_local = read_local or b["name"] in LOCAL_DATA_TOOLS or MCP_SEP in b["name"]
                     _note_outside(host, b["name"])
@@ -1464,7 +1468,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
         if ((v_open := getattr(host, "verify_open", "")) and isinstance(v_open, str)
                 and verify_pushes < MAX_VERIFY_PUSHES
                 and (verify_pushes == 0 or cur_edit_gen > last_verify_gen)
-                and tool_rounds < MAX_TOOL_ROUNDS and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
+                and tool_rounds < MAX_TOOL_ROUNDS and not _stuck(fails) and recovery.blocked < STEER_STOP and paid < MAX_ANSWER_TOKENS):
             verify_pushes += 1
             last_verify_gen = cur_edit_gen
             turns = [*turns, {"role": "assistant", "content": blocks or [{"type": "text", "text": text or "(no text)"}]},
@@ -1850,6 +1854,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
     reasoning: list[str] = []
     used: list[tuple[str, str]] = []
     tool_rounds = hits = measured = 0
+    recovery = _UIRecovery(progress)
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
     _note_outside(host, messages=messages)
@@ -1870,7 +1875,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
         if fails[0] >= 2 and level in ("off", "low"):
             level = fit_thinking(base_url, "medium", model)
         thinks = level in THINKING_LEVELS and level != "off"
-        answer_only = tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or paid >= MAX_ANSWER_TOKENS
+        answer_only = tool_rounds >= MAX_TOOL_ROUNDS or _stuck(fails) or recovery.blocked >= STEER_STOP or paid >= MAX_ANSWER_TOKENS
         tools = _gemini_tools(host, web and not answer_only, google_search=google_search)
         gen_cfg: dict[str, Any] = {
             "max_output_tokens": MAX_THINKING_TOKENS if thinks else MAX_REPLY_TOKENS,
@@ -1954,7 +1959,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                               for c in calls]
                 ready = [None] * len(calls) if bad else _run_calls(
                     call_pairs, host, _grow_gemini_seen(seen_buf, history) if read_local else None, progress)
-                ui_blocked = False
+                ui_blocked = recovery.observe_first
                 for c, out in zip(calls, ready):
                     _check(cancel)
                     cid = str(c.get("id") or "")
@@ -1965,9 +1970,12 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
                                "send the call again with a JSON object")
                     elif ui_blocked and cname in _UI_WRITES:
                         out = _UI_SKIPPED
+                    elif refusal := recovery.refusal(cname, cargs):
+                        out = refusal
                     elif out is None:
                         out = (_run_tool(cname, cargs, host, _grow_gemini_seen(seen_buf, history) if read_local else None)
                                if host is not None else _run_web(cname, cargs))
+                    recovery.record(cname, cargs, out)
                     ui_blocked = ui_blocked or _ui_failed(cname, out)
                     read_local = read_local or cname in LOCAL_DATA_TOOLS or MCP_SEP in cname
                     _note_outside(host, cname)
@@ -2034,7 +2042,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
         if ((v_open := getattr(host, "verify_open", "")) and isinstance(v_open, str)
                 and verify_pushes < MAX_VERIFY_PUSHES
                 and (verify_pushes == 0 or cur_edit_gen > last_verify_gen)
-                and tool_rounds < MAX_TOOL_ROUNDS and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
+                and tool_rounds < MAX_TOOL_ROUNDS and not _stuck(fails) and recovery.blocked < STEER_STOP and paid < MAX_ANSWER_TOKENS):
             verify_pushes += 1
             last_verify_gen = cur_edit_gen
             v_step = {"type": "user_input", "content": [{"type": "text", "text": VERIFY_NOTE.format(v_open[:600])}]}
@@ -2072,10 +2080,11 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
     paid = 0  # billable tokens (see _billable)
     last_prompt = 0
     used: list[tuple[str, str]] = []
-    last_map = ""
+    recent_maps: list[tuple[str, int]] = []
     screen_pending = False
     shot_at: list[tuple[int, str]] = []  # (index in `messages`, shot role) of screenshot messages still sent
     cached, measured, cost, estimate = 0, 0, 0.0, 0.0
+    recovery = _UIRecovery(progress)
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     blind_told = wrapped = pushed = False
     verify_pushes = 0
@@ -2100,7 +2109,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                                 **thinking_params(base_url, level, model)}
         if voice_budget > 0 and host is None and not web:
             body["max_tokens"] = min(voice_budget, body["max_tokens"])
-        offer = (tools and round_ < cap and not _stuck(fails) and paid < MAX_ANSWER_TOKENS
+        offer = (tools and round_ < cap and not _stuck(fails) and recovery.blocked < STEER_STOP and paid < MAX_ANSWER_TOKENS
                  and not wrapped)
         if offer or (tools and used and is_deepseek(base_url)):
             body["tools"] = [*((SEARCH_TOOL, FETCH_TOOL) if web else ()), *(host.specs if host else [])]
@@ -2177,7 +2186,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                 ready = [None] * len(calls) if cut else _run_calls(
                     named, host, _grow_seen(seen_buf, messages) if read_local else None, progress)
                 turn_roles: list[str] = []
-                ui_blocked = False
+                ui_blocked = recovery.observe_first
                 for call, result in zip(calls, ready):
                     _check(cancel)
                     fn = call["function"]
@@ -2185,21 +2194,29 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                         result = CUT_CALL_NOTE
                     elif ui_blocked and fn["name"] in _UI_WRITES:
                         result = _UI_SKIPPED
+                    elif refusal := recovery.refusal(fn["name"], fn.get("arguments")):
+                        result = refusal
                     elif result is None:
                         seen = _grow_seen(seen_buf, messages) if read_local else None
                         if progress is not None:
                             progress(f"Running {fn['name']}")
                         result = _run_tool(fn["name"], fn.get("arguments"), host, seen)
+                    recovery.record(fn["name"], fn.get("arguments"), result)
                     ui_blocked = ui_blocked or _ui_failed(fn["name"], result)
                     last = round_ == cap - 1 and call is calls[-1]  # the next round sends no tools
                     shown_result = _offload_output(fn["name"], result)
                     # Keep the first complete map in the unchanged prefix. Always run the
                     # observation and compare the image independently of the control list.
                     wire_result = shown_result
-                    if fn["name"] == "screen_map":
-                        if len(shown_result) > 256 and shown_result == last_map and not _failed(result):
-                            wire_result = "Map unchanged. Reuse the previous screen_map text."
-                        last_map = shown_result
+                    remember_map = False
+                    if fn["name"] == "screen_map" and len(shown_result) > 256 and not _failed(result):
+                        for prior, index in reversed(recent_maps):
+                            message_ref = messages[index]
+                            if prior == shown_result and message_ref["content"].startswith(prior):
+                                wire_result = f"Map unchanged from screen_map call {message_ref['tool_call_id']}. Reuse its text."
+                                break
+                        else:
+                            remember_map = True
                     # last round: the answer-only note alone (it already says the span is over). Otherwise the pace
                     # note when due, plus a short countdown so the model can pace itself instead of being told late.
                     end_note = (last_note(cap) if last
@@ -2209,6 +2226,8 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": wire_result + _steer(fn["name"], _call_key(fn["name"], fn.get("arguments")), result, fails, paid)
                                      + end_note})
+                    if remember_map:
+                        recent_maps = [*recent_maps[-3:], (shown_result, len(messages) - 1)]
                     read_local = read_local or fn["name"] in LOCAL_DATA_TOOLS or MCP_SEP in fn["name"]
                     _note_outside(host, fn["name"])
                     used.append((tool_note(fn["name"], fn.get("arguments")), shown_result))
@@ -2298,7 +2317,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
         if ((v_open := getattr(host, "verify_open", "")) and isinstance(v_open, str)
                 and verify_pushes < MAX_VERIFY_PUSHES
                 and (verify_pushes == 0 or cur_edit_gen > last_verify_gen)
-                and round_ < cap and not _stuck(fails) and paid < MAX_ANSWER_TOKENS):
+                and round_ < cap and not _stuck(fails) and recovery.blocked < STEER_STOP and paid < MAX_ANSWER_TOKENS):
             verify_pushes += 1
             last_verify_gen = cur_edit_gen
             messages += [{"role": "assistant", "content": reply.text or "(no text)"},
@@ -2345,7 +2364,84 @@ def _stuck(state: list[Any]) -> bool:
 
 
 _UI_WRITES = COMPUTER_TOOLS | {"computer_batch", "browser_click", "browser_type", "browser_navigate", "browser_eval", "type_login"}
-_UI_SKIPPED = "Skipped: an earlier UI step failed. Inspect the current state and resume from the first unfinished step."
+_UI_SKIPPED = "Skipped: an earlier UI step failed. Call screen_map or wait_for_ui alone, then resume from the first unfinished step."
+
+
+def _ui_steps(name: str, raw: Any) -> list[dict]:
+    try:
+        args = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if not isinstance(args, dict):
+        return []
+    steps = args.get("steps") if name == "computer_batch" else [{**args, "tool": name}]
+    return steps if isinstance(steps, list) and all(
+        isinstance(s, dict) and isinstance(s.get("tool"), str) for s in steps) else []
+
+
+@dataclass
+class _UIRecovery:
+    """One answer only. Never dispatch or silently rewrite a proposed retry."""
+    progress: Callable[[str], None] | None = None
+    observe_first: bool = False
+    protected: set[str] = field(default_factory=set)
+    pending: list[dict] = field(default_factory=list)
+    unchecked: int = 0
+    blocked: int = 0
+
+    def refusal(self, name: str, raw: Any) -> str:
+        if name not in _UI_WRITES:
+            return ""
+        steps = _ui_steps(name, raw)
+        if any(_call_key("", s) in self.protected for s in steps):
+            return ("error: this input already ran or may have completed. Inspect the outcome and send only "
+                    "unfinished steps. If the same input is essential, stop and ask the user.")
+        if self.unchecked >= LOOP_CALLS and any(s.get("tool") in ("mouse_click", "ui_action") for s in steps):
+            return ("error: repeated clicks without a verified outcome. Check the actual result with wait_for_ui "
+                    "using destination text or a unique control. If unreadable, stop and report what remains.")
+        return ""
+
+    def record(self, name: str, raw: Any, result: str) -> None:
+        if name in _UI_WRITES and (result == _UI_SKIPPED or result.startswith(
+                ("error: this input already ran", "error: repeated clicks"))):
+            self.blocked += 1
+            if self.progress:
+                self.progress("Input paused. Checking the last action before continuing.")
+            return
+        if _ui_failed(name, result):
+            self.observe_first = True
+            if self.progress:
+                self.progress("Desktop step failed. Waiting for a fresh view.")
+            # A separate wait may time out after the preceding input already succeeded.
+            steps = self.pending
+            if name == "computer_batch":
+                batch = _ui_steps(name, raw)
+                stop = re.search(r"error: stopped at step (\d+) of \d+$", result)
+                if stop:
+                    steps = batch[:int(stop[1]) - 1]
+                    if "activation unconfirmed" in result or "UIA action failed" in result:
+                        steps = batch[:int(stop[1])]
+                elif result.startswith("error: steps ran"):
+                    steps = batch
+            elif result.startswith(("error: button activation unconfirmed", "error: UIA action failed")):
+                steps = _ui_steps(name, raw)
+            self.protected.update(_call_key("", s) for s in steps
+                                  if s.get("tool") not in ("wait", "wait_for_ui", "focus_window", "mouse_hover"))
+            self.pending = []
+        elif name in ("screen_map", "peek_region", "read_screen", "wait_for_ui") and result.strip() and not _failed(result):
+            self.observe_first = False
+            self.pending = []
+            if name == "wait_for_ui" and any(k in result for k in ('control "', 'text "')):
+                self.unchecked = 0
+        elif name in _UI_WRITES:
+            self.pending = _ui_steps(name, raw)
+            if any(s["tool"] in COMPUTER_TOOLS for s in self.pending):
+                self.blocked = 0
+            if name == "computer_batch" and "\nVerified: " in result:
+                self.unchecked = 0
+                self.pending = []
+            elif any(s.get("tool") in ("mouse_click", "ui_action") for s in self.pending):
+                self.unchecked += 1
 
 
 def _ui_failed(name: str, result: str) -> bool:

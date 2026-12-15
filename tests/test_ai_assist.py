@@ -2191,3 +2191,87 @@ def test_duplicate_map_replay_keeps_single_control_change():
 
     raw, sent = map_replay()
     assert sent < raw * 0.7
+    raw, sent = map_replay(True)
+    assert sent < raw * 0.55
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "claude", "gemini"])
+def test_late_receipt_requires_observation_and_only_unfinished_input(monkeypatch, provider):
+    submit = dict(tool="press_key", keys="enter")
+    finish = dict(tool="type_text", text="next")
+    batch = dict(steps=[submit, dict(tool="wait_for_ui", exact_control="Receipt"), finish])
+    calls = [("computer_batch", batch), ("computer_batch", batch), ("type_text", {"text": "next"}),
+             ("screen_map", {}), ("press_key", {"keys": "enter"}), ("computer_batch", dict(steps=[finish]))]
+    host = _CutHost()
+    host.specs = [dict(type="function", function=dict(name=n, description=n, parameters={"type": "object"}))
+                  for n in sorted({n for n, _ in calls})]
+    ran = []
+    sent = []
+
+    def run(name, args):
+        ran.append((name, args))
+        if len(ran) == 1:
+            return "error: inspect current state\n1. pressed enter\n2. timeout after 1s\nerror: stopped at step 2 of 3"
+        return "Receipt visible" if name == "screen_map" else "ok"
+
+    def request(base, key, path, body, *args, **kwargs):
+        i = len(sent)
+        sent.append(json.dumps(body))
+        active = i < len(calls)
+        if active:
+            name, args = calls[i]
+        if provider == "claude":
+            return dict(usage={}, stop_reason="tool_use" if active else "end_turn",
+                        content=[dict(type="tool_use", id=str(i), name=name, input=args)] if active
+                        else [dict(type="text", text="done")])
+        if provider == "gemini":
+            return dict(id=str(i), status="requires_action" if active else "completed", usage={},
+                        steps=[dict(type="function_call", id=str(i), name=name, arguments=args)] if active
+                        else [dict(type="model_output", content=[dict(type="text", text="done")])])
+        msg = dict(content="done")
+        if active:
+            msg = dict(tool_calls=[dict(id=str(i), function=dict(name=name, arguments=json.dumps(args)))])
+        return dict(usage={}, choices=[dict(message=msg)])
+
+    host.run = run
+    monkeypatch.setattr(ai_assist, "_request", request)
+    base, model = (("https://api.anthropic.com/v1", "claude-sonnet-5-5") if provider == "claude"
+                   else ai_assist.PRESETS[provider][1:3])
+    ask(base, KEY, model, T, host=host, web=False)
+    assert ran == [calls[0], calls[3], calls[5]]
+
+
+def test_click_loop_changing_coordinates_requires_outcome():
+    guard = ai_assist._UIRecovery()
+    for i in range(ai_assist.LOOP_CALLS):
+        args = dict(steps=[dict(tool="mouse_click", x=i, y=20), dict(tool="wait", ms=150 + i)])
+        assert not guard.refusal("computer_batch", args)
+        guard.record("computer_batch", args, f"1. clicked. Front window unchanged. Frame {i}")
+    guard.record("screen_map", {}, "different map")
+    assert "repeated clicks" in guard.refusal("mouse_click", dict(x=15, y=20))
+    guard.record("wait_for_ui", {"exact_control": "Expired"}, 'control "Expired" appeared')
+    assert not guard.refusal("mouse_click", dict(x=15, y=20))
+
+
+def test_return_to_trimmed_map_resends_complete_evidence(monkeypatch):
+    from scripts.deepseek_bench import map_replay
+
+    monkeypatch.setattr(ai_assist, "KEEP_SHOTS", 1)
+    map_replay(True, trimmed=True)
+
+
+def test_timeout_after_submission_protects_input_across_observations():
+    notices = []
+    guard = ai_assist._UIRecovery(notices.append)
+    click = dict(tool="mouse_click", name="Submit")
+    guard.record("computer_batch", dict(steps=[click]), "error: steps ran but the expected result was not confirmed.")
+    assert guard.observe_first
+    guard.record("screen_map", {}, "Receipt")
+    assert not guard.observe_first
+    for _ in range(ai_assist.STEER_STOP):
+        refusal = guard.refusal("mouse_click", {"name": "Submit"})
+        assert "already ran" in refusal
+        guard.record("mouse_click", {"name": "Submit"}, refusal)
+        guard.record("screen_map", {}, "Receipt")
+    assert guard.blocked == ai_assist.STEER_STOP and "Input paused" in notices[-1]
+    assert not ai_assist._UIRecovery().refusal("mouse_click", {"name": "Submit"})

@@ -603,7 +603,9 @@ GROUP_GUIDANCE: dict[str, str] = {
     "computer_control": (
         "[Computer Control Rules: Prefer ui_action for direct UIA control actions (forms, toggles, sliders, selections) "
         "and computer_batch with expect (a distinctive window_title, control or text) to verify the outcome locally. "
-        "Use wait_for_ui between dependent steps. For browser navigation wait for a destination-only exact_control, "
+        "Use wait_for_ui between dependent steps. An unchanged window title says nothing about success. "
+        "Read each result popup before dismissing it. Record each item once. Never retry expired, invalid or "
+        "already-used entries. Stop if results are unreadable. For browser navigation wait for a destination-only exact_control, "
         "in Explorer check the folder title and a child item, in editors confirm the document title before typing, "
         "in Office check for dialogs and preview saved output with preview_document. Request verify='peek'|'diff'|'map' for visual checks. "
         "Use screen_map(annotate=True) on dense/unlabeled toolbars and mouse_hover to read tooltips. When a screen "

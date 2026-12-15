@@ -115,16 +115,20 @@ def workflow(name, verified):
     return frames, reply.reasoning_tokens
 
 
-def map_replay():
+def map_replay(return_to_first=False, *, trimmed=False):
     """Count map text on the final request, excluding the rest of the prompt."""
-    host = Fixture(3, "low")
+    host = Fixture(4 if return_to_first else 3, "low")
     host.specs = [s for s in TOOL_SPECS if s["function"]["name"] == "screen_map"]
     original = "".join(f"#{i} Button Item {i}\n" for i in range(150))
     maps = [original, original, original.replace("Item 75", "Done 75")]
+    if return_to_first:
+        maps.append(original)
     sent = []
 
     def request(url, key, path, body, *args):
         sent[:] = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        if len(sent) in (1, 3):
+            assert maps[len(sent) - 1] in sent[-1]
         data = host.request(url, key, path, body, *args)
         for call in data["choices"][0]["message"].get("tool_calls", []):
             call["function"].update(name="screen_map", arguments="{}")
@@ -139,11 +143,17 @@ def map_replay():
     with patch.object(ai, "_request", request):
         ai._post(URL, "fixture", MODEL, [{"role": "user", "content": "Inspect controls"}],
                  "low", None, tools=True, host=host, web=False)
-    assert len(sent) == 3 and original in sent[0] and "Map unchanged" in sent[1] and maps[2] in sent[2]
+    if return_to_first:
+        if trimmed:
+            assert original in sent[3] and original not in sent[0]
+        else:
+            assert "Map unchanged" in sent[3]
+    assert len(sent) == len(maps) and "Map unchanged" in sent[1]
     return sum(map(len, maps)), sum(map(len, sent))
 
 
 if __name__ == "__main__":
+    print("Simulated return to first map, raw and sent:", *map_replay(True))
     print("Simulated final map characters, raw and sent:", *map_replay())
     print("Synthetic prefix and token estimates only. Reasoning tokens per request:", THOUGHT)
     print("goal effort cap reads prefix% reasoning budget_used")

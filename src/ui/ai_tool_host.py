@@ -2619,7 +2619,7 @@ class AiToolHost(QObject):
             return "error: not clicked: the mapped window changed. Get a fresh screen_map.", x, y
         if not spot_changed(ref, got[0], x, y):
             return "", x, y
-        if (moved := follow(ref, got[0], x, y)) is not None:
+        if not (mapped and label.strip()) and (moved := follow(ref, got[0], x, y)) is not None:
             return f"The target moved from ({x}, {y}) to {moved} since you looked; followed it and ", *moved
         if label.strip() and got[1] and ref.size() == got[0].size():
             found = find_control(computer.ui_elements(got[1]), "", label, "", got[0].width(), got[0].height())
@@ -2650,9 +2650,10 @@ class AiToolHost(QObject):
             # Check the target before spending time on OCR. Never combine
             # successes from different polls or different foreground apps.
             matched, missing = [], []
-            hwnd = computer.front_app() if ctrl_q or (title_q and (text_q or gone_q or has_settle)) else 0
+            hwnd = computer.front_app() if ctrl_q or text_q or gone_q or has_settle else 0
+            initial = computer.front_state() if title_q or hwnd else None
             if title_q:
-                if title_q.casefold() in computer.front_state()[0].casefold():
+                if title_q.casefold() in initial[0].casefold():
                     matched.append(f'window_title "{title_q}" matched')
                 else:
                     missing.append("window_title")
@@ -2693,7 +2694,7 @@ class AiToolHost(QObject):
                             matched.append("screen settled")
                         else:
                             missing.append("settle_ms")
-            if hwnd and title_q and not missing and title_q.casefold() not in computer.front_state()[0].casefold():
+            if hwnd and not missing and initial != computer.front_state():
                 missing.append("stable window title")
             if hwnd and hwnd != computer.front_app():
                 missing.append("stable foreground window")

@@ -1104,3 +1104,19 @@ def test_mixed_step_review_and_followup(chat):
     assert not bar._offer
     assert should_auto_answer("Other", "Contoh lain?")
     assert classify_turn("Other", "Explain sorting", "Tapi tanpa recursion", already_answered_turn=True) == "update"
+
+
+def test_bilingual_step_interruption_keeps_transcript_and_requires_review(chat):
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(False)
+    for i, phrase in enumerate(["Open editor.", "Dan kemudian taip hello.", "And also save it."]):
+        bar.add_transcript("You", phrase, now=10 + i * 5)
+    assert len(bar._offer_steps) == 3
+    bar._remember_offer()
+    bar.add_transcript("You", "Buang langkah terakhir.", now=21)
+    assert len(bar._offer_steps) == 2 and "save" not in bar._offer
+    assert bar._pressed_offer != bar._offer_key()
+    bar.add_transcript("You", "Bukan, maksud saya, taip hi.", now=22)
+    assert bar._offer == "Open editor. taip hi."
+    bar.add_transcript("You", "Batalkan semua.", now=23)
+    assert not bar._offer and any("save" in entry.text for entry in bar.entries)
