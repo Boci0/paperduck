@@ -47,6 +47,7 @@ class Session:
     updated: float
     history: list[dict[str, Any]] = field(default_factory=list)
     tasks: list[tuple[str, str]] = field(default_factory=list)
+    acp_session_id: str = ""
 
 
 def sessions_dir() -> Path:
@@ -71,8 +72,11 @@ def make_title(history: list[dict[str, Any]]) -> str:
     return "Chat"
 
 
-def _body(sid: str, history: list[dict[str, Any]], tasks: list[tuple[str, str]], created: float, now: float) -> dict:
-    return {"version": VERSION, "id": sid, "title": make_title(history), "created": created, "updated": now,
+def _body(sid: str, history: list[dict[str, Any]], tasks: list[tuple[str, str]], created: float, now: float,
+          acp_session_id: str = "", title_override: str = "") -> dict:
+    title = (title_override.strip()[:MAX_TITLE_CHARS] if title_override else "") or make_title(history)
+    return {"version": VERSION, "id": sid, "title": title, "created": created, "updated": now,
+            **({"acp_session_id": acp_session_id} if acp_session_id else {}),
             "history": [{"role": t["role"], "content": _clean(t["content"]),
                          **({"said": _clean(t["said"])} if t.get("said") else {}),
                          **({"tools": [[_clean(n), _clean(o)] for n, o in t["tools"]]} if t.get("tools") else {})}
@@ -81,7 +85,8 @@ def _body(sid: str, history: list[dict[str, Any]], tasks: list[tuple[str, str]],
 
 
 def save_session(sid: str, history: list[dict[str, Any]], tasks: list[tuple[str, str]] | None = None,
-                 created: float | None = None, root: Path | None = None) -> bool:
+                 created: float | None = None, root: Path | None = None,
+                 acp_session_id: str = "", title_override: str = "") -> bool:
     """Write the session atomically, dropping its oldest turns while it is over MAX_SESSION_BYTES, then trim the
     folder to MAX_SESSIONS. False when there is nothing to save or the disk refuses."""
     if not _ID.match(sid) or not history:
@@ -93,7 +98,11 @@ def save_session(sid: str, history: list[dict[str, Any]], tasks: list[tuple[str,
     head = 2 if len(turns) > 2 and str(turns[0]["content"]).startswith("[Earlier conversation") else 0
 
     def dump() -> bytes:
-        return json.dumps(_body(sid, turns, list(tasks or []), created or now, now), ensure_ascii=False).encode("utf-8")
+        return json.dumps(
+            _body(sid, turns, list(tasks or []), created or now, now,
+                  acp_session_id=acp_session_id, title_override=title_override),
+            ensure_ascii=False,
+        ).encode("utf-8")
 
     data = dump()
     while len(data) > MAX_SESSION_BYTES and len(turns) > head + 2:
@@ -166,8 +175,16 @@ def _parse(path: Path) -> Session | None:
         tasks = [(t[0][:MAX_TASK_CHARS], t[1]) for t in raw.get("tasks") or []
                  if isinstance(t, list) and len(t) == 2 and isinstance(t[0], str) and t[1] in TASK_STATUSES][:MAX_TASKS]
         title = raw.get("title")
-        return Session(sid, title if isinstance(title, str) and title else make_title(turns),
-                       float(raw.get("created") or 0), float(raw.get("updated") or 0), turns, tasks)
+        acp_sid = raw.get("acp_session_id")
+        return Session(
+            sid,
+            title if isinstance(title, str) and title else make_title(turns),
+            float(raw.get("created") or 0),
+            float(raw.get("updated") or 0),
+            turns,
+            tasks,
+            acp_session_id=acp_sid if isinstance(acp_sid, str) and re.fullmatch(r"[0-9a-fA-F-]{8,64}", acp_sid) else "",
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

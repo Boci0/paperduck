@@ -226,6 +226,7 @@ def test_wait_cannot_treat_failed_ocr_as_disappearance(monkeypatch):
     from PyQt6.QtGui import QImage
     from src.ui import ai_tool_host as host
 
+    monkeypatch.setattr(host.computer, "front_app", lambda: 7)
     image = QImage(16, 16, QImage.Format.Format_RGB32)
     fake = SimpleNamespace(cancel=threading.Event(), _on_gui=lambda fn: (image, 7), _ocr=lambda *a, **kw: "")
     ticks = iter([0, 0.1, 1.1])
@@ -330,6 +331,7 @@ def test_old_numbered_target_rechecked_after_first_batch_step(monkeypatch):
     host._stale_click = lambda *a: AiToolHost._stale_click(host, *a)
     host._computer = lambda tool, args, approved: ("ok" if tool == "press_key"
                                                    else AiToolHost._computer(host, tool, args, approved))
+    monkeypatch.setattr(computer, "front_app", lambda: 42)
     monkeypatch.setattr(computer, "ui_elements", lambda _: "20,20,60,24\tButton\tSave As")
     out = AiToolHost._batch(host, [{"tool": "press_key", "keys": "tab"}, {"tool": "mouse_click", "id": 1}])
     assert "not clicked" in out and out.endswith("stopped at step 2 of 2")
@@ -467,3 +469,78 @@ def test_mapped_move_requires_unique_label_even_with_pixel_match(monkeypatch):
     assert "not clicked" in h.AiToolHost._stale_click(fake, 50, 30, "Confirm", True)[0]
     monkeypatch.setattr(h.computer, "ui_elements", lambda hwnd: row)
     assert h.AiToolHost._stale_click(fake, 50, 30, "Confirm", True)[1:] == (60, 30)
+
+
+def test_antigravity_read_only_batch(monkeypatch):
+    from src.ui import ai_tool_host as ui
+    from src.ui.ai_tool_host import AiToolHost, computer
+
+    # Run the actual batch and action dispatcher synchronously with no desktop input.
+    monkeypatch.setattr(ui, "_ours", lambda _: [])
+    monkeypatch.setattr(ui, "QTimer", SimpleNamespace(singleShot=lambda ms, fn: fn()))
+    monkeypatch.setattr(ui, "threading", SimpleNamespace(
+        Thread=lambda target, daemon: SimpleNamespace(start=target), Event=threading.Event))
+    monkeypatch.setattr(computer, "focus_front_app", lambda: 42)
+    monkeypatch.setattr(computer, "front_state", lambda: ("Antigravity", False))
+    monkeypatch.setattr(computer, "click", lambda *_: pytest.fail("Clicked New Conversation"))
+    monkeypatch.setattr(computer, "type_text", lambda *a, **kw: pytest.fail("Typed into composer"))
+    monkeypatch.setattr(computer, "press", lambda *_: pytest.fail("Submitted search as a prompt"))
+    monkeypatch.setattr(computer, "window_exe", lambda hwnd: "Antigravity.exe")
+    monkeypatch.setattr(computer, "uia_at", lambda *xy: [])
+    host = SimpleNamespace(cancel=threading.Event(), _allowed=lambda *_: True,
+                           _win=None, _ref=None, _call=SimpleNamespace(emit=lambda pair: pair[0](None)),
+                           chat=SimpleNamespace(_history=[{"role": "user", "said": "check Antigravity and WhatsApp"}]),
+                           _items={1: (8, 46, 240, 35, "New Conversation"),
+                                   66: (43, 54, 172, 14, "Nev Search Conversations")})
+    def on_gui(dispatch, timeout):
+        result = []
+        dispatch(result.append)
+        return result[0]
+
+    host._on_gui = on_gui
+    host._stale_click = lambda *args: AiToolHost._stale_click(host, *args)
+    host._act = lambda *args: AiToolHost._act(host, *args)
+    host._computer = lambda *args, **kw: AiToolHost._computer(host, *args, **kw)
+    result = AiToolHost._batch(host, [{"tool": "mouse_click", "x": 128, "y": 62},
+                                      {"tool": "type_text", "text": "tmf3973"},
+                                      {"tool": "press_key", "keys": "enter"}])
+    assert "Antigravity input blocked" in result
+    assert result.endswith("stopped at step 1 of 3")
+
+
+def test_antigravity_live_input(monkeypatch):
+    from src.ui.ai_tool_host import _antigravity_guard, computer
+
+    monkeypatch.setattr(computer, "window_exe", lambda hwnd: "Antigravity.exe" if hwnd == 1 else "msedge.exe")
+    monkeypatch.setattr(computer, "window_state", lambda hwnd: ("WhatsApp", False))
+    monkeypatch.setattr(computer, "uia_at", lambda *xy: [("button", "Send")])
+    monkeypatch.setattr(computer, "uia_focus_note", lambda: " Focus: [Edit] Ask anything.")
+    history = [{"role": "user", "said": "Create a new Antigravity conversation"},
+               {"role": "user", "said": "Check the presentation"}]
+    host = SimpleNamespace(chat=SimpleNamespace(_history=history))
+    for tool, args in [("type_text", {"text": "query"}), ("paste_text", {"text": "query"}),
+                       ("press_key", {"keys": "ctrl+v"}), ("press_key", {"keys": "return"}),
+                       ("ui_action", {"action": "invoke", "x": 5, "y": 6})]:
+        assert _antigravity_guard(host, 1, tool, args)
+        assert not _antigravity_guard(host, 2, tool, args)
+    monkeypatch.setattr(computer, "uia_focus_note", lambda: " Focus: [Edit] Search Conversations.")
+    assert not _antigravity_guard(host, 1, "type_text", {"text": "query"})
+    assert _antigravity_guard(host, 1, "type_text", {"text": "query\n"})
+    assert _antigravity_guard(host, 1, "press_key", {"keys": "enter"})
+    monkeypatch.setattr(computer, "uia_at", lambda *xy: [("menu item", "Pin This Conversation")])
+    assert not _antigravity_guard(host, 1, "mouse_click", {"x": 1, "y": 2})
+    history.pop()
+    assert not _antigravity_guard(host, 1, "press_key", {"keys": "enter"})
+
+
+def test_antigravity_followup_guidance():
+    from src.tools.ai_assist import build_chat_prompt
+
+    history = [{"role": "user", "content": "check ANTIGRAVITY and WhatsApp"},
+               {"role": "assistant", "content": "I found a conversation."},
+               {"role": "user", "content": "delete it"}]
+    system = build_chat_prompt(history)[0][0]["content"]
+    for phrase in ("Outside of Project", "Pin This Conversation", "sidebar Delete", "only offer Copy",
+                   "If unverified, say so", "agy has no delete"):
+        assert phrase in system
+    assert "Pin This Conversation" not in build_chat_prompt(history[-1:])[0][0]["content"]

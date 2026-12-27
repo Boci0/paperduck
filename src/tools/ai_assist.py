@@ -245,6 +245,9 @@ SYSTEM_PROMPT = (
     "Core Workflow:\n"
     "(1) Know what done looks like; ask one question only when the answer changes the result and looking cannot settle it, otherwise decide and go. "
     "(2) Look before acting: inspect files, symbols, clipboard, or screen first; never guess paths, names, versions or limits, and search the whole project, not just one folder, before saying something does not exist. "
+    "Before claiming a UI option is missing or hidden, check the exact item's context menu and overflow menu in the relevant view. "
+    "Report only what you observed and where. If unverified, say so. For inspection, never compose or submit a message. "
+    "Check the foreground app and focused search field separately before typing. Prefer exact controls over overlapping OCR. "
     "(3) Use the most precise tool: files, CLIs, APIs, and COM beat clicking. Use search_tools to activate deferred tool groups or MCP servers when needed. "
     "(4) Batch independent searches and reads together in one turn (they run concurrently), and use batch_read/query_files/edit_files to save rounds. Delete scratch files you created.\n\n"
     "Coding & Verification:\n"
@@ -494,6 +497,19 @@ def chat_messages(history: list[dict[str, Any]], wire: bool = False, extra_syste
                              dynamic_context=dynamic_context, include_memory=include_memory)[0]
 
 
+_ANTIGRAVITY_GUIDE = (
+    "Google Antigravity on Windows (verified 2026-12-15): inspect existing sidebar rows or Search Conversations. "
+    "Never use New Conversation, the composer, Enter or an agy prompt for lookup. If search focus is unclear, "
+    "use read-only local summaries under ~/.gemini/antigravity/conversation_summaries.db or report the limit. "
+    "For deletion only when requested, verify the exact title and project. Expand the project and Pinned in the left sidebar. "
+    "Right-click the conversation row there or use its sidebar ... menu for Delete. Search Conversations results "
+    "only offer Copy on right-click. Open the result and check its project label. Outside of Project has no project row. "
+    "If not already pinned, use in-chat ... More actions > Pin This Conversation, then locate that row under Pinned "
+    "and use its sidebar Delete. The in-chat menu lacks Delete. Verify the irreversible confirmation and removal. "
+    "agy has no delete subcommand. Never manually delete live databases, brain folders, annotations, locks or summary rows."
+)
+
+
 def build_chat_prompt(history: list[dict[str, Any]], *, wire: bool = False, extra_system: str = "",
                       memory_scope: str = "", dynamic_context: str = "", include_memory: bool = True,
                       stable_context: str = "") -> tuple[list[dict[str, Any]], str]:
@@ -553,6 +569,9 @@ def build_chat_prompt(history: list[dict[str, Any]], *, wire: bool = False, extr
     extra = [block for block in (rules_prompt(rules_path()), memory_prompt(memory_path(), memory_scope) if include_memory else "",
                                  skills_prompt(skills_dir()), extra_system.strip())
              if block]
+    # Keep the route available for follow-ups like "delete it" and "why?".
+    if any("antigravity" in str(turn.get("content", "")).casefold() for turn in history[-10:]):
+        extra.append(_ANTIGRAVITY_GUIDE)
     # Associate a digest only with the turn where the guidance was first sent.
     attached = signature if not restored and kept and kept[0]["role"] == "user" else ""
     return [{"role": "system", "content": "\n\n".join([system, *extra])}, *reversed(kept)], attached
@@ -1350,7 +1369,7 @@ def _post_anthropic(base_url: str, key: str, model: str, messages: list[dict[str
     reasoning: list[str] = []
     used: list[tuple[str, str]] = []
     tool_rounds = hits = measured = 0
-    recovery = _UIRecovery(progress)
+    recovery = _UIRecovery(progress, alias=getattr(host, "replay_alias", None))
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     # set once a tool has returned the user's own data; a sub-agent (`local_data`) starts set: its task may hold some
     read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
@@ -1855,7 +1874,7 @@ def _post_gemini(base_url: str, key: str, model: str, messages: list[dict[str, A
     reasoning: list[str] = []
     used: list[tuple[str, str]] = []
     tool_rounds = hits = measured = 0
-    recovery = _UIRecovery(progress)
+    recovery = _UIRecovery(progress, alias=getattr(host, "replay_alias", None))
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     read_local = getattr(host, "local_data", False) or any(read_local_data(m) for m in messages)
     _note_outside(host, messages=messages)
@@ -2085,7 +2104,7 @@ def _post(base_url: str, key: str, model: str, messages: list[dict[str, Any]], t
     screen_pending = False
     shot_at: list[tuple[int, str]] = []  # (index in `messages`, shot role) of screenshot messages still sent
     cached, measured, cost, estimate = 0, 0, 0.0, 0.0
-    recovery = _UIRecovery(progress)
+    recovery = _UIRecovery(progress, alias=getattr(host, "replay_alias", None))
     fails: list[Any] = [0, 0, None, [], None, set(), []]
     blind_told = wrapped = pushed = False
     verify_pushes = 0
@@ -2380,6 +2399,35 @@ def _ui_steps(name: str, raw: Any) -> list[dict]:
         isinstance(s, dict) and isinstance(s.get("tool"), str) for s in steps) else []
 
 
+def _replay_step(step: dict) -> dict:
+    """Compare equivalent inputs for recovery only. Never change the actual call or its approval."""
+    tool = step["tool"]
+    if tool == "press_key":
+        from src.tools.computer import parse_keys
+
+        try:
+            return {"tool": tool, "keys": parse_keys(step.get("keys"))}
+        except ValueError:
+            return step
+    if tool != "mouse_click" and not (tool == "ui_action" and step.get("action") == "invoke"):
+        return step
+    target = {"tool": "mouse_click"}
+    if tool == "mouse_click":
+        target.update(button=step.get("button") or "left", double=bool(step.get("double")))
+    else:
+        target.update(button="left", double=False)
+    if step.get("id") not in (None, ""):
+        target["id"] = step["id"]
+    elif isinstance(step.get("name"), str) and step["name"].strip():
+        for key in ("name", "near"):
+            value = step.get(key)
+            if isinstance(value, str) and value.strip():
+                target[key] = " ".join(value.split()).casefold()
+    else:
+        target.update(x=step.get("x"), y=step.get("y"))
+    return target
+
+
 @dataclass
 class _UIRecovery:
     """One answer only. Never dispatch or silently rewrite a proposed retry."""
@@ -2391,17 +2439,27 @@ class _UIRecovery:
     blocked: int = 0
     unconfirmed: set[bytes] = field(default_factory=set)
     recent_actions: list[str] = field(default_factory=list)
+    alias: Callable[[dict], str] | None = None
+    prepared_aliases: dict[str, str] = field(default_factory=dict)
+    pending_aliases: dict[str, str] = field(default_factory=dict)
 
     @staticmethod
     def _action(steps: list[dict]) -> str:
         # Waiting longer or asking for another screenshot does not change the action.
-        actions = [s for s in steps if s["tool"] not in ("wait", "wait_for_ui", "mouse_hover")]
+        actions = [_replay_step(s) for s in steps if s["tool"] not in ("wait", "wait_for_ui", "mouse_hover")]
         return _call_key("", {"steps": actions}) if any(s["tool"] in ("mouse_click", "ui_action") for s in actions) else ""
 
     def refusal(self, name: str, raw: Any) -> str:
         if name not in _UI_WRITES:
             return ""
         steps = _ui_steps(name, raw)
+        # Snapshot before dispatch. Verification may replace the numbered map before record().
+        self.prepared_aliases = {}
+        if self.alias:
+            for step in steps:
+                normalized = _replay_step(step)
+                if normalized["tool"] == "mouse_click" and (key := self.alias(normalized)):
+                    self.prepared_aliases[_call_key("", normalized)] = key
         if any(s["tool"] in ("type_text", "paste_text") and isinstance(s.get("text"), str)
                and fingerprint(s["text"]) in self.unconfirmed for s in steps):
             return "error: this input already ran. Changing typing to paste cannot confirm the outcome. Check it first."
@@ -2409,7 +2467,8 @@ class _UIRecovery:
         if action and self.recent_actions.count(action) >= 3:
             return ("error: repeated clicks with only timing or verification changes. Check the destination with "
                     "wait_for_ui, choose a different target or stop.")
-        if any(_call_key("", s) in self.protected for s in steps):
+        if (any(_call_key("", _replay_step(s)) in self.protected for s in steps)
+                or not self.protected.isdisjoint(self.prepared_aliases.values())):
             return ("error: this input already ran or may have completed. Inspect the outcome and send only "
                     "unfinished steps. If the same input is essential, stop and ask the user.")
         if self.unchecked >= LOOP_CALLS and any(s.get("tool") in ("mouse_click", "ui_action") for s in steps):
@@ -2424,7 +2483,7 @@ class _UIRecovery:
             if self.progress:
                 self.progress("Input paused. Checking the last action before continuing.")
             return
-        if name == "computer_batch" and result.startswith("error: submission uncertain"):
+        if result.startswith(("error: submission uncertain", "error: browser action uncertain")) and name in _UI_WRITES:
             self.blocked = STEER_STOP
             self.observe_first = True
             if self.progress:
@@ -2441,18 +2500,24 @@ class _UIRecovery:
                 stop = re.search(r"error: stopped at step (\d+) of \d+$", result)
                 if stop:
                     steps = batch[:int(stop[1]) - 1]
-                    if "activation unconfirmed" in result or "UIA action failed" in result:
+                    if any(k in result for k in ("activation unconfirmed", "UIA action failed", "action did not finish in time")):
                         steps = batch[:int(stop[1])]
                 elif result.startswith("error: steps ran"):
                     steps = batch
-            elif result.startswith(("error: button activation unconfirmed", "error: UIA action failed")):
+            elif result.startswith(("error: button activation unconfirmed", "error: UIA action failed", "error: the action did not finish in time")):
                 steps = _ui_steps(name, raw)
             self.unconfirmed.update(fingerprint(s["text"]) for s in steps
                                     if s["tool"] in ("type_text", "paste_text") and isinstance(s.get("text"), str))
-            self.protected.update(_call_key("", s) for s in steps
-                                  if s.get("tool") not in ("wait", "wait_for_ui", "focus_window", "mouse_hover"))
+            aliases = self.pending_aliases if steps is self.pending else self.prepared_aliases
+            for step in steps:
+                if step["tool"] in ("wait", "wait_for_ui", "focus_window", "mouse_hover"):
+                    continue
+                key = _call_key("", _replay_step(step))
+                self.protected.add(key)
+                if key in aliases:
+                    self.protected.add(aliases[key])
             self.pending = []
-        elif name in ("screen_map", "peek_region", "read_screen", "wait_for_ui") and result.strip() and not _failed(result):
+        elif name in ("screen_map", "peek_region", "read_screen", "wait_for_ui", "browser_read") and result.strip() and not _failed(result):
             self.observe_first = False
             self.pending = []
             if name == "wait_for_ui" and any(k in result for k in ('control "', 'text "')):
@@ -2460,6 +2525,7 @@ class _UIRecovery:
                 self.recent_actions.clear()
         elif name in _UI_WRITES:
             self.pending = _ui_steps(name, raw)
+            self.pending_aliases = self.prepared_aliases
             if any(s["tool"] in COMPUTER_TOOLS - {"mouse_hover", "focus_window"} for s in self.pending):
                 self.blocked = 0
             if name == "computer_batch" and "\nVerified: " in result:
@@ -3450,6 +3516,13 @@ class AiAssistPlugin:
         self.decision_model = "auto"  # "auto" (newest createDecision model) or an explicit model ID
         self.gemini_tier = "standard"  # Gemini Interactions service_tier: "standard" or "flex" (50% off, slower queue)
         self.gemini_stateful = False  # opt-in previous_interaction_id chaining (stateless keeps high cache + crisp shot pruning)
+        self.chat_backend = "api"  # "api" (BYOK) or "acp" (local unmodified `agy acp --stdio`)
+        self.acp_mcp = True  # expose curated Paperduck desktop tools to `agy acp` via loopback MCP
+        self.acp_user_mcp = False  # opt-in bridge of Paperduck mcp.json stdio servers to `agy acp`
+        self.acp_sandbox = False  # pass `--sandbox` to `agy acp`
+        self.acp_model = ""  # last chosen ACP model ID ("" keeps server default)
+        self.acp_thought_level = ""  # last chosen ACP thought_level ("" keeps server default)
+        self.acp_mode = ""  # last chosen ACP mode ID ("" keeps server default)
         self.asks = 0
         self.tokens = 0
         self._notice: tuple[str, str] | None = None
@@ -3592,7 +3665,14 @@ class AiAssistPlugin:
                 "thinking": self.thinking, "screen_thinking": self.screen_thinking,
                 "helper_model": self.helper_model, "auto": self.auto, "plan": self.plan, "yolo": self.yolo,
                 "decision_mode": self.decision_mode, "decision_model": self.decision_model,
-                "gemini_tier": self.gemini_tier, "gemini_stateful_chain": self.gemini_stateful}
+                "gemini_tier": self.gemini_tier, "gemini_stateful_chain": self.gemini_stateful,
+                **({"chat_backend": self.chat_backend} if self.chat_backend != "api" else {}),
+                **({"acp_mcp": self.acp_mcp} if not self.acp_mcp else {}),
+                **({"acp_user_mcp": self.acp_user_mcp} if self.acp_user_mcp else {}),
+                **({"acp_sandbox": self.acp_sandbox} if self.acp_sandbox else {}),
+                **({"acp_model": self.acp_model} if self.acp_model else {}),
+                **({"acp_thought_level": self.acp_thought_level} if self.acp_thought_level else {}),
+                **({"acp_mode": self.acp_mode} if self.acp_mode else {})}
 
     def load_dict(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
@@ -3645,3 +3725,16 @@ class AiAssistPlugin:
             self.gemini_tier = gtier
         if isinstance(data.get("gemini_stateful_chain"), bool):
             self.gemini_stateful = data["gemini_stateful_chain"]
+        backend = data.get("chat_backend")
+        if backend in ("api", "acp"):
+            self.chat_backend = backend
+        if isinstance(data.get("acp_mcp"), bool):
+            self.acp_mcp = data["acp_mcp"]
+        if isinstance(data.get("acp_user_mcp"), bool):
+            self.acp_user_mcp = data["acp_user_mcp"]
+        if isinstance(data.get("acp_sandbox"), bool):
+            self.acp_sandbox = data["acp_sandbox"]
+        for key in ("acp_model", "acp_thought_level", "acp_mode"):
+            val = data.get(key)
+            if isinstance(val, str) and (val == "" or valid_model(val)):
+                setattr(self, key, val)

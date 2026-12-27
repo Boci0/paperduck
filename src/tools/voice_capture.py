@@ -12,6 +12,7 @@ import ctypes
 import io
 import logging
 import math
+import queue
 import struct
 import sys
 import threading
@@ -441,6 +442,7 @@ def _run_wasapi_stream(
     on_error: Callable[[str], None] | None,
     echo: _EchoTracker | None,
     device_id: str = "",
+    cuts: queue.SimpleQueue[Callable[[], None]] | None = None,
 ) -> None:
     if sys.platform != "win32":
         if on_error is not None:
@@ -560,6 +562,16 @@ def _run_wasapi_stream(
                     on_turn_end(speaker)
 
         while not stop.is_set():
+            # Only this worker touches the detector. Post the clip before acknowledging.
+            if cuts is not None and not cuts.empty():
+                done = cuts.get_nowait()
+                speaking = chunker.in_speech
+                clip = chunker.flush()
+                if clip:
+                    deliver(clip)
+                elif speaking and on_turn_end is not None:
+                    on_turn_end(speaker)
+                done()
             pkt_frames = wintypes.UINT(0)
             hr = get_next_pkt(cap_ptr, ctypes.byref(pkt_frames))
             if hr < 0:
@@ -665,6 +677,7 @@ class VoiceCapture:
         self._on_turn_end = on_turn_end
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._cuts: list[queue.SimpleQueue[Callable[[], None]]] = []
         self._source: str = "both"
 
     @property
@@ -690,9 +703,12 @@ class VoiceCapture:
         if src in ("both", "mic"):
             specs.append((False, "You"))
         for loopback, speaker in specs:
+            cuts = queue.SimpleQueue()
+            self._cuts.append(cuts)
             t = threading.Thread(
                 target=_run_wasapi_stream,
                 kwargs={
+                    "cuts": cuts,
                     "loopback": loopback,
                     "device_id": output_id if loopback else mic_id,
                     "speaker": speaker,
@@ -710,8 +726,18 @@ class VoiceCapture:
             t.start()
             self._threads.append(t)
 
+    def request_flush(self, done: Callable[[], None]) -> int:
+        """Finish speech on each running source without stopping either stream."""
+        count = 0
+        for thread, cuts in zip(self._threads, self._cuts):
+            if thread.is_alive():
+                cuts.put(done)
+                count += 1
+        return count
+
     def stop(self) -> None:
         self._stop.set()
+        self._cuts.clear()
         for t in self._threads:
             t.join(timeout=1.5)
         self._threads.clear()

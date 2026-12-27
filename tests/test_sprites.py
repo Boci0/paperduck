@@ -16,6 +16,30 @@ def _qapp() -> QApplication:
 
 
 class TestDuckSprite:
+    def test_full_rig_stays_inside_the_canvas(self) -> None:
+        from PyQt6.QtGui import QImage, QPainter
+        from src.graphics.duck import paint_pose
+
+        # Paint with spare room so clipping in render_pose cannot mask a missing beak or crown.
+        for name in ALL_ANIMATIONS:
+            for index, pose in enumerate(get_poses(name)):
+                image = QImage(160, 160, QImage.Format.Format_ARGB32_Premultiplied)
+                image.fill(0)
+                with QPainter(image) as painter:
+                    painter.translate(16, 16)
+                    paint_pose(painter, pose)
+                alpha = image.constBits().asstring(image.sizeInBytes())[3::4]
+                assert not any(alpha[:16 * 160] + alpha[-16 * 160:]), (name, index)
+                for y in range(16, 144):
+                    row = alpha[y * 160:(y + 1) * 160]
+                    assert not any(row[:16] + row[-16:]), (name, index)
+
+    def test_sleep_mark_drifts_and_fades(self) -> None:
+        marks = [pose.fx[0] for pose in get_poses("sleep")]
+        assert all(a[2] > b[2] for a, b in zip(marks, marks[1:]))
+        assert marks[0][-1] == marks[-1][-1] == 0
+        assert 0 < marks[1][-1] < marks[2][-1]
+
     @pytest.mark.parametrize("size", [16, 32, 128])
     @pytest.mark.parametrize("state", ALL_ANIMATIONS)
     def test_frames_render_clear_corners_and_a_solid_body(self, size: int, state: str) -> None:
@@ -54,6 +78,16 @@ class TestDuckSprite:
 
 
 class TestAnimationController:
+    def test_partial_frame_time_is_not_charged_twice(self) -> None:
+        player = AnimationController(initial_state="walk")
+        duration = player.current_frame_duration_ms()
+        assert player.advance(duration + 12)
+        assert player.remaining_frame_ms() == duration - 12
+        assert player.advance(player.remaining_frame_ms())
+        assert player.frame_index == 2
+        player.play_oneshot("notice")
+        assert player.remaining_frame_ms() == player.current_frame_duration_ms()
+
     def test_cycles_frames_with_custom_durations_and_loops(self) -> None:
         controller = AnimationController(size=16)
         clip = AnimationClip(

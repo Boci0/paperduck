@@ -5,18 +5,20 @@ import threading
 import time
 
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import (QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QDialog, QFormLayout, QHBoxLayout, QLabel,
                              QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from src.tools.ai_assist import AiJob, ask, fit_thinking, load_key
 from src.tools.interview import LANGUAGES, LENGTHS, InterviewProfile, practice_messages
 from src.ui.chat_widgets import friendly_error
+from src.ui.theme import DIALOG_CONTROLS, PaperCombo, ui_font
 from src.ui.theme import (ACCENT_HEX, APP_STYLESHEET, TAB_STYLESHEET, FONT_FAMILY, GLASS_RAISED_RGBA,
                           GLASS_RGBA, HOVER_RGBA, OUTLINE_RGBA, TEXT_HEX, TEXT_DIM_HEX, rgba_css)
 
 
 def _note(text: str) -> QLabel:
     label = QLabel(text)
+    label.setObjectName("hint")
     label.setWordWrap(True)
     label.setTextFormat(Qt.TextFormat.PlainText)
     return label
@@ -27,25 +29,33 @@ class InterviewDialog(QDialog):
         super().__init__(chat)
         self.chat = chat
         self.setWindowTitle("Interview")
-        self.resize(480, 480)
+        self.resize(510, 565)
+        self.setFont(ui_font(9.5))
         self.setStyleSheet(APP_STYLESHEET + TAB_STYLESHEET + f"""
             QDialog {{ background: {rgba_css(GLASS_RGBA)}; color: {TEXT_HEX}; font-family: "{FONT_FAMILY}"; }}
             QLabel {{ color: {TEXT_HEX}; background: transparent; }}
-            QComboBox, QComboBox QAbstractItemView, QPlainTextEdit, QPushButton {{
+            QSpinBox, QComboBox, QComboBox QAbstractItemView, QPlainTextEdit, QPushButton {{
                 color: {TEXT_HEX}; background: {rgba_css(GLASS_RAISED_RGBA)};
                 padding: 6px 9px; border: 1px solid {rgba_css(OUTLINE_RGBA)}; border-radius: 6px; }}
             QPushButton:disabled {{ color: {TEXT_DIM_HEX}; }}
             QPlainTextEdit:focus, QPushButton:hover {{ border-color: {ACCENT_HEX}; }}
             QPushButton:hover {{ background: {rgba_css(HOVER_RGBA)}; }}
-        """)
+        """ + DIALOG_CONTROLS)
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 16)
+        root.setSpacing(10)
+        title = QLabel("Interview")
+        title.setObjectName("dialogTitle")
+        root.addWidget(title)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs)
         settings = QWidget()
         form = QFormLayout(settings)
-        self.language = QComboBox()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(8)
+        self.language = PaperCombo()
         self.language.addItems(list(LANGUAGES))
-        self.length = QComboBox()
+        self.length = PaperCombo()
         self.length.addItems(list(LENGTHS))
         form.addRow("Reply language", self.language)
         form.addRow("Note length", self.length)
@@ -110,6 +120,7 @@ class InterviewDialog(QDialog):
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.refresh)
         close = QPushButton("Done")
+        close.setObjectName("done")
         close.clicked.connect(self.accept)
         root.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
         self.job = None

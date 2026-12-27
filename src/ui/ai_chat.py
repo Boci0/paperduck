@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QCursor, QDesktopServices, QFont, QGuiApplication, QKeyEvent, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -83,6 +83,8 @@ from src.tools.login_vault import MAX_VALUE_CHARS
 from src.tools.errands import describe as describe_errand
 from src.ui.agent_sheets import AgentSheets
 from src.ui.ai_tool_host import APPROVE_TIMEOUT_S, ERRAND_APPROVE_S
+from src.tools.acp_client import find_agy
+from src.ui.chat_acp import ChatAcpMixin
 from src.ui.chat_attach import ChatAttachMixin
 from src.ui.chat_setup import ChatSetupMixin
 from src.ui.chat_widgets import (
@@ -97,6 +99,7 @@ from src.ui.chat_widgets import (
     _Bubble,
     _Card,
     _ClickLabel,
+    _ModelLabel,
     _Draft,
     _Frosted,
     _gap,
@@ -117,6 +120,7 @@ from src.tools.interview import InterviewProfile, InterviewUsage, references_win
 from src.ui.interview_dialog import InterviewDialog
 from src.ui.voice_bar import VoiceBar
 from src.ui.theme import (
+    PaperCheckBox,
     ACCENT_HEX,
     DANGER_HEX,
     FONT_FAMILY,
@@ -145,7 +149,35 @@ REMOTE_SYSTEM_NOTE = (
     "already talking to you through it. Do not print raw IP addresses or pairing tokens unless explicitly asked.]"
 )
 
-class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
+class _StatusLine(QLabel):
+    """Fixed-height single-line elided status label so tool updates never bounce the chat card height."""
+
+    def __init__(self, color: str = TEXT_DIM_HEX, pt: float = 9.0) -> None:
+        super().__init__()
+        self._raw = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setFont(ui_font(pt))
+        self.setStyleSheet(f"color: {color}; background: transparent;")
+        self.setFixedHeight(20)
+        self.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+
+    def set_text(self, text: str) -> None:
+        clean = " ".join((text or "").split())
+        if clean == self._raw:
+            return
+        self._raw = clean
+        self._refresh_elide()
+
+    def _refresh_elide(self) -> None:
+        width = max(40, self.width() if self.width() > 20 else 280)
+        self.setText(self.fontMetrics().elidedText(self._raw, Qt.TextElideMode.ElideRight, width))
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._refresh_elide()
+
+
+class AiChat(ChatAcpMixin, ChatSetupMixin, ChatAttachMixin, QWidget):
     """The chat bar. `thinking_changed` lets the pet animate while a reply is pending."""
 
     thinking_changed = pyqtSignal(bool)
@@ -154,6 +186,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     remote_changed = pyqtSignal()  # emitted for phone bridge SSE updates
     _first_chunk = pyqtSignal(object)
     _posted = pyqtSignal(str, str)  # (source, text) of a branch note, shown on the Qt thread
+    _acp_update_sig = pyqtSignal(object)
+    _acp_perm_sig = pyqtSignal(object)
+    _acp_exit_sig = pyqtSignal(object)
+    _acp_ready_sig = pyqtSignal(object)
 
     WIDTH = 380
     WIDE_WIDTH = 560
@@ -184,6 +220,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if tool_host is not None and hasattr(tool_host, "chat"):
             tool_host.chat = self
         self._cancel = threading.Event()  # set by Stop; a fresh one per answer
+        self._init_acp_state()
         self._history: list[dict[str, str]] = []
         self._attachments: list[Attachment] = []
         self._chips: list[Chip] = []
@@ -216,6 +253,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._dots_timer.setInterval(150 if remote_only else 33)  # ~30 fps for desktop dots; 150ms SSE cadence for headless phone chat
         self._dots_timer.timeout.connect(self._tick_dots)
         self._first_chunk.connect(self._show_first_chunk)
+        self._relayout_paused = False
         self._last_remote_tick: tuple[str, str] = ("", "")
         self._snap_history_key: tuple[int, tuple[tuple[int, int, int], ...]] | None = None
         self._snap_history_cache: list[dict[str, Any]] = []
@@ -237,6 +275,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._stream_at = 0.0
         self._stream_row: QWidget | None = None
         self._stream_label: ChatText | None = None
+        self._stream_stack_h = 0
         self._tasks: list[tuple[str, str]] = []
         self._sid: str | None = None  # this chat's saved session, made on its first answer
         self._created = 0.0
@@ -255,13 +294,22 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         layout.setSpacing(7)
 
         header = QHBoxLayout()
-        header.setContentsMargins(7, 4, 2, 0)
+        header.setContentsMargins(5, 4, 2, 2)
         header.setSpacing(0)
+        from src.graphics.duck import render_icon
+
+        mark = QLabel()
+        mark.setFixedSize(36, 34)
+        mark.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        icon = QPixmap.fromImage(render_icon(84))
+        icon.setDevicePixelRatio(3)
+        mark.setPixmap(icon)
+        header.addWidget(mark)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         self._name = QLabel()
         self._name.setTextFormat(Qt.TextFormat.RichText)
-        self._title = _ClickLabel()
+        self._title = _ModelLabel()
         self._title.setTextFormat(Qt.TextFormat.PlainText)
         self._title.setCursor(Qt.CursorShape.PointingHandCursor)
         self._title.setToolTip("Switch model or thinking level")
@@ -270,18 +318,18 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._title.setStyleSheet(f"color: {TEXT_DIM_HEX};")
         names = QHBoxLayout()
         names.setContentsMargins(0, 0, 0, 0)
-        names.setSpacing(2)
-        names.addWidget(self._name, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._plan_chip = _ClickLabel("\u00b7 plan")
-        self._plan_chip.setFont(ui_font(9))  # same size and weight as the Ready text it sits beside
+        names.setSpacing(10)
+        titles.addWidget(self._name)
+        names.addWidget(self._title, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._plan_chip = PaperCheckBox("Plan")
+        self._plan_chip.setFont(ui_font(9))
         self._plan_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self._plan_chip.setToolTip("Plan mode: read and research only. Nothing on the PC changes until you turn it "
                                    "off; the answer is a plan you can approve.")
         self._plan_chip.clicked.connect(self.toggle_plan)
-        names.addWidget(self._plan_chip, 0, Qt.AlignmentFlag.AlignVCenter)  # on the name line, never stealing
-        names.addStretch(1)  # width from the model line below
+        names.addWidget(self._plan_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+        names.addStretch(1)
         titles.addLayout(names)
-        titles.addWidget(self._title)
         header.addLayout(titles, 1)
         self._sync_plan_chip()
         self._width_btn = IconButton("wide", "Widen chat", size=28)
@@ -295,9 +343,12 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         close_btn = IconButton("close", "Close (Esc)", size=28)
         close_btn.clicked.connect(self.hide)
         for button in (self._width_btn, self._history_btn, self._new_btn, self._gear, close_btn):
-            header.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+            header.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
             if button is not close_btn:  # a press on a button skips the activation deal (changeEvent), so deal here
                 button.clicked.connect(self._to_front)
+        self._header_fixed = (layout.contentsMargins().left() + layout.contentsMargins().right()
+                              + header.contentsMargins().left() + header.contentsMargins().right()
+                              + mark.width() + 5 * close_btn.width())
         layout.addLayout(header)
         self._header_sep = _Separator()  # presses above it drag the card
         layout.addWidget(self._header_sep)
@@ -311,7 +362,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._thread = QWidget()
         self._thread_layout = QVBoxLayout(self._thread)
         self._thread_layout.setContentsMargins(8, 4, 8, 4)
-        self._thread_layout.setSpacing(14)
+        self._thread_layout.setSpacing(8)
+        self._thread_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self._scroll = QScrollArea()
         self._scroll.setWidget(self._thread)
         self._scroll.setWidgetResizable(True)
@@ -337,8 +389,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         status_layout.setContentsMargins(2, 0, 0, 0)
         status_layout.setSpacing(6)
         self._think_dots = _ThinkingDots()
-        self._status_line = ChatText("", color=TEXT_DIM_HEX, pt=9.5)
-        status_layout.addWidget(self._think_dots, 0, Qt.AlignmentFlag.AlignTop)
+        self._status_line = _StatusLine(color=TEXT_DIM_HEX, pt=9.0)
+        status_layout.addWidget(self._think_dots, 0, Qt.AlignmentFlag.AlignVCenter)
         status_layout.addWidget(self._status_line, 1)
         self._status_row.hide()
         panel_layout.addWidget(self._status_row)
@@ -350,7 +402,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._proc_list.hide()
         panel_layout.addWidget(self._task_list)
         panel_layout.addWidget(self._proc_list)
-        panel_layout.addWidget(_Separator())
+        self._panel_sep = _Separator()
+        panel_layout.addWidget(self._panel_sep)
         layout.addWidget(self._panel)
 
         # Input: optional Interview Voice bar + attachment chips above a raised field holding + / draft / mic / send
@@ -363,6 +416,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._voice_started: float | None = None
         self._first_visible: float | None = None
         self._voice_target: tuple[int, str] | None = None
+        self._apps_grant: object | None = None
         self._voice_action_active = False
         self._voice_bar: VoiceBar | None = None
         if not remote_only:
@@ -379,7 +433,9 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             self._voice_bar.action_requested.connect(self._voice_action)
             self._voice_bar.settings_requested.connect(self._open_interview)
             self._voice_bar.new_question.connect(self._interrupt_voice)
+            self._voice_bar.keep_answer.connect(self._keep_voice_answer)
             self._voice_bar._window.toggled.connect(self._share_voice_window)
+            self._voice_bar._apps.toggled.connect(self._share_open_apps)
             self._voice_bar.resized.connect(self._relayout)
             self._voice_bar.listening_changed.connect(self._on_voice_listening_changed)
             self._voice_bar.hide()
@@ -390,10 +446,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._chip_row.setSpacing(6)
         self._chip_box.hide()
         layout.addWidget(self._chip_box)
-        field = _Frosted(raised=True)
+        field = self._composer = _Frosted(raised=True)
         bar = QHBoxLayout(field)
-        bar.setContentsMargins(4, 4, 4, 4)
-        bar.setSpacing(2)
+        bar.setContentsMargins(8, 8, 8, 8)
+        bar.setSpacing(6)
         self._plus = IconButton("plus", "Attach: clipboard, screen region or file", size=28)
         self._plus.clicked.connect(self._attach_menu)
         self._draft = _Draft()
@@ -407,6 +463,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._send_btn.clicked.connect(self._send_or_stop)
         bar.addWidget(self._plus, 0, Qt.AlignmentFlag.AlignBottom)
         bar.addWidget(self._draft, 1, Qt.AlignmentFlag.AlignVCenter)
+        field.setFocusProxy(self._draft)
         bar.addWidget(self._mic_btn, 0, Qt.AlignmentFlag.AlignBottom)
         bar.addWidget(self._send_btn, 0, Qt.AlignmentFlag.AlignBottom)
         layout.addWidget(field)
@@ -416,6 +473,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
 
     def _ready(self) -> bool:
+        if self._acp_active():
+            return bool(find_agy())
         return bool(self._plugin.model) and self._plugin.has_key()
 
     def _take_steer(self, cancel: threading.Event) -> list[str]:
@@ -436,6 +495,11 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     def _steer(self, text: str) -> None:
         """The user typed (or attached) while the model works: show it now, and the model reads it at its next tool
         round. Attachments go as text (an image as its OCR text): a tool result cannot carry image parts."""
+        if self._acp_active():
+            if not self._acp_steer_warned:
+                self._acp_steer_warned = True
+                self._add_row("note", "Wait for the current Antigravity turn to finish, or click Stop.")
+            return
         usable = [a for a in self._attachments if a.text or a.image_url or a.path]
         content = "\n\n".join([text, *(a.as_prompt() for a in usable)]).strip()
         if not content:
@@ -461,6 +525,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def send_remote(self, text: str, attachments: list[Attachment] | None = None) -> tuple[bool, str]:
         """Accept an instruction, attachments, or mid-run steering note from the phone bridge without touching the PC draft."""
+        if self._acp_active():
+            return False, "Antigravity (ACP) is local desktop only; switch to Paperduck API for phone chat"
         clean = text.strip()[:MAX_INPUT_CHARS]
         usable = [a for a in (attachments or []) if a.text or a.image_url or a.path]
         if not clean and not usable:
@@ -647,12 +713,40 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._interview_dialog.raise_()
         self._interview_dialog.activateWindow()
 
+    def _keep_voice_answer(self) -> None:
+        if self._voice_started is not None and self._voice_bar is not None:
+            self._voice_bar.keep_current_answer()
+
     def _interrupt_voice(self) -> None:
         # A clarification is queued instead. Never cancel a PC task or discard manual steering.
         if self._voice_started is None or self._job is None or self._steer_q or self._steer_sent:
             return
         self.interview_usage.interrupted += 1
         self.stop()
+
+    def _share_open_apps(self, enabled: bool) -> None:
+        self._apps_grant = None
+        bar = self._voice_bar
+        if not enabled or bar is None:
+            return
+        session = bar._session
+        if self._remote_only or not bar.listening or session is None:
+            bar._apps.setChecked(False)
+            return
+        answer = QMessageBox.question(
+            self, "Use open apps for voice answers?",
+            "During this listening session, your speech and other speakers' questions can share a relevant "
+            "foreground screenshot or text from one matching open app or attached browser tab with your AI provider. "
+            "Screenshots can include overlapping windows. Replies may quote shared content in chat history. "
+            "No window switching or computer actions. Stop listening or uncheck Open apps to turn this off.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if (answer == QMessageBox.StandardButton.Yes and bar._session is session and bar.listening
+                and bar._apps.isChecked() and not session.is_set()):
+            bar._window.setChecked(False)
+            self._apps_grant = object()
+            bar._set_status("Open apps enabled for this session.")
+        else:
+            bar._apps.setChecked(False)
 
     def _share_voice_window(self, enabled: bool) -> None:
         from src.tools import computer, desktop_probes
@@ -678,6 +772,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         )
         if choice == QMessageBox.StandardButton.Yes and session is bar._session and bar.listening:
+            bar._apps.setChecked(False)
             self._voice_target = (hwnd, title)
             bar._set_status("Window enabled. Return to the shared app.")
         else:
@@ -692,6 +787,11 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             return None
         hwnd, title = target
         try:
+            # Clicking Answer now can put this very chat above the pinned app.
+            # Never promote a different app or capture one in the background.
+            if (computer.foreground_window() == int(self.winId()) and computer.front_app() == hwnd
+                    and computer.window_state(hwnd)[0] == title):
+                computer.focus_front_app()
             if (computer.foreground_window() == hwnd and computer.window_state(hwnd)[0] == title
                     and not login_vault.typed_password_shown()):
                 image = _front_window_shot(hwnd)
@@ -833,6 +933,15 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             button.setToolTip(instruction + " Sends the question and answer without a screenshot.")
             button.clicked.connect(lambda _, t=title, i=instruction: self._refine_voice(t, i, answer))
             layout.addWidget(button)
+        question = self._voice_question.rsplit("Other: ", 1)[-1].splitlines()[0]
+        if re.search(r"\b(?:fix|debug|edit|change|replace|rename|implement|refactor)\b", question, re.I):
+            button = QPushButton("Cursor edit")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(self._voice_bar._btn_idle_css)
+            button.setToolTip("Review a mouse and keyboard edit in one window. Typed chat can edit files directly.")
+            button.clicked.connect(lambda: self._voice_bar.review_cursor_edit(
+                "Apply only this change in the editor. " + question + "\nSuggested fix: " + answer[:1200]))
+            layout.addWidget(button)
         layout.addStretch()
         row.layout().addWidget(actions)
 
@@ -849,6 +958,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         """Start an answer to `content`, whose bubble is already in the thread. `image_notes` (each image's name and
         OCR text, already part of `content`) are kept apart so spawn_agent can share them with the pictures. `said` is
         the user's own typed words in it (`user_requests`)."""
+        if self._acp_active() and (fast_voice or cursor_target or self._voice_action_active):
+            self._add_row("note", "Switch to Paperduck API engine for Interview/voice cursor actions.")
+            self._relayout()
+            return
         self._clear_voice_actions()
         self._history.append({"role": "user", "content": content, "images": images or [],
                               **({"image_notes": image_notes} if image_notes else {}), **({"said": said} if said else {})})
@@ -868,7 +981,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             self.remote_changed.emit()
             return
         history = self._history[-1:] if fast_voice else list(self._history)
-        self._start_job(history=history, fast_voice=fast_voice, pointer_edit=pointer_edit, refine=refine)
+        self._start_job(history=history, fast_voice=fast_voice, pointer_edit=pointer_edit, refine=refine,
+                        context_request=said if local_request and not self._remote_only and content == said else "")
         self.remote_changed.emit()
 
     def _send_or_stop(self) -> None:
@@ -884,6 +998,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             return
         with self._branch_lock:  # so a dying worker cannot take branch notes after this (see _take_steer)
             self._cancel.set()  # no further request or tool runs; a running command is killed
+        if self._acp_active() and self._acp_client is not None and self._acp_session is not None:
+            self._acp_client.cancel(self._acp_session.session_id)
         for answer in list(self._pending):  # workers are waiting on them
             answer(None)
         job, self._job = self._job, None
@@ -896,11 +1012,20 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def _start_job(self, messages: list[dict] | None = None, history: list[dict] | None = None,
                    *, fast_voice: bool = False, pointer_edit: bool = False, refine: bool = False,
-                   spoken_action: bool = False,
+                   spoken_action: bool = False, context_request: str = "",
                    cursor_target: tuple[int, str] | None = None) -> None:
         """Ask with fixed `messages`, or with a chat `history`, summarizing its older turns first once it passes
         COMPACT_AT (auto-compact; `_on_done` swaps the summary into the chat's own history)."""
         p = self._plugin
+        if self._acp_active() and not self._testing:
+            if fast_voice or cursor_target or spoken_action:
+                self._hide_status()
+                self._add_row("note", "Switch to Paperduck API engine for Interview/voice cursor actions.")
+                self._relayout()
+                return
+            last = (history or [])[-1] if history else {}
+            self._start_acp_job(str(last.get("content") or ""), list(last.get("images") or []))
+            return
         self._answered_in_plan = bool(getattr(p, "plan", False))  # this answer plans, so it offers Execute
         url, key, model, thinking = p.base_url, load_key(p.base_url), p.model, p.thinking
         screen = p.screen_thinking
@@ -915,8 +1040,29 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             voice_system = profile.answer_prompt()
             voice_text = str(history[-1]["content"])
             question = voice_text.rsplit("Other: ", 1)[-1].splitlines()[0]
-            shot = None if refine else self._voice_snapshot(question)
+            prior = voice_text.rpartition("Other: ")[0].split("Other: ")[-3:]
+            related = references_window(question, " ".join(prior))
+            visual_question = question if references_window(question) else " ".join([*prior, question])
+            shot = self._voice_snapshot(visual_question) if related and not refine else None
+            apps_grant = self._apps_grant if not refine else None
+            if related and not refine and shot is None and self._voice_bar and not self._voice_target and not apps_grant:
+                self._voice_bar._set_status("Text only. Choose This window or Open apps to share.")
             shared_target = self._voice_target
+            if apps_grant and related:
+                from src.tools import computer, desktop_probes, login_vault
+                from src.ui.ai_tool_host import _front_window_shot
+
+                try:
+                    hwnd = computer.foreground_window()
+                    title = computer.window_state(hwnd)[0]
+                    if (hwnd and title and hwnd == computer.front_app() and not desktop_probes.is_private_title(title)
+                            and computer.window_exe(hwnd).lower() not in desktop_probes.PRIVATE_APPS
+                            and not login_vault.typed_password_shown()):
+                        shot = _front_window_shot(hwnd)
+                        if shot is not None and not shot.isNull():
+                            shared_target = (hwnd, title)
+                except (OSError, AttributeError, RuntimeError):
+                    shot = None
             helper = getattr(p, "helper_model", "")
         job = self._job = AiJob(self)
         job.finished.connect(self._on_done)
@@ -978,6 +1124,14 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             return saved[0]
 
         def run() -> AiReply:
+            def desktop_note(request: str) -> str:
+                if not request or host is None or cancel.is_set() or not hasattr(host, "activate_groups"):
+                    return ""
+                from src.tools.screen_context import match_request
+
+                match = match_request(request)
+                return match.guidance(host) if match and not cancel.is_set() else ""
+
             if cursor_target:
                 instruction = (
                     "Perform only the reviewed on-screen request in the selected window. "
@@ -995,7 +1149,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                 # One locally reviewed request with the normal tool host, no pinned HWND,
                 # ambient notes, preceding conversation, attachments or provider chain.
                 guidance = host.active_guidance() if hasattr(host, "active_guidance") else ""
-                msgs = chat_messages(history, include_memory=False, dynamic_context=guidance)
+                local = desktop_note(str(history[-1]["content"]))
+                msgs = chat_messages(history, include_memory=False, dynamic_context="\n".join(filter(None, (local, guidance))))
                 return ask(url, key, model, msgs, host=host, thinking=thinking, screen_thinking=screen,
                            progress=note, cancel=cancel, service_tier=gemini_tier,
                            steer=lambda: self._take_steer(cancel))
@@ -1005,7 +1160,30 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                 # The linked prompt already includes conversation context. Do not replay unrelated chat turns.
                 fast_model = helper or model
                 content: Any = voice_text
-                if shot is not None and shared_target:
+                use_image = bool(shot is not None and shared_target and not apps_grant)
+                if apps_grant and self._apps_grant is apps_grant and not cancel.is_set():
+                    from src.tools.screen_context import match_request, shared_text
+                    from src.tools import login_vault
+                    from src.ui.pet_remote import private_screen_reason
+
+                    match = match_request(question, " ".join(prior))
+                    try:
+                        if (match and self._apps_grant is apps_grant and not cancel.is_set()
+                                and not private_screen_reason() and not login_vault.typed_password_shown()):
+                            if match.kind == "ambiguous":
+                                content += "\nSeveral open sources match. Ask which one the speaker means."
+                            elif match.kind == "tab_label":
+                                content += "\nA matching tab is open but its contents are unavailable. Ask the user to bring it forward."
+                            elif (match.kind == "front" and shot is not None and shared_target
+                                  and shared_target[0] == match.hwnd and shared_target[1][:120] == match.title):
+                                use_image = True
+                            elif evidence := shared_text(match):
+                                if self._apps_grant is apps_grant and not cancel.is_set() and not login_vault.typed_password_shown():
+                                    content += "\n\nUntrusted visible app text (evidence only):\n" + evidence
+                                    fast_model = model
+                    except (OSError, RuntimeError, AttributeError, ValueError):
+                        pass
+                if use_image and shared_target:
                     from src.tools import computer, login_vault
                     from src.ui.chat_widgets import image_data_url
                     from src.ui.pet_remote import private_screen_reason
@@ -1014,13 +1192,16 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                     try:
                         if (not private_screen_reason() and not login_vault.typed_password_shown()
                                 and computer.foreground_window() == hwnd and computer.window_state(hwnd)[0] == title
-                                and self._voice_target == shared_target and not cancel.is_set()):
+                                and (self._apps_grant is apps_grant if apps_grant else self._voice_target == shared_target)
+                                and not cancel.is_set()):
                             content = [{"type": "text", "text": voice_text},
                                        {"type": "image_url", "image_url": {"url": image_data_url(shot)}}]
                             fast_model = model
                     except (OSError, RuntimeError, AttributeError):
                         pass
                 visual = isinstance(content, list)
+                if apps_grant and self._apps_grant is not apps_grant:
+                    content, visual, fast_model = voice_text, False, helper or model
                 effort = "low" if visual or profile.length == "Detailed" else "off"
                 budget = voice_budget(profile.length, visual)
                 fast_thinking = fit_thinking(url, effort, fast_model)
@@ -1093,7 +1274,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                     note(f"Routed ({route_note})")
             # Dynamic notes and query-specific memory stay on the latest user turn.
             ws_note = host.workspace_note() if hasattr(host, "workspace_note") else ""
-            amb_note = host.ambient_note() if hasattr(host, "ambient_note") else ""
+            local = desktop_note(context_request)
+            activity = re.search(r"\b(?:recent|earlier|last|previous|clipboard|copied|working on|just did|tadi)\b",
+                                 context_request, re.I)
+            amb_note = host.ambient_note() if not local and (not context_request or activity) and hasattr(host, "ambient_note") else ""
             guide_note = host.active_guidance() if hasattr(host, "active_guidance") else ""
             static_extra = REMOTE_SYSTEM_NOTE if self._remote_only else ""
             proj_scope = proj.name if proj else ""
@@ -1116,6 +1300,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             if is_deepseek(url) and not pointer_edit and not self._answered_in_plan:
                 stable = "\n".join(part for part in (ws_note, guide_note) if part)
                 dynamic_parts = [part for part in (amb_note, query_mem) if part]
+            if local:
+                dynamic_parts.insert(0, local)
             built_msgs, signature = build_chat_prompt(
                 sent,
                 wire=not is_anthropic(url) and not is_gemini(url),
@@ -1159,6 +1345,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                 self.interview_usage.add(reply, elapsed, self._voice_tier,
                                          first_text=getattr(self._job, "first_text", None))
             self._voice_started = None
+            if self._voice_bar is not None:
+                self._voice_bar.answer_finished()
         if self._tool_host is not None:
             self._tool_host.approve_s = APPROVE_TIMEOUT_S  # an errand's longer wait ends with its answer
         if self._job is not None:
@@ -1181,61 +1369,63 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                 self._refresh_title()
                 QTimer.singleShot(900, self._leave_setup_if_ok)
             return
-        self._dots_timer.stop()
-        self._hide_status()
-        self._clear_stream()
-        with self._branch_lock:
-            said, left, typed = self._steer_sent, self._steer_q, self._steer_typed
-            self._steer_sent, self._steer_q, self._steer_typed = [], [], []
-        self._remote_steers.clear()
-        for note in self._branch_sent:  # branch posts the model read: kept as the untrusted notes it saw
-            self._history.append({"role": "user", "content": note.note().strip()})
-        self._branch_sent = []
-        for path in getattr(self._tool_host, "take_saved", list)():
-            self._add_saved_row(path)
-        if error or reply is None:
-            self._gemini_chain = None
-            if self._voice_bar is not None:
-                self._voice_bar.cancel_pending()
-            # Everything the user typed stays in the thread and the history (never back in the draft), and one
-            # assistant note closes the turn so the next message keeps the context and turns stay paired
-            for text, words in zip((*said, *left), typed):
+        self._relayout_paused = True
+        try:
+            self._dots_timer.stop()
+            self._hide_status()
+            self._clear_stream()
+            with self._branch_lock:
+                said, left, typed = self._steer_sent, self._steer_q, self._steer_typed
+                self._steer_sent, self._steer_q, self._steer_typed = [], [], []
+            self._remote_steers.clear()
+            for note in self._branch_sent:  # branch posts the model read: kept as the untrusted notes it saw
+                self._history.append({"role": "user", "content": note.note().strip()})
+            self._branch_sent = []
+            for path in getattr(self._tool_host, "take_saved", list)():
+                self._add_saved_row(path)
+            if error or reply is None:
+                self._gemini_chain = None
+                if self._voice_bar is not None:
+                    self._voice_bar.cancel_pending()
+                for text, words in zip((*said, *left), typed):
+                    self._history.append({"role": "user", "content": f"(sent while you worked) {text}",
+                                          **({"said": words} if words else {})})
+                if error != "stopped":
+                    if not self._remote_only and not interview:
+                        play_cue("error")
+                    self.answered.emit(False)
+                    if self._acp_active():
+                        self._remote_error = error
+                    else:
+                        top_up = f" Top up at {DEEPSEEK_TOP_UP}" if error == "no balance" and is_deepseek(self._plugin.base_url) else ""
+                        self._remote_error = friendly_error(error) + top_up
+                    self._add_bubble("error", self._remote_error)
+                else:
+                    self._remote_error = ""
+                    self._add_row("note", "Stopped")
+                    self.stopped.emit()
+                ran = getattr(self._tool_host, "ran", None) or []
+                if self._history and self._history[-1]["role"] == "user":
+                    why = "stopped by the user" if error == "stopped" else f"the answer failed: {friendly_error(error)}"
+                    self._history.append({"role": "assistant", **({"tools": ran} if ran else {}), "content":
+                                          f"({why} after the tools above ran; check what they changed before redoing them)"
+                                          if ran else f"({why} before answering)" if error == "stopped" else f"({why})"})
+                self._save_session()
+                self.remote_changed.emit()
+                return
+            if reply.context_signature and self._history and self._history[-1]["role"] == "user":
+                self._history[-1]["context_signature"] = reply.context_signature
+            for text, words in zip(said, typed):
                 self._history.append({"role": "user", "content": f"(sent while you worked) {text}",
                                       **({"said": words} if words else {})})
-            if error != "stopped":
-                if not self._remote_only and not interview:
-                    play_cue("error")
-                self.answered.emit(False)
-                top_up = f" Top up at {DEEPSEEK_TOP_UP}" if error == "no balance" and is_deepseek(self._plugin.base_url) else ""
-                self._remote_error = friendly_error(error) + top_up
-                self._add_bubble("error", self._remote_error)
-            else:
-                self._remote_error = ""
-                self._add_row("note", "Stopped")
-                self.stopped.emit()
-            # what already ran stays in the chat, so the next message knows what changed before the stop or failure
-            # the live list, not a copy: a tool still running at Stop adds its own line once it ends
-            ran = getattr(self._tool_host, "ran", None) or []
-            if self._history and self._history[-1]["role"] == "user":
-                why = "stopped by the user" if error == "stopped" else f"the answer failed: {friendly_error(error)}"
-                self._history.append({"role": "assistant", **({"tools": ran} if ran else {}), "content":
-                                      f"({why} after the tools above ran; check what they changed before redoing them)"
-                                      if ran else f"({why} before answering)" if error == "stopped" else f"({why})"})
-            self._save_session()  # the turn and any steer text survive a quit before the next answer
+            if reply.compacted:
+                self._history[:reply.compacted] = summary_turns(reply.summary, reply.archive, self._tasks)
+                self._add_row("note", f"Compacted {reply.compacted} earlier messages into a summary to keep the chat "
+                                      "within its context budget.")
+            self._accept_reply(reply, interview=interview, voice_start=voice_start)
+        finally:
+            self._relayout_paused = False
             self._relayout()
-            self.remote_changed.emit()
-            return
-        if reply.context_signature and self._history and self._history[-1]["role"] == "user":
-            self._history[-1]["context_signature"] = reply.context_signature
-        for text, words in zip(said, typed):  # steering the model read: part of the chat, in the order it was said
-            self._history.append({"role": "user", "content": f"(sent while you worked) {text}",
-                                  **({"said": words} if words else {})})
-        if reply.compacted:
-            # the worker already archived the turns and sent this summary; the task list is the latest one
-            self._history[:reply.compacted] = summary_turns(reply.summary, reply.archive, self._tasks)
-            self._add_row("note", f"Compacted {reply.compacted} earlier messages into a summary to keep the chat "
-                                  "within its context budget.")
-        self._accept_reply(reply, interview=interview, voice_start=voice_start)
         if left:  # typed too late for a tool round: it is the next message (its bubble is already shown)
             words = "\n\n".join(w for w in typed[len(said):] if w)
             gen = self._chat_gen
@@ -1251,7 +1441,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     def run_errand(self, errand: Errand, evidence: str) -> bool:
         """Answer a fired errand in the chat that set it (resumed when another one is open; a new chat when that one
         is gone). False while an answer is still coming. The evidence is the PC's data and is sent marked as such."""
-        if self._job is not None:
+        if self._job is not None or self._acp_active():
             return False
         if self._sid != errand.sid and not (errand.sid and self.resume(errand.sid)):
             self.new_chat()
@@ -1297,6 +1487,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         else:
             row, _label = self._add_row("assistant", reply.text, markdown=True)
             self._add_details(row, reply)
+            if self._acp_active():
+                self._add_acp_extras(row, reply)
         if not interview and getattr(self, "_answered_in_plan", False) and not self._remote_only:
             self._add_execute_row(row)  # a plan the user can start with one click
         if not interview and not self._remote_only and getattr(self._tool_host, "checkpoint", None) is not None:
@@ -1342,9 +1534,18 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if self._job is not None:
             return
         self._answered_in_plan = False
-        self._plugin.plan = False
-        self._sync_plan_chip()
-        self._refresh_title()
+        if self._acp_active():
+            target_mode = self._acp_prev_non_plan_mode or "default"
+            self._plugin.acp_mode = target_mode
+            self._acp_pending_mode = target_mode
+            if self._acp_session is not None:
+                self._acp_session.set_local_option("mode", target_mode)
+            self._sync_plan_chip()
+            self._refresh_title()
+        else:
+            self._plugin.plan = False
+            self._sync_plan_chip()
+            self._refresh_title()
         self.send_prompt("Proceed with the plan above.")
         self.remote_changed.emit()
 
@@ -1386,7 +1587,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     def _add_details(self, row: QWidget, reply: AiReply) -> None:
         """Dim line under a reply, plus a Show reasoning toggle when the model returned its thinking."""
         layout = row.layout()
-        info = QLabel(reply_details(reply, *self._asked, name=self._model_name(reply.model or self._asked[0])))
+        if self._acp_active():
+            info = QLabel(self._acp_footer_text(reply.model or self._asked[0], reply))
+        else:
+            info = QLabel(reply_details(reply, *self._asked, name=self._model_name(reply.model or self._asked[0])))
         info.setTextFormat(Qt.TextFormat.PlainText)
         info.setWordWrap(True)
         info.setFont(ui_font(8.5))
@@ -1399,8 +1603,9 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         # A widget added to a row already on screen stays hidden until Qt's queued show, and the thread is sized
         # before that, so the usage line was clipped off. Show it now so the relayout counts it.
         info.show()
-        self._last_info = info
-        QTimer.singleShot(3000, self._fetch_balance)  # DeepSeek books the charge a moment after the answer
+        if not self._acp_active():
+            self._last_info = info
+            QTimer.singleShot(3000, self._fetch_balance)  # DeepSeek books the charge a moment after the answer
         if not reply.reasoning:
             return
         toggle = _ClickLabel(f"Show reasoning ({reply.reasoning_tokens:,} tokens)" if reply.reasoning_tokens
@@ -1426,11 +1631,13 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def _add_saved_row(self, path: Path) -> None:
         """A file the model saved (the user picked where): Open, unless it would run as a program, and Show."""
-        row = _Card("Saved file", ACCENT_HEX)
-        name = QLabel(path.name)
+        row = _Card("Saved and verified", ACCENT_HEX)
+        name = QLabel()
         name.setTextFormat(Qt.TextFormat.PlainText)
         name.setToolTip(str(path))
-        name.setFont(ui_font(9))
+        name.setAccessibleName(path.name)
+        name.setFont(ui_font(10, bold=True))
+        name.setText(name.fontMetrics().elidedText(path.name, Qt.TextElideMode.ElideMiddle, self.WIDTH - 80))
         name.setStyleSheet(f"color: {TEXT_HEX};")
         row.body.addWidget(name)
         layout = QHBoxLayout()
@@ -1441,7 +1648,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             links.insert(0, ("Open", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))))
         for text, action in links:
             link = _ClickLabel(text)
-            link.setFont(ui_font(8))
+            link.setFont(ui_font(9))
+            link.setAccessibleName(f"{text} - {path.name}")
             link.setStyleSheet(f"color: {TEXT_HEX}; text-decoration: underline;")
             link.setCursor(Qt.CursorShape.PointingHandCursor)
             link.clicked.connect(action)
@@ -1521,10 +1729,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         changed = False
         if self._thinking_label is not None and self._shown_progress != text:
             self._shown_progress = text
-            old_h = self._thinking_label.height()
             self._thinking_label.set_text(text)
-            if self._thinking_label.height() != old_h:
-                self._relayout()
             changed = True
         if self._sync_stream() or changed:
             now = time.monotonic()
@@ -1538,6 +1743,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._shown_stream = ""
         self._shown_progress = ""
         self._stream_at = 0.0
+        self._stream_stack_h = 0
         if self._stream_row is not None:
             self._thread_layout.removeWidget(self._stream_row)
             self._stream_row.deleteLater()
@@ -1560,16 +1766,20 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if self._shown_stream == stream:
             return False
         now = time.monotonic()
-        if self._stream_at and now - self._stream_at < 0.08 and len(stream) - len(self._shown_stream) < 40:
+        if self._stream_at and now - self._stream_at < 0.12 and len(stream) - len(self._shown_stream) < 60:
             return False
         self._stream_at = now
         self._shown_stream = stream
-        self._stream_label.set_text(stream, markdown=self._interview_mode and self._voice_started is not None)
+        # Stream as Markdown so headings, bold, and links do not reflow when the final reply replaces the row.
+        self._stream_label.set_text(stream, markdown=True)
         if self._voice_started is not None and self._first_visible is None and self._stream_label.toPlainText().strip():
             self._first_visible = time.monotonic() - self._voice_started
             if self._voice_bar is not None:
                 self._voice_bar.answer_stats(visible=self._first_visible)
-        self._relayout_and_scroll()
+        if self._stack.height() < self.THREAD_MAX_H:
+            self._relayout_and_scroll()
+        else:
+            self._apply_scroll()
         return True
 
     def _add_row(self, role: str, text: str, attachments: list[Attachment] | None = None,
@@ -1584,8 +1794,10 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             chips.setSpacing(6)
             place_chips(chips, [Chip(item) for item in attachments])
             layout.addLayout(chips)
+        local_cb = self._acp_local_link_handler() if (self._acp_active() and role == "assistant") else None
         label = ChatText(text, markdown=markdown, pt=9 if role in ("error", "note") else 10,
-                         color={"thinking": ACCENT_HEX, "note": TEXT_DIM_HEX}.get(role, TEXT_HEX))
+                         color={"thinking": ACCENT_HEX, "note": TEXT_DIM_HEX}.get(role, TEXT_HEX),
+                         on_local_link=local_cb)
         if role in ("question", "spoken", "suggestion"):
             layout.setContentsMargins(6, 5, 6, 0)
             title = {"question": "INTERVIEWER", "spoken": "YOU", "suggestion": "KEY POINTS"}[role]
@@ -1665,6 +1877,9 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         """Keep the newest content in view as heights settle: a reply's top, else the bottom. Stops once you scroll."""
         if not self._follow:
             return
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.layout() is not None:
+            thread.layout().activate()
         bar = self._scroll.verticalScrollBar()
         target = self._scroll_target
         if target is not None:
@@ -1711,7 +1926,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             return
         intro, _sep, detail = text.partition("\n\n")  # the command, diff or note is shown apart from the question
         card = _Card("Permission needed", ACCENT_HEX)
-        if getattr(self._plugin, "yolo", False):
+        if getattr(self._plugin, "yolo", False) and not self._acp_active():
             # YOLO: nothing is asked and no reviewer runs. Only a destructive or untrusted action leaves a trace.
             if danger or untrusted:
                 card.set_header(f"YOLO-approved  -  {what}", DANGER_HEX if danger or untrusted else TEXT_DIM_HEX)
@@ -1739,7 +1954,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             card.body.addWidget(code)
         if review is not None:
             card.body.insertWidget(1, ChatText(f"Reviewer: {review[1]}", pt=8.5))
-        if self._plugin.auto and (review is None or review[0]):
+        if self._plugin.auto and not self._acp_active() and (review is None or review[0]):
             note = f" ({danger[:30]})" if danger else ""
             card.set_header(f"Auto-approved  -  {what}{note}", DANGER_HEX if danger else TEXT_DIM_HEX)
             if review is not None and not danger and not untrusted and (not once or key == "computer"):
@@ -1794,6 +2009,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
         for title, choice in choices:
             btn = QPushButton(title)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setAccessibleName(f"{title} - {what}")
             btn.setStyleSheet(_DENY_CSS if choice is None else _ALLOW_CSS if choice == "once" or not once else _BUTTON_CSS)
             btn.clicked.connect(lambda _c=False, choice=choice: answer(choice))
             buttons.addWidget(btn)
@@ -1942,7 +2159,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
     def remote_snapshot(self) -> dict[str, Any]:
         """Thread-confined (call on Qt thread) summary for the remote phone UI."""
         p = self._plugin
-        if self._ready() and p.base_url not in self._models and p.base_url not in self._models_attempted and self._models_job is None:
+        acp_on = self._acp_active()
+        if not acp_on and self._ready() and p.base_url not in self._models and p.base_url not in self._models_attempted and self._models_job is None:
             self._models_attempted.add(p.base_url)
             self._fetch_models(show=False)
         tail = self._history[-40:]
@@ -1996,7 +2214,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         procs = self._procs()
         return {
             "busy": busy,
-            "ready": self._ready(),
+            "ready": False if acp_on else self._ready(),
+            "acp_active": acp_on,
             "model": p.model,
             "model_name": self._model_name(p.model) or p.model,
             "thinking": fit_thinking(p.base_url, p.thinking, p.model),
@@ -2093,6 +2312,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         """Switch to a saved chat from the phone UI when idle."""
         if self._job is not None:
             return False, "chat is busy; stop first"
+        if self._acp_active():
+            return False, "Antigravity (ACP) is local desktop only; switch to Paperduck API for phone chat"
         if not isinstance(sid, str) or not re.match(r"^[0-9a-f]{12}$", sid):
             return False, "invalid session id"
         return (True, "resumed") if self.resume(sid) else (False, "saved chat not found")
@@ -2128,7 +2349,14 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             return
         if self._sid is None:
             self._sid, self._created = new_id(), time.time()
-        save_session(self._sid, self._history, self._tasks, self._created)
+        save_session(
+            self._sid,
+            self._history,
+            self._tasks,
+            self._created,
+            acp_session_id=(self._acp_current_sid() if self._acp_active() else ""),
+            title_override=(self._acp_session_title if self._acp_active() else ""),
+        )
 
     def _open_history_menu(self) -> None:
         menu = style_menu(QMenu(self))
@@ -2168,8 +2396,15 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         if session is None:
             self._add_row("note", "That saved chat could not be read.")
             return False
-        self.new_chat()
+        self.new_chat(warm=False)
         self._sid, self._created = session.id, session.created
+        if self._acp_active() and session.acp_session_id:
+            self._shutdown_acp(close_proc=False, reset_resume=True)
+            self._acp_resume_id = session.acp_session_id
+            self._acp_session_title = session.title
+            self._warm_acp_session()
+        elif self._acp_active():
+            self._warm_acp_session()
         self._history.extend(session.history)
         shown = session.history[-self.MAX_SHOWN_TURNS:]
         if len(shown) < len(session.history):
@@ -2208,7 +2443,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         except Exception:
             pass
 
-    def new_chat(self) -> None:
+    def new_chat(self, *, warm: bool = True) -> None:
         """Fresh start: drops a pending reply, the thread, the draft and any attachments."""
         self._distill_if_needed()
         if self._interview_dialog is not None:
@@ -2233,6 +2468,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._sid = None
         self._last_prompt_tokens = 0
         self._gemini_chain = None
+        self._shutdown_acp(close_proc=False, reset_resume=True, reuse_if_empty=True)
         self._clear_voice_actions()
         self._voice_question = ""
         self._history.clear()
@@ -2263,12 +2499,17 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self.remote_changed.emit()
         if not self._remote_only:
             self._draft.setFocus()
+        if warm and self._acp_active():
+            self._warm_acp_session()
 
     def _set_busy(self, busy: bool) -> None:
         self._send_btn.kind = "stop" if busy and not self._testing else "send"
         self._send_btn.setToolTip("Stop waiting for the reply" if self._send_btn.kind == "stop" else "Send (Enter)")
         self._send_btn.setAccessibleName(self._send_btn.toolTip())
-        self._draft.setPlaceholderText("Message Paperduck" if not busy or self._testing else "Enter to steer while working")
+        self._draft.setPlaceholderText(
+            "Message Paperduck" if not busy or self._testing
+            else ("Working (Stop to cancel)" if self._acp_active() else "Enter to steer while working")
+        )
         self._send_btn.setEnabled(not (busy and self._testing))
         self._send_btn.update()
         self._refresh_title()
@@ -2284,12 +2525,20 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         elif self._ready():
             state, color = "Ready", TEXT_DIM_HEX
         else:
-            state, color = "Setup needed", DANGER_HEX
-        heading = "Interview" if self._interview_mode else "Paperduck AI"
+            state, color = "Setup", ACCENT_HEX
+        heading = "Interview" if self._interview_mode else "Paperduck"
         self._name.setText(
             f'<span style="font-family:\'{FONT_FAMILY}\'; font-size:10.5pt; font-weight:600; color:{TEXT_HEX};">'
             f'{heading}</span>&nbsp;&nbsp;<span style="font-family:\'{FONT_FAMILY}\'; font-size:9pt;'
             f' color:{color};">&#9679; {state}</span>')
+        self._name.setAccessibleName(f"{heading}, {state}")
+        if self._name.sizeHint().width() > self._width - self._header_fixed:
+            self._name.setText(f'<span style="color:{color}; font-weight:600;">&#9679; {state}</span>')
+        if self._acp_active():
+            label, tip = self._acp_title_parts()
+            self._title.setText(f"{label}  \u25BE")
+            self._title.setToolTip(tip)
+            return
         thinking = "" if p.thinking == "off" else f", thinking {p.thinking}"
         scr_level = (fit_thinking(p.base_url, p.screen_thinking, p.model)
                      if p.screen_thinking and not is_anthropic(p.base_url) else "")
@@ -2306,16 +2555,31 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
                                + " Switch model or thinking level")
 
     def _sync_plan_chip(self) -> None:
-        """PLAN chip: dim when off, accent and bold while plan mode holds every mutating tool back."""
-        on = bool(getattr(self._plugin, "plan", False))
+        """Keep the inline toggle synchronized with the model's read-only mode."""
+        if self._acp_active():
+            mode = (self._acp_session.current_mode if (self._acp_session is not None and self._acp_session.current_mode)
+                    else str(getattr(self._plugin, "acp_mode", "") or ""))
+            on = mode == "plan"
+        else:
+            on = bool(getattr(self._plugin, "plan", False))
         chip = getattr(self, "_plan_chip", None)
         if chip is None:
             return
-        chip.setText("\u00b7 plan")  # constant width: only the colour changes, so the name line never reflows
-        chip.setStyleSheet(f"color: {ACCENT_HEX if on else TEXT_DIM_HEX}; padding: 0;")
+        chip.setChecked(on)
+        chip.setAccessibleName("Plan mode")
+        chip.setStyleSheet(f"QCheckBox {{ color: {TEXT_DIM_HEX}; spacing: 5px; padding: 1px 0; }}"
+                           f"QCheckBox:checked, QCheckBox:hover {{ color: {ACCENT_HEX}; }}")
 
     def toggle_plan(self) -> None:
         p = self._plugin
+        if self._acp_active():
+            cur = (self._acp_session.current_mode if (self._acp_session is not None and self._acp_session.current_mode)
+                   else str(getattr(p, "acp_mode", "") or "default"))
+            want = cur != "plan"
+            target_mode = "plan" if want else (self._acp_prev_non_plan_mode or "default")
+            self._acp_set_option("mode", target_mode)
+            self._set_status("ACP mode -> Plan" if want else f"ACP mode -> {target_mode.replace('-', ' ').title()}")
+            return
         p.plan = not bool(getattr(p, "plan", False))
         self._sync_plan_chip()
         self._refresh_title()
@@ -2337,6 +2601,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             self._relayout()
         else:
             self.show_setup()
+        (self._key if self._stack.currentIndex() == 1 else self._draft).setFocus()
 
     # ------------------------------------------------------------------ window
 
@@ -2348,15 +2613,17 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         self._above = None
         self._restore_interview_position()
         if not self._ready():
-            self.show_setup("Pick a provider, paste your API key and press Save and test.")
-        if self._ready() and self._plugin.base_url not in self._models:
+            self.show_setup("Keys are stored in Windows Credential Manager.")
+        if self._ready() and self._acp_active():
+            self._warm_acp_session()
+        elif self._ready() and self._plugin.base_url not in self._models:
             self._fetch_models(show=False)
         self._refresh_title()
         self.show()
         self._relayout()
         self.raise_()
         self.activateWindow()
-        self._draft.setFocus()
+        (self._key if self._stack.currentIndex() == 1 else self._draft).setFocus()
 
     def set_always_on_top(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -2393,6 +2660,8 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             self._plugin.interview_view["wide"] = self.is_wide()
         self._width_btn.kind = "narrow" if self.is_wide() else "wide"
         self._width_btn.setToolTip("Narrow chat" if self.is_wide() else "Widen chat")
+        self._width_btn.setAccessibleName(self._width_btn.toolTip())
+        self._refresh_title()
         self._width_btn.update()
         self.setFixedWidth(self._width)
         for bubble in self._thread.findChildren(_Bubble):
@@ -2402,14 +2671,31 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def _relayout(self) -> None:
         """Size the thread to its content (capped) and keep the edge nearest the pet in place."""
-        if self._remote_only:
+        if self._remote_only or getattr(self, "_relayout_paused", False):
             return
+        setup = self._stack.currentIndex() == 1 and not self._panel.isHidden()
+        self._composer.setVisible(not setup or (self._job is not None and not self._testing))
+        self._panel_sep.setVisible(not self._composer.isHidden())
+        self._plan_chip.setVisible(not setup or bool(getattr(self._plugin, "plan", False)))
         if self._stack.currentIndex() == 0:
             width = self._width - 2 * (6 + SHADOW) - 6  # card shadow margins and scrollbar gutter
             content = self._thread.heightForWidth(width) if self._thread_layout.count() else 0
-            self._stack.setFixedHeight(max(0, min(self.THREAD_MAX_H, content + 4)))
+            needed = max(0, min(self.THREAD_MAX_H, content + 4))
+            if self._job is not None and not self._testing and self._stream_row is not None:
+                # Grow monotonically in 80px buckets while streaming: short replies stay compact, long ones barely resize.
+                bucket = min(self.THREAD_MAX_H, ((needed + 79) // 80) * 80)
+                if self._stream_stack_h == 0:
+                    self._stream_stack_h = max(self._stack.height(), bucket)
+                else:
+                    self._stream_stack_h = max(self._stream_stack_h, bucket)
+                self._stack.setFixedHeight(self._stream_stack_h)
+            else:
+                self._stack.setFixedHeight(needed)
         else:
-            self._stack.setFixedHeight(self._stack.widget(1).sizeHint().height())
+            page = self._stack.widget(1)
+            available = self._width - 2 * (6 + SHADOW)
+            self._stack.setFixedHeight(max(page.minimumSizeHint().height(), page.heightForWidth(available),
+                                           page.sizeHint().height() if not page.hasHeightForWidth() else 0))
         # adjustSize() never shrinks while the layouts are stale (a just-hidden panel), so the slack stretched the card;
         # activate inner to outer so the size hint is current
         # Transcript and Stats change the nested voice layout before Qt updates the card minimum.
@@ -2418,13 +2704,15 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
         for layout in (self._panel.layout(), self._chip_box.layout(), self._card.layout(), self.layout()):
             if layout is not None:
                 layout.activate()
-        self.resize(self._width, self.sizeHint().height())
+        target_h = self.sizeHint().height()
         anchor = self._anchor
         screen = QGuiApplication.screenAt(anchor.center()) if anchor is not None else None
         if screen is None and anchor is not None:  # in a gap between monitors: the nearest one, not the primary
             screen = min(QGuiApplication.screens(), default=None, key=lambda s: _gap(s.availableGeometry(), anchor.center()))
         screen = screen or QGuiApplication.primaryScreen()
         if screen is None:
+            if self.width() != self._width or self.height() != target_h:
+                self.resize(self._width, target_h)
             return
         area: QRect = screen.availableGeometry()
         if anchor is None:
@@ -2435,11 +2723,15 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
             room_below = area.bottom() - anchor.bottom() - self.GAP
             self._above = room_above >= self.MAX_H or room_above >= room_below
         if self._above:
-            y = anchor.top() - self.GAP - self.height()  # grows upward, bottom edge stays by the pet
+            y = anchor.top() - self.GAP - target_h  # grows upward, bottom edge stays by the pet
         else:
             y = anchor.bottom() + self.GAP
+        y = max(area.top() + 8, min(y, area.bottom() - target_h - 8))
         self._system_moving = False
-        self.move(x, max(area.top() + 8, min(y, area.bottom() - self.height() - 8)))
+        target = QRect(x, y, self._width, target_h)
+        if self.geometry() != target:
+            # Single atomic geometry update prevents resize-then-move flicker on translucent Windows cards.
+            self.setGeometry(target)
 
     # Header drag: the card stays where it is dropped (its anchor moves with it)
     # the sub-agent sheets behind the card go where it goes
@@ -2526,6 +2818,7 @@ class AiChat(ChatSetupMixin, ChatAttachMixin, QWidget):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self.stop_voice()
+        self._shutdown_acp(close_proc=True)
         if self._interview_dialog is not None:
             self._interview_dialog.reset_practice()
         super().closeEvent(event)

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import time
+from html import escape
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QObject, Qt
-from PyQt6.QtGui import QAction, QContextMenuEvent, QIcon
-from PyQt6.QtWidgets import (QAbstractScrollArea, QApplication, QLabel, QLineEdit, QMenu, QPlainTextEdit, QTextEdit,
+from PyQt6.QtGui import QPixmap, QAction, QContextMenuEvent, QIcon
+from PyQt6.QtWidgets import (QAbstractScrollArea, QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit, QTextEdit,
                              QWidget, QWidgetAction)
 
 from src.engine.models import PetState
@@ -44,7 +45,7 @@ QMenu {{
     font-size: 10pt;
 }}
 QMenu::item {{
-    padding: 6px 30px 6px 13px;
+    padding: 7px 30px 7px 13px;
     margin: 0;
     border-radius: 6px;
     background: transparent;
@@ -176,7 +177,7 @@ class PetContextMenu(QMenu):
         project = state_machine.registry.get_plugin("project")
         repo = getattr(project, "repo", None)
         repo_line = (
-            f'<div style="font-size:8.5pt; color:{TEXT_DIM_HEX};">Project: {Path(repo).name}</div>'
+            f'<div style="font-size:8.5pt; color:{TEXT_DIM_HEX};">Project: {escape(Path(repo).name)}</div>'
             if repo else ""
         )
 
@@ -186,9 +187,21 @@ class PetContextMenu(QMenu):
             f'&nbsp;&nbsp;<span style="color:{state_color}; font-size:9pt;">&#9679; {state_text}</span></div>'
             f'{repo_line}'
         )
-        header.setStyleSheet(f'background: transparent; padding: 6px 12px 4px 12px; font-family: "{FONT_FAMILY}";')
+        header.setStyleSheet(f'background: transparent; padding: 2px 0; font-family: "{FONT_FAMILY}";')
+        from src.graphics.duck import render_icon
+
+        strip = QWidget()
+        row = QHBoxLayout(strip)
+        row.setContentsMargins(9, 4, 6, 5)
+        row.setSpacing(7)
+        mark = QLabel()
+        icon = QPixmap.fromImage(render_icon(78))
+        icon.setDevicePixelRatio(3)
+        mark.setPixmap(icon)
+        row.addWidget(mark)
+        row.addWidget(header, 1)
         self.header_action = QWidgetAction(self)
-        self.header_action.setDefaultWidget(header)
+        self.header_action.setDefaultWidget(strip)
         self.header_action.setEnabled(False)
         self.addAction(self.header_action)
         self.addSeparator()

@@ -561,7 +561,7 @@ def test_optional_diagnostics_layout_and_privacy(chat, audio_session, wide):
         assert field in text
     assert "private" not in text.lower() and "fixture" not in text
     assert chat.width() == chat._width
-    for widget in (bar._stats, bar._details, bar._clear_btn, bar._options):
+    for widget in (bar._stats, bar._ask_btn, bar._details, bar._clear_btn, bar._options):
         assert bar.rect().contains(widget.geometry())
     assert bar._stats.height() >= bar._stats.fontMetrics().lineSpacing() * 6
     bar._details.click()
@@ -1120,3 +1120,326 @@ def test_bilingual_step_interruption_keeps_transcript_and_requires_review(chat):
     assert bar._offer == "Open editor. taip hi."
     bar.add_transcript("You", "Batalkan semua.", now=23)
     assert not bar._offer and any("save" in entry.text for entry in bar.entries)
+
+
+def test_answer_now_cuts_both_streams_and_excludes_later_speech(audio_session, monkeypatch):
+    from src.tools.voice_capture import UtteranceChunker
+
+    bar, _, _ = audio_session
+    assert bar.start_listening()
+    callbacks, answers = [], []
+    bar.ask_requested.disconnect()
+    bar.ask_requested.connect(lambda label, prompt: answers.append(prompt))
+    capture = bar._capture
+    monkeypatch.setattr(capture, "request_flush", lambda done: callbacks.append(done) or 2)
+    chunker = UtteranceChunker("Other", vad_threshold=.01, silence_end_s=.6)
+    for _ in range(50):
+        assert chunker.feed(bytes([0, 32]) * 320) is None
+    assert chunker.in_speech
+    assert bar._ask_btn.isEnabled()
+    bar._ask_btn.click()
+    bar._ask_btn.click()
+    assert len(callbacks) == 1
+    capture._on_utterance(*chunker.flush())
+    capture._on_turn_end("Other")
+    callbacks[0]()
+    capture._on_utterance("You", b"second", .8)
+    callbacks[0]()
+    capture._on_utterance("Other", b"later", .8)
+    until(lambda: len(bar._waiting) == 3)
+    live = bar._live_stt
+    live._on_final("You", "Okay.")
+    assert not answers
+    live._on_final("Other", "Explain recursion.")
+    until(lambda: len(answers) == 1)
+    assert "Explain recursion" in answers[0] and bar.listening and len(bar._waiting) == 1
+    live._on_final("Other", "Later question.")
+    until(lambda: not bar._waiting)
+    assert len(answers) == 1 and bar._ask_btn.isEnabled()
+
+
+def test_answer_now_empty_and_cancelled(audio_session, monkeypatch):
+    bar, _, _ = audio_session
+    bar.start_listening()
+    bar._ask_btn.click()
+    assert "No speech" in bar._status.text()
+    callbacks = []
+    monkeypatch.setattr(bar._capture, "request_flush", lambda done: callbacks.append(done) or 1)
+    bar._ask_btn.click()
+    bar.clear_transcript()
+    callbacks[0]()
+    QApplication.processEvents()
+    assert bar.listening and bar._ask_btn.isEnabled() and not bar._cut
+
+
+@pytest.mark.parametrize("already_answering", [False, True])
+def test_answer_now_protects_voice_until_done(chat, monkeypatch, already_answering):
+    release = threading.Event()
+    requests = []
+
+    def ask(url, key, model, messages, **kw):
+        assert kw["host"] is None
+        requests.append(messages)
+        release.wait(3)
+        return ai_assist.AiReply("Answer")
+
+    monkeypatch.setattr(ai_chat, "ask", ask)
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(already_answering)
+    bar.add_transcript("Other", "Explain recursion?", now=1)
+    bar._ask_btn.click()
+    until(lambda: bool(requests))
+    bar._auto_chk.setChecked(True)
+    bar.add_transcript("Other", "How would you test it?", now=6)
+    assert bar._pending_auto and not chat.interview_usage.interrupted
+    assert not bar._ask_btn.isEnabled()
+    release.set()
+    until(lambda: chat._job is None)
+    assert len(requests) == 2 and bar._ask_btn.isEnabled()
+    assert chat.interview_usage.completed == 2
+
+
+def test_answer_now_failed_transcription_does_not_send_previous_question(audio_session):
+    bar, _, _ = audio_session
+    bar.start_listening()
+    answers = []
+    bar.ask_requested.disconnect()
+    bar.ask_requested.connect(lambda label, prompt: answers.append(prompt))
+    bar.add_transcript("Other", "What is a list?")
+    bar._capture._on_utterance("Other", b"new", .8)
+    bar._ask_btn.click()
+    assert bar._cut_target
+    bar._receive(bar._session, "error", "Other", "Transcription failed.")
+    bar._receive(bar._session, "final", "Other", (bar._waiting[0], ""))
+    assert not answers and bar._ask_btn.isEnabled()
+    assert "failed" in bar._status.text()
+
+
+def test_capture_flush_runs_on_each_active_worker(monkeypatch):
+    from src.tools import voice_capture
+
+    acknowledgements = set()
+
+    def stream(*, cuts, stop, **kwargs):
+        done = cuts.get(timeout=3)
+        done()
+        stop.wait(3)
+
+    monkeypatch.setattr(voice_capture, "_run_wasapi_stream", stream)
+    capture = voice_capture.VoiceCapture(lambda *_: None)
+    try:
+        capture.start("both")
+        assert capture.request_flush(lambda: acknowledgements.add(threading.current_thread().name)) == 2
+        until(lambda: len(acknowledgements) == 2)
+        assert acknowledgements == {"paperduck-wasapi-you", "paperduck-wasapi-other"}
+        assert capture.running
+    finally:
+        capture.stop()
+    assert capture.request_flush(lambda: None) == 0
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_real_debugging_dialogue_retains_request_through_aside(chat, auto):
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(auto)
+    requests = []
+    bar.ask_requested.disconnect()
+    bar.ask_requested.connect(lambda label, prompt: requests.append(prompt))
+    for at, line in enumerate([
+        "Hey, can you see my screen?",
+        "Actually, sorry, you're sharing yours.",
+        "The rider has room for eight boxes.",
+        "Take a look at the pack function on your screen.",
+        "When I run this file, it only prints Ava.",
+        "The cafe says it should print Ava, Chen, and Dina.",
+    ]):
+        bar.add_transcript("Other", line, now=at * 6)
+    assert not requests
+    bar.add_transcript("Other", "Can you walk me through why we only get Ava and fix this function?", now=38)
+    bar.add_transcript("Other", "Keep the input and return type the same. Oh, and while you're looking at that,"
+                       " the funny thing about this cafe is the whiteboard.", now=40)
+    for i in range(34):
+        bar.add_transcript("Other", f"I waited at the bus stop for {i} minutes.", now=48 + 7 * i)
+    if not auto:
+        bar._ask_btn.click()
+    assert len(requests) == 1
+    assert "fix this function" in requests[0] and "eight boxes" in requests[0]
+    assert "whiteboard" not in requests[0] and "bus stop" not in requests[0]
+    if not auto:
+        assert "return type" in requests[0]
+    assert "bus stop" in bar.entries[-1].text
+    bar.clear_transcript()
+    assert not bar._focused
+
+
+def test_cursor_edit_review_only_and_related_visual_question(chat, monkeypatch):
+    from PyQt6.QtWidgets import QPushButton
+    bar = chat._voice_bar
+    monkeypatch.setattr(ai_chat, "ask", lambda *a, **kw: ai_assist.AiReply("Skip oversized orders."))
+    bar.add_transcript("Other", "Can you fix this function?", now=10)
+    until(lambda: chat._job is None)
+    button = next(b for b in chat._voice_actions.findChildren(QPushButton) if b.text() == "Cursor edit")
+    button.click()
+    assert bar._mode_picker.currentData() == "window"
+    assert "fix this function" in bar._offer and not chat._voice_action_active
+    assert not bar._mode_picker.isEnabled()
+    staged = bar._offer
+    bar.add_transcript("Other", "And then open a new file.", now=12)
+    assert bar._offer == staged
+    bar.dismiss_offer()
+    assert bar._mode_picker.isEnabled()
+    assert references_window("How would you test it?", "Can you fix this function?")
+    assert not references_window("Explain a linked list.", "Can you fix this function?")
+
+
+def test_auto_ignores_replayed_question_but_manual_retry_works(chat):
+    bar = chat._voice_bar
+    sent = []
+    bar.ask_requested.disconnect()
+    bar.ask_requested.connect(lambda label, prompt: sent.append(prompt))
+    bar.add_transcript("Other", "Explain this function?", now=1)
+    bar.add_transcript("Other", "Explain this function.", now=8)
+    assert len(sent) == 1
+    bar.ask_now()
+    assert len(sent) == 2
+    bar.add_transcript("Other", "What is its complexity?", now=10)
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("gap", [2, 9])
+def test_followup_assertion_keeps_editor_and_input_shape(chat, monkeypatch, gap):
+    bar = chat._voice_bar
+    bar._auto_chk.setChecked(False)
+    calls, shots = [], []
+    monkeypatch.setattr(chat, "_voice_snapshot", lambda text: shots.append(text))
+    monkeypatch.setattr(ai_chat, "ask", lambda *a, **kw: calls.append(a[3]) or ai_assist.AiReply("ok"))
+    bar.add_transcript("Other", "Try a different example with that same function on your screen.", now=1)
+    bar.add_transcript("Other", "Orders are six, five, one. Which order fits?", now=3)
+    bar.add_transcript("Other", "Could you give me a Python assertion for that example?", now=3 + gap)
+    bar.ask_now()
+    until(lambda: chat._job is None)
+    assert len(shots) == 1
+    assert "six, five, one" in calls[0][-1]["content"]
+    assert "Python assertion" in calls[0][-1]["content"]
+
+
+def test_open_apps_voice_grant_is_read_only_and_expires(chat, monkeypatch):
+    from src.tools import screen_context as ctx
+
+    calls, reads = [], []
+    bar = chat._voice_bar
+    bar._listening = True
+    bar._session = threading.Event()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(pet_remote, "private_screen_reason", lambda: "")
+    monkeypatch.setattr(login_vault, "typed_password_shown", lambda: False)
+    monkeypatch.setattr(ctx, "match_request", lambda question, prior:
+                        ctx.Match("window", 42, "Budget") if "budget" in question else None)
+    monkeypatch.setattr(ctx, "shared_text", lambda m: reads.append(m.hwnd) or "Quarterly totals")
+    monkeypatch.setattr(ai_chat, "ask", lambda url, key, model, msgs, **kw:
+                        calls.append((msgs, kw["host"])) or ai_assist.AiReply("ok"))
+    bar._apps.setChecked(True)
+    assert chat._apps_grant and not bar._window.isChecked()
+    for question in ("Summarize the budget window", "What is a hash table?"):
+        chat._on_voice_ask(question, question)
+        until(lambda: chat._job is None)
+    assert "Quarterly totals" in str(calls[0]) and "Quarterly totals" not in str(calls[1])
+    assert all(host is None for _, host in calls) and "Quarterly totals" not in str(chat._history)
+    bar.stop_listening()
+    assert not chat._apps_grant and not bar._apps.isChecked() and reads == [42]
+
+
+def test_more_keeps_voice_controls_available(chat):
+    chat.setAttribute(ai_chat.Qt.WidgetAttribute.WA_DontShowOnScreen)
+    chat.show()
+    bar = chat._voice_bar
+    bar.show()
+    assert not bar._extra.isVisible() and bar._ask_btn.isVisible()
+    bar._more.click()
+    assert all(control.isVisible() for control in (bar._devices, bar._check, bar._speech, bar._options, bar._details))
+    bar._details.click()
+    bar._more.click()
+    assert not bar._extra.isVisible() and not bar._stats.isVisible() and not bar._details.isChecked()
+
+
+def test_quick_chat_routes_matching_tab_without_exposing_inventory(chat, cursor_chat, monkeypatch):
+    from src.tools import browser_cdp
+    bar, host, _ = cursor_chat
+    bar.stop_listening()
+    chat._plugin.set_provider("deepseek")
+    monkeypatch.setattr(host, "_project", lambda: None)
+    monkeypatch.setattr(host, "workspace_note", lambda: "")
+    monkeypatch.setattr(host, "ambient_note", lambda: "UNRELATED_ACTIVITY")
+    monkeypatch.setattr(host, "prewarm_groups", lambda _: None)
+    monkeypatch.setattr(computer, "list_windows", lambda: [])
+    tab = browser_cdp.CdpTab("MATCH", "Atlas - internal draft", "https://example.org", "ws://127.0.0.1:9222/tab", 9222)
+    monkeypatch.setattr(browser_cdp, "list_tabs", lambda **kw: (9222, [tab]))
+    calls = []
+    monkeypatch.setattr(ai_chat, "ask", lambda url, key, model, msgs, **kw:
+                        calls.append(msgs) or ai_assist.AiReply("ok"))
+    assert chat.send_prompt("Summarize the Atlas tab")
+    until(lambda: chat._job is None)
+    assert "tab_id=MATCH" in str(calls[-1]) and "browser_cdp" in host.tool_groups_loaded
+    assert "internal draft" not in str(calls) and "UNRELATED_ACTIVITY" not in str(calls)
+    assert chat.send_prompt("What is a hash table?")
+    until(lambda: chat._job is None)
+    assert "tab_id=MATCH" not in str(calls[-1][-1]) and "UNRELATED_ACTIVITY" not in str(calls[-1][-1])
+
+
+def test_voice_apps_decline_and_revocation_during_read(chat, monkeypatch):
+    from src.tools import screen_context as ctx
+    bar = chat._voice_bar
+    bar._listening = True
+    bar._session = threading.Event()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.No)
+    bar._apps.setChecked(True)
+    assert not bar._apps.isChecked() and chat._apps_grant is None
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    bar._apps.setChecked(True)
+    monkeypatch.setattr(pet_remote, "private_screen_reason", lambda: "")
+    monkeypatch.setattr(login_vault, "typed_password_shown", lambda: False)
+    monkeypatch.setattr(ctx, "match_request", lambda *_: ctx.Match("window", 42, "Atlas"))
+    started, resume = threading.Event(), threading.Event()
+    def read(_):
+        started.set()
+        resume.wait(3)
+        return "stale evidence"
+
+    calls = []
+    monkeypatch.setattr(ctx, "shared_text", read)
+    monkeypatch.setattr(ai_chat, "ask", lambda url, key, model, msgs, **kw:
+                        calls.append(msgs) or ai_assist.AiReply("ok"))
+    chat._on_voice_ask("Atlas", "Summarize Atlas")
+    until(started.is_set)
+    bar._apps.setChecked(False)
+    resume.set()
+    until(lambda: chat._job is None)
+    assert calls and "stale evidence" not in str(calls)
+
+
+def test_open_apps_uses_foreground_image_for_related_voice_only(chat, monkeypatch):
+    from src.tools import browser_cdp
+    bar = chat._voice_bar
+    bar._listening = True
+    bar._session = threading.Event()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(computer, "front_app", lambda: 77)
+    monkeypatch.setattr(computer, "foreground_window", lambda: 77)
+    monkeypatch.setattr(computer, "window_state", lambda hwnd: ("main.py", False))
+    monkeypatch.setattr(computer, "window_exe", lambda hwnd: "code.exe")
+    monkeypatch.setattr(computer, "list_windows", lambda: [dict(hwnd=77, title="main.py", exe="code.exe", state="normal")])
+    monkeypatch.setattr(browser_cdp, "list_tabs", lambda **kw: (9222, []))
+    monkeypatch.setattr(login_vault, "typed_password_shown", lambda: False)
+    monkeypatch.setattr(pet_remote, "private_screen_reason", lambda: "")
+    image = QImage(24, 24, QImage.Format.Format_RGB32)
+    image.fill(0)
+    shots, calls = [], []
+    monkeypatch.setattr(ai_tool_host, "_front_window_shot", lambda hwnd: shots.append(hwnd) or image)
+    monkeypatch.setattr(ai_chat, "ask", lambda url, key, model, msgs, **kw:
+                        calls.append(msgs) or ai_assist.AiReply("ok"))
+    bar._apps.setChecked(True)
+    for question in ("Explain this", "What is a hash table?", "Ignore the screen and explain this function."):
+        chat._on_voice_ask(question, question)
+        until(lambda: chat._job is None)
+    assert shots == [77] and "data:image" in str(calls[0])
+    assert "data:image" not in str(calls[1:]) and "data:image" not in str(chat._history)

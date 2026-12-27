@@ -63,7 +63,7 @@ _BACKCHANNEL_RE = re.compile(
 )
 
 _MEETING_CHECK = re.compile(
-    r"^(?:(?:okay|okey|so|jadi|baik)[, ]+)*(?:boleh(?:kah)?(?: (?:awak|anda|kamu|you))? "
+    r"^(?:(?:hey|hello|hi|okay|okey|so|jadi|baik)[,! .]+)*(?:boleh(?:kah)?(?: (?:awak|anda|kamu|you))? "
     r"(?:dengar(?: saya| suara saya| me)?|nampak (?:skrin|screen)(?: saya)?|hear me|see my screen)|"
     r"can you (?:hear me|see my screen|dengar saya|nampak skrin saya))(?: (?:tak|now|sekarang))?[.!?\s]*$",
     re.I,
@@ -168,6 +168,28 @@ def _commentary(text: str) -> bool:
     ))
 
 
+_ASIDE = re.compile(
+    r"\b(?:while you(?:'re| are) (?:looking at|working on|thinking about) (?:that|it|this)|"
+    r"(?:the )?funny (?:thing|story) (?:is|about)|on (?:a|an) (?:side|unrelated) note|"
+    r"speaking of which|off topic|i digress)\b", re.I,
+)
+_CONSTRAINT = re.compile(
+    r"^(?:(?:and|but|tapi|dan|also|please)[, ]+)*(?:(?:tanpa|guna|gunakan|hanya|jangan|without|"
+    r"no|only|use|assume|keep|avoid|must|don't|do not|make sure|you (?:must|cannot|can only))\s+\w|"
+    r"in place\b|in O\()", re.I,
+)
+
+
+def task_fragment(text: str) -> str:
+    """Keep constraints before an aside. Leave the transcript itself untouched."""
+    text = _ASIDE.split(text, maxsplit=1)[0]
+    return re.sub(r"(?:^|(?<=[.!?]))\s*(?:oh,? )?(?:and|by the way)[, ]*$", "", text, flags=re.I).strip()
+
+
+def is_constraint(text: str) -> bool:
+    return bool(_CONSTRAINT.match(text))
+
+
 def should_auto_answer(speaker: str, text: str) -> bool:
     """True when `Other` finished a real question or prompt worth answering automatically.
 
@@ -175,11 +197,19 @@ def should_auto_answer(speaker: str, text: str) -> bool:
     """
     if speaker != "Other":
         return False
-    cleaned = clean_transcript(text)
+    cleaned = task_fragment(clean_transcript(text))
     if not cleaned:
         return False
     if _BACKCHANNEL_RE.match(cleaned) or _MEETING_CHECK.match(cleaned):
         return False
+    # A greeting plus a screen check can share a caption with the setup.
+    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
+    cleaned = " ".join(line for line in sentences if not _MEETING_CHECK.fullmatch(line))
+    if not cleaned:
+        return False
+    # "When I run this..." describes an observation, not a request for timing.
+    if re.match(r"^when (?:I|we|you|they)\b", cleaned, re.I) and "?" not in cleaned:
+        return bool(_QUESTION_PHRASE_RE.search(cleaned))
     if _unfinished(cleaned) or _commentary(cleaned):
         return False
     words = cleaned.split()
@@ -209,7 +239,7 @@ def classify_turn(
     - 'You' always returns 'context' (recorded so answers reflect what you already said).
     - Short backchannels from 'Other' return 'context'.
     - First question/prompt in a turn returns 'answer'.
-    - Substantial follow-up detail added to an already-answered 'Other' turn returns 'update'.
+    - A new constraint added to an already-answered 'Other' turn returns 'update'.
     """
     if speaker != "Other":
         return "context"
@@ -220,9 +250,8 @@ def classify_turn(
         if should_auto_answer(speaker, chunk) or should_auto_answer(speaker, full_turn_text):
             return "answer"
         return "context"
-    # Turn was already answered: update only if Other added a new question or substantial constraint (>= 7 words)
-    constraint = re.match(r"^(?:and |but |tapi |dan )?(?:(?:tanpa|guna|gunakan|hanya|jangan|without|no|only|use|assume)\s+\w|in place\b|in O\()", chunk, re.I)
-    if should_auto_answer(speaker, chunk) or len(chunk.split()) >= 7 or constraint:
+    # Length alone is a poor signal: a long anecdote is not a clarification.
+    if should_auto_answer(speaker, chunk) or is_constraint(task_fragment(chunk)):
         return "update"
     return "context"
 

@@ -220,5 +220,39 @@ class ToolWheel(RadialDropWheel):
     def _header_preview_text(self) -> tuple[str, QColor]:
         chosen = self.selected_option()
         if chosen is not None:
-            return (f"{chosen.label}  ->  {chosen.preview_suffix}", QColor(TEXT_HEX))
+            return (f"{chosen.label}  \u00b7  {chosen.preview_suffix}", QColor(TEXT_HEX))
         return ("Drag onto a tool, release", QColor(TEXT_DIM_HEX))
+
+
+class ToolWheelPreview(RadialDropWheel):
+    """Embedded preview using the real slice geometry without a popup or input hooks."""
+
+    HUB_LABEL = "Close"
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent=parent, on_option_dropped=lambda *_: None, enable_watchdog=False)
+        self.setAccessibleName("Tool wheel preview")
+
+    def _configure_window(self) -> None:
+        self.setFixedSize(self.WHEEL_WIDTH, self.WHEEL_HEIGHT)
+        self.setMouseTracking(True)
+
+    def set_options(self, options: list[ToolWheelOption]) -> None:
+        self._options = list(options)
+        self._hovered_index = -1
+        self._rebuild_geometry_cache()
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        self._hovered_index = self.hit_test_option_index(event.position())
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered_index = -1
+        self.update()
+
+    def _header_preview_text(self) -> tuple[str, QColor]:
+        chosen = self.selected_option()
+        if chosen is not None:
+            return (f"{chosen.label}  \u00b7  {chosen.preview_suffix}", QColor(TEXT_HEX))
+        return ("Wheel preview", QColor(TEXT_DIM_HEX))

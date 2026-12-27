@@ -106,6 +106,10 @@ class AnimationController:
         clip = self.current_clip()
         return clip.durations_ms[self._frame_index]
 
+    def remaining_frame_ms(self) -> int:
+        """Delay to the next pose, including time already spent in this frame."""
+        return self.current_frame_duration_ms() - self._elapsed_in_frame_ms
+
     def current_frame(self) -> Pose:
         """The pose to draw; the renderer mirrors it when `facing_left`."""
         return self.current_clip().frames[self._frame_index]

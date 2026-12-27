@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QPoint, Qt, QUrl
 from PyQt6.QtGui import QActionGroup, QDesktopServices
-from PyQt6.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QWidget
+from PyQt6.QtWidgets import QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QWidget
 
 from src.tools.ai_assist import (
     BRAVE_KEY_PAGE,
@@ -31,9 +31,10 @@ from src.tools.ai_assist import (
     validate_base_url,
 )
 from src.tools.decision_model import DECISION_MODES, DEFAULT_DECISION_MODEL, cached_decision_models, resolve_decision_model
+from src.graphics.palette import ON_YOLK, YOLK
 from src.ui.chat_widgets import _BUTTON_CSS, _FIELD_CSS, balance_note, friendly_error, model_label
 from src.ui.context_menu import style_menu
-from src.ui.theme import ACCENT_HEX, DANGER_HEX, TEXT_DIM_HEX, ui_font
+from src.ui.theme import ACCENT_HEX, DANGER_HEX, TEXT_DIM_HEX, TEXT_HEX, PaperCombo, ui_font
 
 
 class ChatSetupMixin:
@@ -44,9 +45,16 @@ class ChatSetupMixin:
     def _build_setup(self) -> QWidget:
         page = QWidget()
         form = QFormLayout(page)
-        form.setContentsMargins(2, 4, 8, 2)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        self._provider = QComboBox()
+        form.setContentsMargins(8, 6, 8, 6)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(9)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        heading = QLabel("Model settings")
+        heading.setFont(ui_font(12, bold=True))
+        heading.setStyleSheet(f"color: {TEXT_HEX}; padding-bottom: 3px;")
+        form.addRow(heading)
+        self._provider = PaperCombo()
         for key, (label, _url, _model) in PRESETS.items():
             self._provider.addItem(label, key)
         self._provider.addItem("Custom (OpenAI-compatible)", "custom")
@@ -56,6 +64,7 @@ class ChatSetupMixin:
         self._model = QLineEdit()
         self._model.setPlaceholderText("model name, e.g. deepseek-flash")
         self._key = QLineEdit()
+        self._key.setMinimumWidth(100)
         self._key.setEchoMode(QLineEdit.EchoMode.Password)
         self._key.setToolTip("Stored in Windows Credential Manager, never in state.json")
         self._get_key = QPushButton("Get a key")
@@ -63,10 +72,12 @@ class ChatSetupMixin:
         self._remove_key = QPushButton("Remove")
         self._remove_key.clicked.connect(lambda: self._forget_key(False))
         key_row = QHBoxLayout()
+        key_row.setSpacing(6)
         key_row.addWidget(self._key, 1)
         key_row.addWidget(self._get_key)
         key_row.addWidget(self._remove_key)
         self._search_key = QLineEdit()
+        self._search_key.setMinimumWidth(100)
         self._search_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._search_key.setToolTip("Optional Brave Search API key (free tier). A saved DeepSeek key searches through DeepSeek first; with neither, web search uses DuckDuckGo, which often blocks it.")
         get_search = QPushButton("Get a key")
@@ -74,10 +85,11 @@ class ChatSetupMixin:
         self._remove_search = QPushButton("Remove")
         self._remove_search.clicked.connect(lambda: self._forget_key(True))
         search_row = QHBoxLayout()
+        search_row.setSpacing(6)
         search_row.addWidget(self._search_key, 1)
         search_row.addWidget(get_search)
         search_row.addWidget(self._remove_search)
-        self._thinking = QComboBox()
+        self._thinking = PaperCombo()
         self._fill_thinking(self._plugin.base_url, self._plugin.thinking, self._plugin.model)
         for edit in (self._url, self._model):  # the level list follows the model and URL being typed
             edit.textEdited.connect(lambda _t="": self._fill_thinking(
@@ -89,23 +101,56 @@ class ChatSetupMixin:
         self._save_btn = QPushButton("Save and test")
         self._save_btn.clicked.connect(self._save_and_test)
         for widget in (self._provider, self._url, self._model, self._key, self._search_key, self._thinking):
-            widget.setStyleSheet(_FIELD_CSS)
+            widget.setFont(ui_font(9.5))
+            widget.setStyleSheet(f"QLineEdit, QComboBox {{ {_FIELD_CSS} }}"
+                                 "QComboBox::drop-down { width: 22px; border: none; }"
+                                 "QComboBox::down-arrow { image: none; }"
+                                 f"QLineEdit:focus, QComboBox:focus {{ border-color: {ACCENT_HEX}; }}"
+                                 f"QLineEdit:disabled {{ color: {TEXT_DIM_HEX}; }}")
         for widget in (self._get_key, get_search, self._remove_key, self._remove_search, self._save_btn):
-            widget.setStyleSheet(_BUTTON_CSS)
+            widget.setFont(ui_font(9))
+            widget.setStyleSheet(_BUTTON_CSS.replace("6px 10px", "6px 8px") +
+                                 f"QPushButton:focus {{ border-color: {ACCENT_HEX}; }}")
             widget.setCursor(Qt.CursorShape.PointingHandCursor)
-        for row_label, field in (("Provider", self._provider), ("Base URL", self._url), ("Model", self._model)):
-            form.addRow(self._form_label(row_label), field)
-        form.addRow(self._form_label("API key"), key_row)
-        form.addRow(self._form_label("Search key"), search_row)
-        form.addRow(self._form_label("Thinking"), self._thinking)
-        form.addRow("", self._save_btn)
-        form.addRow("", self._status)
+        self._save_btn.setFont(ui_font(10, bold=True))
+        self._save_btn.setStyleSheet(
+            f"QPushButton {{ background: {YOLK}; color: {ON_YOLK}; padding: 7px; border-radius: 8px;"
+            " border: 2px solid transparent; } QPushButton:hover { background: #FFDA80; }"
+            f"QPushButton:focus {{ border-color: {TEXT_HEX}; }} QPushButton:pressed {{ background: #EDB33C; }}")
+        for row_label, control, field in (("Provider", self._provider, self._provider),
+                                          ("Base URL", self._url, self._url), ("Model", self._model, self._model),
+                                          ("Thinking", self._thinking, self._thinking),
+                                          ("API key", self._key, key_row), ("Search key", self._search_key, search_row)):
+            label = self._form_label(row_label)
+            label.setBuddy(control)
+            control.setAccessibleName(row_label)
+            form.addRow(label, field)
+        for button, item in ((self._get_key, "API"), (get_search, "search"),
+                             (self._remove_key, "API"), (self._remove_search, "search")):
+            button.setAccessibleName(("Get " if button in (get_search, self._get_key) else "Remove ") + item + " key")
+        self._status.setFont(ui_font(9))
+        form.addRow(self._status)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        back = QPushButton("Back to chat")
+        back.setFont(ui_font(9))
+        back.setStyleSheet(_BUTTON_CSS + f"QPushButton:focus {{ border-color: {ACCENT_HEX}; }}"
+                           "QPushButton { padding: 9px 14px; }")
+        back.setCursor(Qt.CursorShape.PointingHandCursor)
+        back.clicked.connect(self.toggle_setup)
+        actions.addWidget(back)
+        actions.addWidget(self._save_btn, 1)
+        form.addRow(actions)
+        order = (self._provider, self._url, self._model, self._thinking, self._key, self._get_key,
+                 self._remove_key, self._search_key, get_search, self._remove_search, back, self._save_btn)
+        for first, second in zip(order, order[1:]):
+            QWidget.setTabOrder(first, second)
         return page
 
     @staticmethod
     def _form_label(text: str) -> QLabel:
         label = QLabel(text)
-        label.setFont(ui_font(8.5))
+        label.setFont(ui_font(9.5))
         label.setStyleSheet(f"color: {TEXT_DIM_HEX};")
         return label
 
@@ -120,6 +165,8 @@ class ChatSetupMixin:
         self._search_key.setPlaceholderText("Saved" if has_search else "Optional")
         self._remove_key.setEnabled(has_key)
         self._remove_search.setEnabled(has_search)
+        self._remove_key.setVisible(has_key)
+        self._remove_search.setVisible(has_search)
 
     def _forget_key(self, search: bool) -> None:
         try:
@@ -174,6 +221,7 @@ class ChatSetupMixin:
         color = TEXT_DIM_HEX if ok is None else (ACCENT_HEX if ok else DANGER_HEX)
         self._status.setStyleSheet(f"color: {color};")
         self._status.setText(text)
+        self._status.setVisible(bool(text))
         self._relayout()
 
     def _save_and_test(self) -> None:
@@ -225,7 +273,10 @@ class ChatSetupMixin:
     # ------------------------------------------------------------------ model switcher
 
     def _open_model_menu(self) -> None:
-        """Header click: the provider's real model list (GET /models, fetched once per URL) and thinking levels."""
+        """Header click: ACP session options when in ACP mode, or the provider's /models list in API mode."""
+        if getattr(self, "_acp_active", lambda: False)():
+            self._show_model_menu([], "")
+            return
         p = self._plugin
         if p.base_url in self._models or not p.has_key():
             self._show_model_menu(self._models.get(p.base_url, []), "" if p.has_key() else "no key")
@@ -252,7 +303,8 @@ class ChatSetupMixin:
         """DeepSeek only: GET /user/balance (free) in the background. The drop since the last fetch is added to
         the newest reply's details line (approximate: a Watch pre-fetch in between counts too)."""
         p = self._plugin
-        if self._balance_job is not None or not is_deepseek(p.base_url) or not p.has_key():
+        if (getattr(self, "_acp_active", lambda: False)()
+                or self._balance_job is not None or not is_deepseek(p.base_url) or not p.has_key()):
             return
         key, info = load_key(p.base_url), self._last_info
         job = self._balance_job = AiJob(self)
@@ -320,6 +372,20 @@ class ChatSetupMixin:
     def _build_model_menu(self, models: list[ModelInfo], error: str = "") -> QMenu:
         p = self._plugin
         menu = style_menu(QMenu(self))
+        if getattr(self, "_acp_active", lambda: False)():
+            return self._build_acp_model_menu(menu)
+        if not getattr(self, "_remote_only", False) and hasattr(self, "_set_backend"):
+            engine_menu = style_menu(QMenu("Engine: Paperduck API", menu))
+            menu.addMenu(engine_menu)
+            eg = QActionGroup(engine_menu)
+            eg.setExclusive(True)
+            for key, label in (("api", "Paperduck API (BYOK)"), ("acp", "Antigravity (ACP, local only)")):
+                act = engine_menu.addAction(label)
+                act.setCheckable(True)
+                act.setChecked(key == "api")
+                act.triggered.connect(lambda _c=False, k=key: self._set_backend(k))
+                eg.addAction(act)
+            menu.addSeparator()
 
         # 1. Models (primary choice, directly at top)
         model_group = QActionGroup(menu)  # one check mark, whatever the provider's list holds

@@ -8,7 +8,6 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QHBoxLayout,
     QInputDialog,
@@ -28,9 +27,10 @@ from src.ui.theme import (
     FONT_FAMILY,
     GLASS_RAISED_RGBA,
     GLASS_RGBA,
-    ON_YOLK,
+    DIALOG_CONTROLS,
+    PaperCombo,
+    PaperCheckBox,
     TAB_STYLESHEET,
-    YOLK,
     OUTLINE_RGBA,
     TEXT_DIM_HEX,
     TEXT_HEX,
@@ -49,6 +49,8 @@ class CustomizeDialog(QDialog):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle("Paperduck - Customize")
         self.setMinimumSize(540, 480)
+        self.resize(640, 578)
+        self.setFont(ui_font(9.5))
         self.setStyleSheet(
             TAB_STYLESHEET + f"QDialog {{ background: {rgba_css(GLASS_RGBA)}; color: {TEXT_HEX}; font-family: \"{FONT_FAMILY}\"; }}"
             f"QLabel {{ color: {TEXT_HEX}; background: transparent; }}"
@@ -61,12 +63,16 @@ class CustomizeDialog(QDialog):
             f"QPushButton {{ background: transparent; color: {TEXT_HEX}; border: 1px solid {rgba_css(OUTLINE_RGBA)}; "
             f"border-radius: 6px; padding: 5px 12px; }}"
             f"QPushButton:hover {{ border-color: {ACCENT_HEX}; color: {ACCENT_HEX}; }}"
+            + DIALOG_CONTROLS
         )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 12, 20, 18)
         root.setSpacing(10)
 
+        title = QLabel("Customize Paperduck")
+        title.setObjectName("dialogTitle")
+        root.addWidget(title)
         self._tabs = QTabWidget(self)
         self._tabs.addTab(self._build_wheel_tab(), "Wheel")
         self._tabs.addTab(self._build_menu_tab(), "Menu")
@@ -76,9 +82,7 @@ class CustomizeDialog(QDialog):
         footer = QHBoxLayout()
         footer.addStretch(1)
         close_btn = QPushButton("Close", self)
-        close_btn.setStyleSheet(
-            f"QPushButton {{ background: {YOLK}; color: {ON_YOLK}; padding: 7px 19px; border: none; font-weight: 600; }}"
-        )
+        close_btn.setObjectName("done")
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
         root.addLayout(footer)
@@ -107,7 +111,13 @@ class CustomizeDialog(QDialog):
         self._wheel_list_lay.setContentsMargins(8, 6, 8, 6)
         self._wheel_list_lay.setSpacing(4)
         scroll.setWidget(self._wheel_box)
-        lay.addWidget(scroll, 1)
+        from src.ui.tool_wheel import ToolWheelPreview
+
+        self._preview = ToolWheelPreview(page)
+        columns = QHBoxLayout()
+        columns.addWidget(scroll, 1)
+        columns.addWidget(self._preview, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(columns, 1)
 
         btns = QHBoxLayout()
         for label, key in (("Add Website...", "add_web"), ("Add App/File...", "add_app")):
@@ -131,11 +141,12 @@ class CustomizeDialog(QDialog):
         base = self._win.all_tool_wheel_options()
         catalog = self._win.wheel.catalog(base)
         visible_n = sum(1 for _o, on in catalog if on)
-        self._wheel_count.setText(f"Visible slices: {visible_n} / {MAX_SLICES}")
+        self._wheel_count.setText(f"Wheel tools    {visible_n} of {MAX_SLICES} selected")
+        self._preview.set_options([o for o, on in catalog if on][:MAX_SLICES])
         self._remove_custom_btn.setEnabled(bool(self._win.wheel.custom))
 
         for opt, on in catalog:
-            cb = QCheckBox(f"{opt.label}  ({opt.subtitle})".replace("&", "&&"), self._wheel_box)
+            cb = PaperCheckBox(f"{opt.label}  ({opt.subtitle})".replace("&", "&&"), self._wheel_box)
             cb.setChecked(on)
             cb.toggled.connect(lambda _chk, cid=opt.callback_id, box=cb: self._toggle_wheel(cid, box))
             self._wheel_list_lay.addWidget(cb)
@@ -154,7 +165,8 @@ class CustomizeDialog(QDialog):
     def _refresh_wheel_count(self) -> None:
         catalog = self._win.wheel.catalog(self._win.all_tool_wheel_options())
         visible_n = sum(1 for _o, on in catalog if on)
-        self._wheel_count.setText(f"Visible slices: {visible_n} / {MAX_SLICES}")
+        self._wheel_count.setText(f"Wheel tools    {visible_n} of {MAX_SLICES} selected")
+        self._preview.set_options([o for o, on in catalog if on][:MAX_SLICES])
 
     def _wheel_action(self, key: str) -> None:
         self._win.trigger_tool_action(f"wheel:{key}")
@@ -197,7 +209,7 @@ class CustomizeDialog(QDialog):
         pin_lay = QVBoxLayout(pin_box)
         pin_lay.setContentsMargins(8, 6, 8, 6)
         for label, cid in PINNABLE_ACTIONS:
-            cb = QCheckBox(label.replace("&", "&&"), pin_box)
+            cb = PaperCheckBox(label.replace("&", "&&").replace(" -> ", " \u00b7 "), pin_box)
             cb.setChecked(self._win.menu_layout.is_pinned(cid))
             cb.toggled.connect(lambda chk, c=cid: self._win.menu_layout.set_pinned(c, chk))
             pin_lay.addWidget(cb)
@@ -206,7 +218,7 @@ class CustomizeDialog(QDialog):
         left.addWidget(pin_scroll, 1)
 
         right = QVBoxLayout()
-        sec_lbl = QLabel("Show in Main Menu (unchecked -> More Tools)", page)
+        sec_lbl = QLabel("Main menu (unchecked items move to More Tools)", page)
         sec_lbl.setFont(ui_font(9.5, bold=True))
         right.addWidget(sec_lbl)
         sec_scroll = QScrollArea(page)
@@ -220,7 +232,7 @@ class CustomizeDialog(QDialog):
         sec_lay = QVBoxLayout(sec_box)
         sec_lay.setContentsMargins(8, 6, 8, 6)
         for sec in HIDEABLE_SECTIONS:
-            cb = QCheckBox(sec.replace("&", "&&"), sec_box)
+            cb = PaperCheckBox(sec.replace("&", "&&"), sec_box)
             cb.setChecked(not self._win.menu_layout.is_hidden(sec))
             cb.toggled.connect(lambda chk, s=sec: self._win.menu_layout.set_hidden(s, not chk))
             sec_lay.addWidget(cb)
@@ -239,7 +251,7 @@ class CustomizeDialog(QDialog):
         lay = QVBoxLayout(page)
         lay.setSpacing(10)
 
-        hk_lbl = QLabel("Global Hotkeys", page)
+        hk_lbl = QLabel("Global shortcuts", page)
         hk_lbl.setFont(ui_font(9.5, bold=True))
         lay.addWidget(hk_lbl)
 
@@ -275,8 +287,8 @@ class CustomizeDialog(QDialog):
         m_btns.addWidget(new_m)
         m_btns.addWidget(edit_m)
         m_btns.addWidget(del_m)
-        m_btns.addWidget(QLabel("Double-Click:", page))
-        self._dbl_combo = QComboBox(page)
+        m_btns.addWidget(QLabel("Double-click", page))
+        self._dbl_combo = PaperCombo(page)
         self._dbl_combo.currentIndexChanged.connect(self._on_dbl_changed)
         m_btns.addWidget(self._dbl_combo, 1)
         lay.addLayout(m_btns)

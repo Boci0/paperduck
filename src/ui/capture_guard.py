@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from src.tools import computer
 
 _DEFAULT_EXCLUDE = computer.exclude_from_capture
+_EXCLUDED = "_paperduckCaptureExcluded"
 
 
 class CaptureGuard(QObject):
@@ -77,19 +78,24 @@ class CaptureGuard(QObject):
             return False
         fn = self._apply_fn if self._apply_fn is not None else computer.exclude_from_capture
         try:
-            return bool(fn(hwnd, flag))
+            if not fn(hwnd, flag):
+                return False
+            widget.setProperty(_EXCLUDED, flag)
+            return True
         except (OSError, RuntimeError):
             return False
 
     def sync_all(self) -> bool:
-        """Apply the current active state to every created top-level Paperduck window."""
+        """Update visible windows. Touching a hidden popup can leave its native border on the desktop."""
         app = self._app if self._app is not None else QApplication.instance()
         if not isinstance(app, QApplication):
             return not self._active
         attempted = 0
         succeeded = 0
         for widget in app.topLevelWidgets():
-            if not widget.isWindow() or not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            if not widget.isWindow() or not widget.isVisible() or not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+                continue
+            if not self._active and not widget.property(_EXCLUDED):
                 continue
             attempted += 1
             if self.apply_to(widget, self._active):
@@ -106,9 +112,16 @@ class CaptureGuard(QObject):
         return self.sync_all()
 
     def eventFilter(self, obj: QObject | None, event: QEvent | None) -> bool:
-        if not self._active or event is None or not isinstance(obj, QWidget):
+        if event is None:
             return False
         etype = event.type()
+        if not self._active:
+            # Qt reuses hidden combo popups. Clear their old affinity only when shown again.
+            if etype == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow() and obj.property(_EXCLUDED):
+                self.apply_to(obj, False)
+            return False
+        if not isinstance(obj, QWidget):
+            return False
         if etype in (QEvent.Type.Show, QEvent.Type.WinIdChange):
             if obj.isWindow():
                 self.apply_to(obj, True)

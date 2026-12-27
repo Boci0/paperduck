@@ -34,16 +34,14 @@ class ToolsMixin:
         if self._state_machine.state == PetState.SLEEPING:
             self._show_toast("DND...", QColor("#8A9AF2"))
             return
-        plugin = self._state_machine.cycle_tool()
+        self._state_machine.cycle_tool()
         self._anim.play_oneshot("spin")
         self._schedule_next_anim_tick()
-        badge = plugin.tool_id.upper()[:6] if plugin is not None else "TOOL"
-        self._show_toast(badge, QColor("#73EFF7"))
+        # The card already identifies the tool. Keep the jump clear of a duplicate label.
         self._pin_hud(36)
 
     def trigger_select_tool(self, tool_id: str) -> None:
         if self._state_machine.select_tool(tool_id):
-            self._show_toast(tool_id.upper()[:6], QColor("#73EFF7"))
             self._pin_hud(36)
 
     @staticmethod

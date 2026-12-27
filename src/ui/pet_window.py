@@ -131,6 +131,11 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._drag_offset: QPoint | None = None
         self._did_drag: bool = False
         self._hovered: bool = False
+        self._notice_after = 0.0
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.setInterval(200)
+        self._notice_timer.timeout.connect(self._notice_hover)
         self._hud_pinned_until_ticks: int = 0
 
         # Floating micro-toast feedback
@@ -209,7 +214,9 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
 
         # Frame timer uses exact frame durations when idle and steps smoothly during toasts/walks
         self._anim_timer = QTimer(self)
-        self._anim_clock = QElapsedTimer()  # real time since the last tick: 45ms shine frames ran on a 60ms floor
+        self._anim_timer.setSingleShot(True)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._anim_clock = QElapsedTimer()
         self._anim_timer.timeout.connect(self._on_animation_tick)
         self._schedule_next_anim_tick()
 
@@ -217,7 +224,8 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._ambient_timer = QTimer(self)
         self._ambient_timer.setInterval(4200)
         self._ambient_timer.timeout.connect(self._on_ambient_tick)
-        self._ambient_timer.start()
+        if not self._hidden_to_tray:
+            self._ambient_timer.start()
 
         # Other topmost windows can push the pet down the z-order; Qt sets the flag only once
         self._topmost_timer = QTimer(self)
@@ -225,7 +233,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._topmost_timer.timeout.connect(self._reassert_topmost)
         self._topmost_timer.start()
 
-        # HUD auto-hide countdown timer (250ms resolution only while HUD/toast active)
+        # HUD countdown and toast feedback
         self._overlay_timer = QTimer(self)
         self._overlay_timer.setInterval(90)
         self._overlay_timer.timeout.connect(self._on_overlay_tick)
@@ -336,7 +344,9 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             return
         self._auto_hide_in_meetings = enabled
         self._meeting_detected = meeting_window_active() if (enabled and not self._hide_from_capture) else False
-        self._sync_capture_exclusion()
+        # Changing the preference outside a meeting must not touch native windows or stop normal voice.
+        if (self._hide_from_capture or self._meeting_detected) != self.capture_excluded:
+            self._sync_capture_exclusion()
         if toast:
             self._show_toast(
                 "MEET AUTO ON" if enabled else "MEET AUTO OFF",
@@ -355,7 +365,10 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
                 self._tool_wheel.dismiss()
             self._perch = self._fall_to = None
             self._walk_steps_remaining = 0
+            self._hud_pinned_until_ticks = self._toast_steps = 0
+            self._hovered = False
             self._anim_timer.stop()
+            self._notice_timer.stop()
             self._ambient_timer.stop()
             self._overlay_timer.stop()
             self._perch_timer.stop()
@@ -427,7 +440,11 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
 
     def set_auto_wander(self, enabled: bool) -> None:
         self._auto_wander = bool(enabled)
-        if not self._auto_wander and self._walk_steps_remaining > 0:
+        if not self._auto_wander:
+            self._stop_walk()
+
+    def _stop_walk(self) -> None:
+        if self._walk_steps_remaining > 0:
             self._walk_steps_remaining = 0
             self._sync_animation_to_pet_state(self._state_machine.state)
             self._schedule_next_anim_tick()
@@ -525,7 +542,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             PetState.PLAYING: "focus",
             PetState.HUNGRY: "hungry",
         }
-        if self._did_drag and self._press_global_pos is not None:
+        if self._fall_to is not None or (self._did_drag and self._press_global_pos is not None):
             return "dangle"  # held in the air, whatever the state
         clip = mapping.get(state, "idle")
         if self._ai_thinking and clip == "idle":
@@ -533,6 +550,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         return "sleep" if clip == "idle" and self._away else clip
 
     def _sync_animation_to_pet_state(self, state: PetState) -> None:
+        self._walk_steps_remaining = 0
         self._anim.set_state(self._base_clip(state))
 
     def _handle_state_change(
@@ -566,24 +584,28 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self.update()
 
     def _schedule_next_anim_tick(self) -> None:
-        duration = max(60, self._anim.current_frame_duration_ms())
-        self._anim_timer.start(duration)
+        if self._hidden_to_tray or self._is_shutting_down:
+            return
+        self._anim_timer.start(max(1, self._anim.remaining_frame_ms()))
         self._anim_clock.start()
 
     def _on_animation_tick(self) -> None:
         # measured, capped so a stall (sleep, a busy Qt thread) skips at most a second of frames
         elapsed = min(1000, self._anim_clock.elapsed()) if self._anim_clock.isValid() else self._anim_timer.interval()
         changed = self._anim.advance(elapsed)
+        if changed and self._walk_steps_remaining and self._anim.active_clip_name == "walk":
+            self._advance_walk()
         self._schedule_next_anim_tick()
         if changed:
-            self.update()
+            self.update(self._sprite_rect)
 
     def _on_ambient_tick(self) -> None:
         if self._press_global_pos is not None:
             return
         if self._open_wheels() or self._walk_steps_remaining > 0 or self._fall_to is not None:
-            return  # a hop or blink must not move the pet out from under an open wheel, or interrupt a walk
-        if self._state_machine.state != PetState.IDLE or self._away:
+            return  # keep the pet still under an open wheel and let a walk finish
+        if (self._state_machine.state != PetState.IDLE or self._away or self._ai_thinking
+                or self._anim.active_clip_name != self._anim.base_state):
             return
 
         roll = random.random()
@@ -592,7 +614,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._schedule_next_anim_tick()
             self.update()
         elif roll < 0.18:
-            self._anim.play_oneshot("shine")  # a glint runs along the wire
+            self._anim.play_oneshot("shine")  # preen
             self._schedule_next_anim_tick()
             self.update()
         elif roll < 0.48:
@@ -601,16 +623,26 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._schedule_next_anim_tick()
             self.update()
         elif roll < 0.72 and self._auto_wander and not self._hovered and not self.capture_excluded:
-            # Gentle short hop left or right
+            # One translation per waddle frame, without a second timer.
             direction = random.choice((-1, 1))
-            self._walk_dx = direction * 4
-            self._walk_steps_remaining = random.randint(6, 10)
+            self._walk_dx = direction * 2
+            self._walk_steps_remaining = 2 * random.randint(6, 10)
             self._anim.facing_left = direction < 0
             self._anim.set_state("walk")
             self._schedule_next_anim_tick()
-            if not self._overlay_timer.isActive():
-                self._overlay_timer.start()
             self.update()
+
+    def _advance_walk(self) -> None:
+        self._walk_steps_remaining -= 1
+        before = self.pos()
+        if self._perch is not None:
+            if not self._follow_perch(self._walk_dx):
+                return  # perch loss started a fall
+        else:
+            self.move_clamped(before.x() + self._walk_dx, before.y())
+        if self.pos() == before or not self._walk_steps_remaining:
+            self._walk_steps_remaining = 0
+            self._sync_animation_to_pet_state(self._state_machine.state)
 
     def _on_overlay_tick(self) -> None:
         needs_repaint = False
@@ -624,25 +656,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._toast_steps -= 1
             needs_repaint = True
 
-        if self._walk_steps_remaining > 0:
-            self._walk_steps_remaining -= 1
-            before = self.pos()
-            if self._perch is not None:
-                moved_on = self._follow_perch(self._walk_dx)  # a hop along the edge; False: a fall replaced it
-            else:
-                moved_on = True
-                self.move_clamped(before.x() + self._walk_dx, before.y())
-            if moved_on and (self.pos() == before or self._walk_steps_remaining == 0):
-                self._walk_steps_remaining = 0
-                self._sync_animation_to_pet_state(self._state_machine.state)  # a walk may run in any state
-                self._schedule_next_anim_tick()
-            needs_repaint = True
-
-        if (
-            self._hud_pinned_until_ticks <= 0
-            and self._toast_steps <= 0
-            and self._walk_steps_remaining <= 0
-        ):
+        if self._hud_pinned_until_ticks <= 0 and self._toast_steps <= 0:
             self._overlay_timer.stop()
 
         if needs_repaint:
@@ -740,7 +754,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
                 self._check_perch_cover()  # a full window scan (~0.7ms), so not every frame
             if self._perch is not None and self._walk_steps_remaining <= 0:
                 old_pos = (self.x(), self.y())
-                self._follow_perch()  # a hop steps along the edge on the overlay tick instead
+                self._follow_perch()  # a walk follows the edge on the animation tick
                 if self._perch is not None:
                     moved = (self.x(), self.y()) != old_pos
                     target_iv = 16 if moved else (150 if getattr(self, "_perch_taskbar", False) else 80)
@@ -804,12 +818,16 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self.update()
 
     def _pin_hud(self, steps: int = 35) -> None:
+        if self._hidden_to_tray:
+            return
         self._hud_pinned_until_ticks = max(self._hud_pinned_until_ticks, steps)
         if not self._overlay_timer.isActive():
             self._overlay_timer.start()
         self.update()
 
     def _show_toast(self, text: str, color: QColor) -> None:
+        if self._hidden_to_tray:
+            return
         self._toast_text = text
         self._toast_color = color
         self._toast_steps = self._toast_max_steps
@@ -850,14 +868,26 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
     def _is_interactive_hit(self, local_pos: QPoint) -> bool:
         return self.hit_test_point(local_pos)
 
+    def _notice_hover(self) -> None:
+        if (self._hovered and self._anim.active_clip_name == "idle" and not self.capture_excluded
+                and not self._away and not self._ai_thinking and self._press_global_pos is None
+                and not self._open_wheels() and not self._hidden_to_tray):
+            self._notice_after = time.monotonic() + 8
+            self._anim.play_oneshot("notice")
+            self._schedule_next_anim_tick()
+            self.update(self._sprite_rect)
+
     def enterEvent(self, event: QEnterEvent | None) -> None:
         self._hovered = True
+        if time.monotonic() >= self._notice_after:
+            self._notice_timer.start()
         self.update()
         if event is not None:
             super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = False
+        self._notice_timer.stop()
         self.update()
         if event is not None:
             super().leaveEvent(event)
@@ -891,7 +921,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._did_drag = False
             self._perch = self._fall_to = None  # picked up
             self._wheel_holding = False  # a hold whose release never arrived (wheel watchdog closed it)
-            self._walk_steps_remaining = 0
+            self._stop_walk()
             self._hold_timer.start()
             # Resume audio during the hold delay, not as the tool wheel appears. Waits PREWARM_DELAY_MS and skips
             # drags (they stop the hold timer): the blocking ~175ms resume froze the start of every drag.
@@ -962,6 +992,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
                 self._anim.play_oneshot("land")
                 self._schedule_next_anim_tick()
                 self._try_perch()
+                self.update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1021,7 +1052,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
         self._pending_web_source = None if paths else self._web_drop_source(mime)
         if paths or self._pending_web_source is not None:
             self._hovered = True
-            self._walk_steps_remaining = 0
+            self._stop_walk()
             event.acceptProposedAction()
             return
         event.ignore()
@@ -1036,6 +1067,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
 
     def dragLeaveEvent(self, event: QDragLeaveEvent | None) -> None:
         self._hovered = False
+        self._notice_timer.stop()
         self.update()
         if event is not None:
             super().dragLeaveEvent(event)
@@ -1110,6 +1142,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
     def has_active_timers(self) -> bool:
         return (
             self._anim_timer.isActive()
+            or self._notice_timer.isActive()
             or self._ambient_timer.isActive()
             or self._overlay_timer.isActive()
             or self._perch_timer.isActive()
@@ -1121,6 +1154,7 @@ class PetWindow(ToolsMixin, AiMixin, PaintMixin, QWidget):
             self._gallery.close()
         self._is_shutting_down = True
         self._anim_timer.stop()
+        self._notice_timer.stop()
         self._ambient_timer.stop()
         self._topmost_timer.stop()
         self._overlay_timer.stop()

@@ -32,6 +32,7 @@ def _dummy_handlers(state_box: dict[str, Any], actions: list[tuple[str, Any]], s
     return BridgeHandlers(
         get_state=lambda: dict(state_box),
         send_message=lambda text: actions.append(("send", text)) or (True, "sent"),
+        send_targeted=lambda text, files, target: actions.append((target, (text, len(files)))) or (True, "sent"),
         stop_chat=lambda: actions.append(("stop", None)) or True,
         new_chat=lambda: actions.append(("new", None)) or (True, "ok"),
         resolve_approval=lambda aid, choice: actions.append(("approve", (aid, choice))) or True,
@@ -102,6 +103,10 @@ def test_http_bridge_auth_csrf_headers_and_actions() -> None:
         post_h = {**auth_h, "Content-Type": "application/json"}
         s_code, _, _ = _req(base + "/api/send", method="POST", body=json.dumps({"text": "run checks"}).encode(), headers=post_h)
         assert s_code == 200 and ("send", "run checks") in actions
+        for path in ("send", "upload"):
+            payload = json.dumps({"target": "laptop", "text": path}).encode()
+            assert _req(base + "/api/" + path, method="POST", body=payload, headers=post_h)[0] == 200
+            assert actions[-1] == ("laptop", (path, 0))
 
         a_code, _, _ = _req(base + "/api/approve", method="POST", body=json.dumps({"id": "a1", "choice": "once"}).encode(), headers=post_h)
         assert a_code == 200 and ("approve", ("a1", "once")) in actions
@@ -896,6 +901,20 @@ def test_post_pair_persistent_cookie_settings_sessions_procs_and_screen_opts() -
         assert proc_code == 200 and ("stop_proc", "bg1") in calls
     finally:
         bridge.stop()
+
+
+def test_remote_send_rechecks_destination_on_gui_thread():
+    from src.ui.pet_remote import RemoteController
+
+    def dispatch(run):
+        result = []
+        controller._active_target = "laptop"
+        run(result.append)
+        return result[0]
+
+    controller = SimpleNamespace(_active_target="phone", _on_gui=dispatch)
+    ok, message = RemoteController._send_attachments(controller, "phone only", [], "phone")
+    assert not ok and "Chat changed" in message
 
 
 def test_mobile_html_new_controls_and_js_invariants() -> None:

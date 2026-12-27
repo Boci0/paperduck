@@ -344,8 +344,10 @@ def test_cdp_loopback_bridge_and_security(qapp: QApplication, monkeypatch: pytes
                             val = {"title": "Docs", "url": "https://example.com", "text": "Hello CDP", "elements": [{"tag": "button", "sel": "#go", "label": "Go"}]}
                         elif "scrollIntoView" in expr:
                             val = {"x": 50, "y": 60, "tag": "button", "label": "Go"}
+                        elif "actual.startsWith(expected" in expr:
+                            val = True
                         elif "type === 'password'" in expr:
-                            val = {"err": "password"} if "#pw" in expr else {"ok": True, "tag": "input"}
+                            val = {"err": "password"} if "#pw" in expr else {"ok": True, "tag": "input", "start": 0, "suffix": 0}
                         else:
                             val = {"title": "Next", "url": "https://example.org"} if "location.href" in expr else 42
                         reply = {"id": mid, "result": {"result": {"value": val}}}

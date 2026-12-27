@@ -154,9 +154,17 @@ messages using Windows controls or text recognition. It reports each item's posi
 and outcome. The duplicate check lasts for the current answer. Before starting another
 request, check any uncertain submissions in the app.
 
+### Working with what's open
+
+For a request like “Explain this error”, Paperduck prioritizes the foreground app. Name a
+different window or tab, such as “Summarize the Atlas tab”, to direct it elsewhere.
+Chat and Quick Command use a local title match to suggest which tool the model should
+try first. A tied match calls for clarification. Attachments and explicit instructions
+take precedence. Existing approvals still apply to actions.
+
 ### Voice actions
 
-Open the microphone in chat. **Auto speech** prefers the active provider when supported and
+Open the microphone in chat. Under **More**, **Auto speech** prefers the active provider when supported and
 configured, then checks Gemini, Groq, OpenAI and DeepSeek. To keep audio on one service,
 select it explicitly before listening. [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/)
 and Whisper transcribe completed phrases. Gemini Live can show partial captions.
@@ -181,23 +189,42 @@ draft alone. **Stop** interrupts it. Plan mode keeps actions off.
 
 Enable **Settings > Interview Mode**, then open AI Chat. Use meeting audio only with permission.
 
-1. Choose **Meeting only** for speaker audio, **Mic only** for your voice, or **Other + You**
-   for both. Use **Devices** to select a specific output or microphone.
-2. Click **Test audio** and speak or play a sample. The ten-second check stays on your PC.
+1. Choose **Meeting only** for speaker audio, **Mic only** for your voice, or **Meeting + mic**
+   for both. Use **More > Devices** to select a specific output or microphone.
+2. Click **More > Test audio** and speak or play a sample. The ten-second check stays on your PC.
    It reports the highest level for each source. If a source is quiet, check its volume.
    If it's unavailable, reconnect it or choose another device.
 3. Click **Listen** to send audio to your transcription provider. **Auto reply** answers questions
-   from the meeting. For manual control, turn it off and click **Ask** when ready.
+   from the meeting. Click **Answer now** with Auto on or off to finish the current phrase
+   without waiting for silence. Paperduck waits for that transcript and keeps listening.
+   If a voice reply is already underway, the button lets it finish despite new questions.
+   Turn Auto off for manual replies only. Answer now keeps the most recent question and
+   its constraints in focus during a digression. Clear the transcript to reset it.
 4. **Pause** stops capture and keeps the transcript. **Transcript** expands the conversation.
-   **Clear** removes local transcript entries and queued questions. Listening continues if active.
+   **More > Clear transcript** removes local transcript entries and queued questions. Listening continues if active.
 
-Open **Stats** to check devices, transcription mode and response times. If Gemini Live drops,
+Open **More > Stats** to check devices, transcription mode and response times. If Gemini Live drops,
 Paperduck can transcribe short clips while it retries. If a microphone reconnects during a
 meeting, pause and resume to use it again.
 
-**Window** asks for permission to share the visible app for questions about the screen.
-Overlapping windows may appear in the image. Pause to stop sharing. This is independent of
-the action dropdown. Automatic replies to questions never operate the PC.
+While listening, choose what voice answers may use. Sharing starts off.
+
+- **This window** asks permission to share a specific foreground window for visual questions.
+- **Open apps** allows a relevant foreground screenshot or text from one matching open
+  app or attached browser tab. Other speakers' questions can trigger this too. In a browser
+  without a debugging connection, Paperduck can match visible tab labels and may ask you
+  to bring the page forward.
+
+The selected evidence goes to your AI provider. Overlapping windows may appear in a
+screenshot, and answers can quote shared content in saved chat history. Uncheck the
+selected option or pause listening to end sharing. Voice answers never operate the PC.
+Use the separate action controls to run a reviewed request.
+
+For coding questions, **Cursor edit** below the answer opens a review of the proposed
+edit. Check it, bring the intended editor forward, choose **Use cursor**, and confirm the
+window. Additional action approvals may appear. This path uses only mouse and keyboard
+input in that window. Ordinary typed messages such as "go" can use direct file tools
+even during Interview Mode.
 
 Paperduck displays silent key points. **Shorter**, **Explain** and **Example** request another
 version without a new screenshot. Leave the helper model unset to use the selected chat model

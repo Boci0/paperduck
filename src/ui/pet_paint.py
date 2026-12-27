@@ -27,63 +27,62 @@ def paint_hud(painter: QPainter, r: QRect, hud: HudData, title: str, sleeping: b
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
     paint_panel(painter, r)
 
-    # Keep the folded corner clear even for a long status.
-    header = QRect(r.left() + 10, r.top() + 5, r.width() - 24, 15)
-    status_text = "DND" if sleeping else hud.badge_right
-    # Short codes (OK, DND, ERR) stay upper case; words read like the menu's "Online"
-    status = f"● {status_text if len(status_text) <= 3 else status_text.title()}"
-    painter.setFont(ui_font(7.5, bold=True))
-    painter.setPen(QColor(SLEEP_HEX) if sleeping else pet_accent(hud.badge_right_color))
-    painter.drawText(header, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, status)
-    status_w = painter.fontMetrics().horizontalAdvance(status) + 6
-
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+    right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+    elide = Qt.TextElideMode.ElideRight
+    header = r.adjusted(9, 4, -14, 0)
+    header.setHeight(16)
+    status = "DND" if sleeping else hud.badge_right.strip()
+    accent = QColor(SLEEP_HEX) if sleeping else pet_accent(hud.badge_right_color)
+    if status:
+        painter.setFont(ui_font(7.5, bold=True))
+        metrics = painter.fontMetrics()
+        status = metrics.elidedText(status if len(status) <= 3 else status.title(), elide, header.width() // 2 - 14)
+        width = metrics.horizontalAdvance(status) + 16
+        chip = QRectF(header.right() - width + 1, header.top(), width, 16)
+        tint = QColor(accent)
+        tint.setAlpha(32)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(tint)
+        painter.drawRoundedRect(chip, 8, 8)
+        painter.setBrush(accent)
+        painter.drawEllipse(QPointF(chip.left() + 6, chip.center().y()), 2, 2)
+        painter.setPen(accent)
+        painter.drawText(chip.adjusted(11, 0, -5, 0), right, status)
+        header.setRight(header.right() - width - 5)
     painter.setFont(ui_font(9, bold=True))
     painter.setPen(QColor(TEXT_HEX))
-    title_w = header.width() - status_w
-    painter.drawText(
-        QRect(header.left(), header.top(), title_w, header.height()),
-        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-        painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, title_w),
-    )
+    painter.drawText(header, left, painter.fontMetrics().elidedText(title, elide, header.width()))
 
-    painter.setPen(QPen(qcolor(HAIRLINE_RGBA), 1))
-    painter.drawLine(r.left() + 10, r.top() + 21, r.right() - 10, r.top() + 21)
-
-    for idx, bar in enumerate(hud.bars[:3]):
-        row = QRect(r.left() + 10, r.top() + 23 + idx * 11, r.width() - 20, 12)
-        painter.setFont(ui_font(7))
+    rows = hud.bars[:3]
+    painter.setFont(ui_font(7.5))
+    metrics = painter.fontMetrics()
+    value_width = min(49, max((metrics.horizontalAdvance(b.formatted_value.strip()) for b in rows), default=0))
+    label_width = min(46, max((metrics.horizontalAdvance(b.label) for b in rows), default=0))
+    space = r.height() - 26 - (14 if hud.detail else 0)
+    for idx, bar in enumerate(rows):
+        mid = r.top() + 23 + round(space * (idx + .5) / len(rows))
+        row = QRect(r.left() + 10, mid - 7, r.width() - 20, 14)
         painter.setPen(QColor(TEXT_DIM_HEX))
-        painter.drawText(
-            QRect(row.left(), row.top(), 39, row.height()),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            painter.fontMetrics().elidedText(bar.label, Qt.TextElideMode.ElideRight, 39),
-        )
-        # Rounded track with a filled run; any nonzero value shows at least a dot of fill
-        track = QRectF(row.left() + 41, row.center().y() - 2, row.width() - 73, 4)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.drawText(row, left, metrics.elidedText(bar.label, elide, label_width))
+        track = QRectF(row.left() + label_width + 6, mid - 2, row.width() - label_width - value_width - 12, 4)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(qcolor(HAIRLINE_RGBA))
         painter.drawRoundedRect(track, 2, 2)
         if bar.clamped_value > 0:
             painter.setBrush(pet_accent(bar.color_hex))
-            painter.drawRoundedRect(QRectF(track.left(), track.top(), max(4.0, track.width() * bar.clamped_value / 100.0), 4), 2, 2)
+            track.setWidth(max(4.0, track.width() * bar.clamped_value / 100.0))
+            painter.drawRoundedRect(track, 2, 2)
         painter.setPen(QColor(TEXT_HEX))
-        painter.drawText(
-            QRect(row.right() - 28, row.top(), 28, row.height()),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            bar.formatted_value.strip(),
-        )
+        painter.drawText(row, right, metrics.elidedText(bar.formatted_value.strip(), elide, value_width))
 
     if hud.detail:
-        detail_rect = QRect(r.left() + 10, r.top() + 57, r.width() - 20, 12)
-        painter.setFont(ui_font(7))
+        detail = QRect(r.left() + 10, r.bottom() - 15, r.width() - 20, 14)
         painter.setPen(QColor(TEXT_DIM_HEX))
-        painter.drawText(
-            detail_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            painter.fontMetrics().elidedText(hud.detail, Qt.TextElideMode.ElideRight, detail_rect.width()),
-        )
+        painter.drawText(detail, left, metrics.elidedText(hud.detail, elide, detail.width()))
     painter.restore()
+
 
 class PaintMixin:
     """Methods of PetWindow; state and Qt signals live on PetWindow itself."""
@@ -96,10 +95,17 @@ class PaintMixin:
         """The current pose rendered at the sprite's device pixel size (sharp at any pet size and DPI)."""
         dpr = self.devicePixelRatioF() or 1.0
         px = max(16, round(self._sprite_rect.width() * dpr))
+        # A small duck at 200% and a large duck at 100% can have identical raster sizes
+        # but different logical bounds. Retire the old scale before looking up a frame.
+        scale = (self._sprite_rect.width(), px)
+        if getattr(self, "_sprite_scale_key", scale) != scale:
+            self._image_cache.clear()
+        self._sprite_scale_key = scale
         key = (self._anim.active_clip_name, self._anim.frame_index, self._anim.facing_left, px)
         cached = self._image_cache.get(key)
         if cached is None:
-            if len(self._image_cache) >= 96:  # about 10 MB at 4x on a 125% display
+            limit = min(96, max(1, (12 * 1024 * 1024) // (4 * px * px)))
+            if len(self._image_cache) >= limit:
                 if isinstance(self._image_cache, OrderedDict):
                     self._image_cache.popitem(last=False)
                 else:
@@ -117,7 +123,8 @@ class PaintMixin:
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
 
         # Rendered at device pixels already, so this is a 1:1 blit
-        painter.drawImage(self._sprite_rect.topLeft(), self._current_qimage())
+        if _event.rect().intersects(self._sprite_rect):
+            painter.drawImage(self._sprite_rect.topLeft(), self._current_qimage())
         errands = self._errands()
         if errands is not None and errands.errands:
             self._paint_errand_tag(painter, len(errands.errands))
@@ -125,8 +132,9 @@ class PaintMixin:
             self._paint_watch_badge(painter)
 
         if self._hint is not None:
-            self._paint_hint(painter)
-        elif self._is_hud_visible():
+            if _event.rect().intersects(self._hint_rect):
+                self._paint_hint(painter)
+        elif self._is_hud_visible() and _event.rect().intersects(self._hud_rect):
             self._paint_hud(painter)
 
         if self._toast_steps > 0 and self._toast_text:
@@ -142,7 +150,18 @@ class PaintMixin:
         plugin = self._state_machine.active_plugin
         title = plugin.display_name if plugin is not None else hud.badge_left
 
-        paint_hud(painter, r, hud, title, sleeping)
+        # The whole translucent window can need repainting for a single wing beat.
+        # Keep just the last readout, keyed by its immutable data and actual raster scale.
+        dpr = self.devicePixelRatioF() or 1.0
+        key = (hud, title, sleeping, dpr, r.width(), r.height())
+        if getattr(self, "_hud_key", None) != key:
+            image = QImage(round(r.width() * dpr), round(r.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(dpr)
+            image.fill(0)
+            with QPainter(image) as layer:
+                paint_hud(layer, QRect(0, 0, r.width(), r.height()), hud, title, sleeping)
+            self._hud_image, self._hud_key = image, key
+        painter.drawImage(r.topLeft(), self._hud_image)
 
     def _paint_hint(self, painter: QPainter) -> None:
         """Hint card in the HUD style: the suggestion plus a dim how-to line."""
@@ -153,12 +172,14 @@ class PaintMixin:
         center = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
         painter.setFont(ui_font(8.5, bold=True))
         painter.setPen(QColor(TEXT_HEX))
-        painter.drawText(QRect(r.left() + 8, r.top() + 5, r.width() - 16, 16), center, self._hint.text)
+        headline = painter.fontMetrics().elidedText(self._hint.text, Qt.TextElideMode.ElideRight, r.width() - 18)
+        painter.drawText(QRect(r.left() + 8, r.top() + 5, r.width() - 16, 16), center, headline)
         painter.setFont(ui_font(6.5))
         painter.setPen(QColor(TEXT_DIM_HEX))
+        detail = (self._hint.data if self._hint.rule == "tip" or self._hint.rule.startswith("errand")
+                  else "Click to run   Right-click to mute")
         painter.drawText(QRect(r.left() + 8, r.top() + 22, r.width() - 16, 12), center,
-                         self._hint.data if self._hint.rule == "tip" or self._hint.rule.startswith("errand")
-                         else "Click: do it   Right-click: mute")
+                         painter.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideRight, r.width() - 16))
         painter.restore()
 
     def _paint_errand_tag(self, painter: QPainter, count: int) -> None:
@@ -196,20 +217,20 @@ class PaintMixin:
 
     def _paint_toast(self, painter: QPainter) -> None:
         progress = 1.0 - (self._toast_steps / max(1, self._toast_max_steps))
-        rise_px = int(progress * 8)
-        alpha = max(80, min(255, int(255 * (self._toast_steps / max(1, self._toast_max_steps)) * 1.35)))
-
-        pill_w = max(68, min(self.width() - 12, len(self._toast_text) * 7 + 16))
-        pill_h = 18
+        rise_px = round(7 * (1 - (1 - progress) ** 3))
+        fade = min(1.0, self._toast_steps / 4)
+        painter.save()
+        painter.setFont(ui_font(7.5, bold=True))
+        metrics = painter.fontMetrics()
+        text = metrics.elidedText(self._toast_text, Qt.TextElideMode.ElideRight, self.width() - 34)
+        pill_w = max(68, metrics.horizontalAdvance(text) + 22)
+        pill_h = 19
         pill_x = (self.width() - pill_w) // 2
-        min_y = (self._hud_rect.bottom() + 3) if self._is_hud_visible() else 4
+        min_y = self._hud_rect.bottom() + 2 if self._is_hud_visible() else 4
         pill_y = max(min_y, self._sprite_rect.top() - 22 - rise_px)
         pill = QRect(pill_x, pill_y, pill_w, pill_h)
-
-        painter.save()
-        painter.setOpacity(alpha / 255)
+        painter.setOpacity(fade * fade * (3 - 2 * fade))
         paint_panel(painter, pill, radius=pill_h / 2, fold=False)
         painter.setPen(pet_accent(self._toast_color))
-        painter.setFont(ui_font(7.5, bold=True))
-        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
         painter.restore()

@@ -293,6 +293,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         f"{MAX_BATCH_STEPS} steps. Optional verify ('peek', 'diff', 'map') captures the screen after the batch.",
         {"steps": {"type": "array", "items": {"type": "object"}},
          "expect": {"type": "object", "properties": {**_UI_CONDITIONS,
+                    "new_control": {"type": "string", "description": "For a new receipt in the same window. Require this full UIA label absent before input and present after. Combine only with window_title and timeout_s."},
                     "redemption": {"type": "string", "enum": ["uia", "ocr"],
                                    "description": "One code per batch. Set window_title. Finish with type_text or paste_text then one submit click, invoke or Enter. Read a fresh receipt locally."}},
                     "description": "Wait locally for all expected results after the last step. Prefer a distinctive control, title or text over another screenshot. Never repeat submitted actions on timeout."},
@@ -315,7 +316,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
          "name": {"type": "string"}, "near": {"type": "string"},
          "action": {"type": "string", "enum": ["invoke", "set_value", "toggle", "select", "expand", "collapse", "range", "focus"]},
          "value": {"type": "string", "description": "Text for set_value or number for range"}}, ("action",)),
-    _fn("wait_for_ui", "Wait locally (up to 20s) for ALL supplied conditions together: text appears/disappears, a "
+    _fn("wait_for_ui", "Wait locally (up to 20s) for ALL supplied conditions in the foreground window together: text appears/disappears, a "
         "control appears, window_title matches, or screen_settles (settle_ms). gone_text requires readable OCR. Check the UI after timeout before retrying.",
         _UI_CONDITIONS),
     _fn("set_errand", "Wait for something and act on it later: when the trigger happens, the pet runs the "
@@ -545,7 +546,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     _fn("browser_tabs", "List open page tabs in an existing Chrome/Edge browser started with --remote-debugging-port on 127.0.0.1.",
         {"port": {"type": "integer", "description": "Optional loopback CDP port (default auto-detects 9222, 9223, 9229, 9333)"}}),
     _fn("browser_read", "Read the title, URL, visible text, and interactive elements of an attached browser tab via CDP.",
-        {"tab_id": {"type": "string", "description": "Optional tab id from browser_tabs (default first page tab)"},
+        {"tab_id": {"type": "string", "description": "Optional tab id from browser_tabs. Defaults to the last bound tab this answer, or first page on initial read."},
          "port": {"type": "integer"}}),
     _fn("browser_navigate", "Navigate an attached browser tab to an http(s) URL via CDP (asks user).",
         {"url": {"type": "string"}, "tab_id": {"type": "string"}, "port": {"type": "integer"}}, ("url",)),
@@ -631,7 +632,7 @@ GROUP_GUIDANCE: dict[str, str] = {
         "the user.]"
     ),
     "browser_cdp": (
-        "[Browser CDP Rules: When a debuggable Chrome/Edge tab is attached, prefer browser_tabs, browser_read, "
+        "[Browser CDP Rules: Read the intended attached tab before acting. Re-read after navigation. Prefer browser_tabs, browser_read, "
         "browser_click, and browser_type DOM actions over fragile pixel clicking.]"
     ),
 }
@@ -2356,7 +2357,7 @@ def resolve_target(name: str, args: dict[str, Any], items: dict[int, tuple[int, 
     """mouse_click / mouse_hover / mouse_drag args with `id` (a screen_map #n, at `handle`), `to_id` and `dx`/`dy`
     turned into x, y, to_x, to_y; `target` names the element for the approval text (only set here, never by the model).
     An error string when an id is not in the last screen_map."""
-    args = {k: v for k, v in args.items() if k != "target"}
+    args = {k: v for k, v in args.items() if k not in ("target", "_mapped_hwnd", "_mapped_end")}
     if name not in ("mouse_click", "mouse_drag", "mouse_hover", "ui_action"):
         return args
 
@@ -2380,7 +2381,7 @@ def resolve_target(name: str, args: dict[str, Any], items: dict[int, tuple[int, 
             got = point("to_id", "center")
             if isinstance(got, str):
                 return got
-            args = {**args, "to_x": got[0], "to_y": got[1]}
+            args = {**args, "to_x": got[0], "to_y": got[1], "_mapped_end": True}
         elif args.get("dx") is not None or args.get("dy") is not None:
             dx, dy = args.get("dx") or 0, args.get("dy") or 0
             if any(isinstance(v, bool) or not isinstance(v, int) for v in (dx, dy, args.get("x"), args.get("y"))):

@@ -247,7 +247,7 @@ class RadialDropWheel(QWidget):
 
         step = (2.0 * math.pi) / n
         half_gap = min(self.GAP_RADIANS * 0.5, step * 0.12)
-        mid_r = (self.INNER_RADIUS + self.OUTER_RADIUS) * 0.5 + 2.0
+        mid_r = (self.INNER_RADIUS + self.OUTER_RADIUS) * 0.5 + (9.0 if n >= 8 else 3.0)
 
         for i in range(n):
             center_theta = i * step
@@ -439,6 +439,7 @@ class RadialDropWheel(QWidget):
             painter.drawEllipse(QPointF(banner.left() + 18, banner.top() + 13), 3, 3)
         painter.setFont(ui_font(8.5, bold=True))
         painter.setPen(header_color)
+        header_text = painter.fontMetrics().elidedText(header_text, Qt.TextElideMode.ElideMiddle, int(banner.width()) - 48)
         painter.drawText(banner.adjusted(0, 0, 0, -SHADOW), Qt.AlignmentFlag.AlignCenter, header_text)
 
         # Frosted ring backdrop, popped and spun in by the open animation
@@ -492,7 +493,7 @@ class RadialDropWheel(QWidget):
             self._hub_sprite = _build_hub_sprite_qimage(dpr)
         painter.drawImage(sprite_rect, self._hub_sprite)
 
-        sub_font = ui_font(7.0)
+        sub_font = ui_font(7.5)
         painter.setFont(sub_font)
         painter.setPen(QColor(DANGER_HEX) if hub_is_neutral else QColor(TEXT_DIM_HEX))
         painter.drawText(
@@ -513,7 +514,7 @@ class RadialDropWheel(QWidget):
             painter.drawText(
                 QRectF(box.left(), box.top(), box.width(), 15.0),
                 Qt.AlignmentFlag.AlignCenter,
-                opt.label,
+                painter.fontMetrics().elidedText(opt.label, Qt.TextElideMode.ElideRight, 54 if len(self._options) >= 9 else 66),
             )
 
             painter.setFont(sub_font)
@@ -521,7 +522,7 @@ class RadialDropWheel(QWidget):
             painter.drawText(
                 QRectF(box.left(), box.top() + 14.0, box.width(), 13.0),
                 Qt.AlignmentFlag.AlignCenter,
-                opt.subtitle.capitalize(),
+                painter.fontMetrics().elidedText(opt.subtitle[:1].upper() + opt.subtitle[1:], Qt.TextElideMode.ElideRight, 48 if len(self._options) >= 9 else 66),
             )
 
         painter.restore()

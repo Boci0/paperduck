@@ -575,6 +575,7 @@ class RemoteController(QObject):
                 resolve_login=self._resolve_login,
                 grab_screen=self._grab_screen,
                 send_attachments=self._send_attachments,
+                send_targeted=self._send_attachments,
                 set_settings=self._set_settings,
                 set_target=self._set_target,
                 refresh_models=self._refresh_models,
@@ -733,8 +734,8 @@ class RemoteController(QObject):
         res = self._on_gui(run)
         return res if isinstance(res, tuple) else (False, "GUI unavailable")
 
-    def _send_attachments(self, text: str, raw_items: list[RemoteAttachment]) -> tuple[bool, str]:
-        if not raw_items:
+    def _send_attachments(self, text: str, raw_items: list[RemoteAttachment], target: str = "") -> tuple[bool, str]:
+        if not raw_items and not target:
             return self._send_message(text)
         prepared: list[Attachment] = []
         errors: list[str] = []
@@ -748,6 +749,9 @@ class RemoteController(QObject):
             return False, errors[0] if errors else "unreadable attachment"
 
         def run(done: Callable[[Any], None]) -> None:
+            if target and target != self._active_target:
+                done((False, "Chat changed. Check your destination before retrying."))
+                return
             chat = self._active_chat()
             done(chat.send_remote(text, prepared) if chat is not None else (False, "AI chat unavailable"))
 

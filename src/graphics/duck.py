@@ -12,14 +12,14 @@ from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
+from PyQt6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
 
 REQUIRED_ANIMATIONS: tuple[str, ...] = ("idle", "blink", "walk", "sleep", "focus", "spin")
 ALL_ANIMATIONS: tuple[str, ...] = (
     "idle", "blink", "walk", "sleep", "focus", "spin", "hungry", "eating", "music",
-    "cheer", "yawn", "dangle", "land", "flinch", "shine", "type", "scan", "wait",
+    "cheer", "yawn", "dangle", "land", "flinch", "shine", "type", "scan", "wait", "notice",
 )
-ONESHOT_ANIMATIONS: frozenset[str] = frozenset({"blink", "eating", "spin", "cheer", "yawn", "land", "flinch", "shine"})
+ONESHOT_ANIMATIONS: frozenset[str] = frozenset({"blink", "eating", "spin", "cheer", "yawn", "land", "flinch", "shine", "notice"})
 
 UNITS = 128
 GROUND = 106.0  # feet rest here; squash and lean pivot on it
@@ -66,6 +66,10 @@ def _ease(t: float) -> float:
 def _tween(a: Pose, b: Pose, t: float) -> Pose:
     e = _ease(t)
     vals = {n: getattr(a, n) + (getattr(b, n) - getattr(a, n)) * e for n in _NUMERIC}
+    # Matching effects travel with the pose. Independent marks keep their keyed onset.
+    if a.fx and len(a.fx) == len(b.fx) and all(u[0] == v[0] for u, v in zip(a.fx, b.fx)):
+        vals["fx"] = tuple((kind, x + (x2 - x) * e, y + (y2 - y) * e, opacity + (end - opacity) * e)
+                           for (kind, x, y, opacity), (_, x2, y2, end) in zip(a.fx, b.fx))
     return replace(a, **vals)
 
 
@@ -93,36 +97,48 @@ def _build_clips() -> dict[str, tuple[list[Pose], list[int]]]:
 
     # Idle: slow breath (body swells, head floats up a touch), tail sways, wing settles
     clips["idle"] = _clip([
-        (N, 4, 190),
-        (replace(N, sq=1.02, hy=-1.4, tail=4, wing=2), 4, 190),
-        (replace(N, sq=0.99, hy=0.6, tail=-2, hr=1.5), 4, 190),
+        (N, 5, 155),
+        (replace(N, sq=1.016, hy=-1.3, hr=-1.2, tail=2, wing=1), 2, 220),
+        (replace(N, sq=1.012, hy=-1.1, tail=5, wing=2.5), 6, 170),
+        (replace(N, sq=0.994, hy=0.45, tail=-2, hr=1.2), 2, 215),
+        (replace(N, tail=-1), 1, 660),
     ], loop=True)
     # Blink: lid comes down and back up, head dips with it
     clips["blink"] = (
         [replace(N, eye="half", hr=1), replace(N, eye="closed", hr=2, hy=0.5), replace(N, eye="half", hr=1)],
         [60, 90, 70],
     )
+    # A quiet glance up at the readout. The tail follows the head a beat later.
+    clips["notice"] = _clip([
+        (N, 2, 48),
+        (replace(N, sq=.98, hr=3, eye="half"), 3, 45),
+        (replace(N, sq=1.03, hr=-13, hy=-2, wing=4), 3, 55),
+        (replace(N, sq=1.01, hr=-10, hy=-1, tail=7, wing=2), 1, 240),
+        (replace(N, hr=-10, tail=4), 4, 65),
+        (N, 1, 60),
+    ], loop=False)
     # Walk: a waddle. Body rocks over the planted foot, the other swings forward, head counter-bobs, tail wags
     step = 6.0
     clips["walk"] = _clip([
-        (replace(N, lean=-5, y=-1.5, ndx=step, nlift=5, fdx=-step * 0.5, hy=1, tail=-6, wing=3), 2, 85),
-        (replace(N, lean=0, y=0.5, ndx=step * 0.5, fdx=0, hy=-1, tail=0, sq=0.98), 2, 85),
-        (replace(N, lean=5, y=-1.5, ndx=-step * 0.5, fdx=step, flift=5, hy=1, tail=6, wing=3), 2, 85),
-        (replace(N, lean=0, y=0.5, ndx=0, fdx=step * 0.5, hy=-1, tail=0, sq=0.98), 2, 85),
+        (replace(N, lean=-5, y=-1.5, ndx=step, nlift=5, fdx=-step * 0.5, hy=1, tail=-6, wing=3), 4, 43),
+        (replace(N, lean=0, y=0.5, ndx=step * 0.5, fdx=0, hy=-1, tail=0, sq=0.98), 4, 43),
+        (replace(N, lean=5, y=-1.5, ndx=-step * 0.5, fdx=step, flift=5, hy=1, tail=6, wing=3), 4, 43),
+        (replace(N, lean=0, y=0.5, ndx=0, fdx=step * 0.5, hy=-1, tail=0, sq=0.98), 4, 43),
     ], loop=True)
     # Sleep: head sunk back into its shoulders, settled low, slow deep breaths, one Z drifting up
     tuck = replace(N, eye="closed", hr=-14, hx=-9, hy=13, sq=0.94, wing=0, tail=-4)
     clips["sleep"] = _clip([
-        (replace(tuck, fx=(("z", 108, 52, 0.0),)), 3, 380),
-        (replace(tuck, sq=0.97, hy=15, fx=(("z", 110, 44, 0.8),)), 3, 380),
-        (replace(tuck, sq=0.94, hy=16.5, fx=(("z", 113, 34, 0.5),)), 3, 380),
+        (replace(tuck, fx=(("z", 108, 52, 0.0),)), 3, 340),
+        (replace(tuck, sq=0.97, hy=15, fx=(("z", 110, 44, 0.8),)), 3, 340),
+        (replace(tuck, sq=0.94, hy=16.5, fx=(("z", 113, 34, 0.5),)), 3, 280),
+        (replace(tuck, hy=14, fx=(("z", 116, 26, 0.0),)), 1, 960),
     ], loop=True)
     # Focus (Pomodoro): head lowered over its work, eyes narrowed, small reading nods and a slow tail tick
-    read = replace(N, eye="half", hr=14, hx=2, hy=5, tail=-2)
+    read = replace(N, eye="half", hr=14, hx=-2, hy=5, tail=-2)
     clips["focus"] = _clip([
         (read, 4, 160),
         (replace(read, hr=18, hy=6.5, tail=2), 3, 160),
-        (replace(read, hr=12, hy=4.5, hx=3), 4, 160),
+        (replace(read, hr=12, hy=4.5, hx=-1), 4, 160),
         (replace(read, eye="closed", hr=14), 1, 120),
     ], loop=True)
     # Spin (click reaction): a quack. Rears back, pops up with wings flared and beak open, lands, shakes off
@@ -136,14 +152,14 @@ def _build_clips() -> dict[str, tuple[list[Pose], list[int]]]:
         (N, 1, 120),
     ], loop=False)
     # Hungry (CPU or RAM alert): uneasy, looking around, tapping a foot, a bead of sweat
-    worry = replace(N, eye="worried", sq=0.98, fx=(("sweat", 108, 30, 0.9),))
+    worry = replace(N, eye="worried", sq=0.98, fx=(("sweat", 108, 17, 0.9),))
     clips["hungry"] = _clip([
         (replace(worry, hr=-6, hx=-1, nlift=3), 3, 140),
-        (replace(worry, hr=4, hx=1, nlift=0, fx=(("sweat", 108, 33, 0.9),)), 3, 140),
+        (replace(worry, hr=4, hx=1, nlift=0, fx=(("sweat", 108, 23, 0.9),)), 3, 140),
         (replace(worry, hr=-3, nlift=3, lean=-1), 3, 140),
     ], loop=True)
     # Eating: two pecks down at the ground, beak snapping, then a gulp
-    peck = replace(N, hr=52, hx=4, hy=24, lean=6, tail=8, beak=0.6)
+    peck = replace(N, hr=52, hx=-7, hy=24, lean=4, tail=8, beak=0.6)
     clips["eating"] = _clip([
         (replace(N, hr=-6, hy=-2), 2, 70),
         (peck, 2, 60),
@@ -158,19 +174,19 @@ def _build_clips() -> dict[str, tuple[list[Pose], list[int]]]:
     clips["music"] = _clip([
         (replace(N, lean=-4, hr=8, ndx=2, nlift=3, tail=-6, eye="happy", fx=(("note", 110, 34, 0.9),)), 2, 120),
         (replace(N, lean=0, hr=-2, sq=0.97, eye="happy"), 2, 120),
-        (replace(N, lean=4, hr=8, fdx=2, flift=3, tail=6, eye="happy", fx=(("note", 16, 30, 0.9),)), 2, 120),
+        (replace(N, lean=3, hx=-2, hr=8, fdx=2, flift=3, tail=6, eye="happy", fx=(("note", 16, 30, 0.9),)), 2, 120),
         (replace(N, lean=0, hr=-2, sq=0.97, eye="happy"), 2, 120),
     ], loop=True)
     # Cheer (big win): crouch, launch with full wing beats, beak open, land on a squash, proud settle
     clips["cheer"] = _clip([
-        (replace(N, sq=0.84, hr=10, hy=4, wing=8, eye="closed"), 2, 80),
-        (replace(N, y=-16, sq=1.1, hr=-14, beak=0.9, wing=72, tail=14, flift=5, nlift=5, eye="happy",
-                 fx=(("spark", 24, 26, 1.0), ("spark", 104, 14, 0.9))), 2, 60),
-        (replace(N, y=-18, sq=1.04, hr=-12, beak=0.9, wing=18, tail=10, flift=5, nlift=5, eye="happy",
-                 fx=(("spark", 18, 18, 0.7), ("spark", 110, 22, 1.0))), 2, 60),
-        (replace(N, y=-14, sq=1.04, hr=-10, beak=0.7, wing=70, tail=12, flift=4, nlift=4, eye="happy",
+        (replace(N, sq=0.88, hr=7, hx=-3, hy=4, wing=8, eye="closed"), 2, 80),
+        (replace(N, y=-11, sq=1.06, hr=-14, beak=0.9, wing=72, tail=14, flift=5, nlift=5, eye="happy",
+                 fx=(("spark", 24, 26, 1.0), ("spark", 117, 38, 0.9))), 2, 60),
+        (replace(N, y=-14, sq=1.03, hr=-12, beak=0.9, wing=18, tail=10, flift=5, nlift=5, eye="happy",
+                 fx=(("spark", 18, 18, 0.7), ("spark", 118, 29, 1.0))), 2, 60),
+        (replace(N, y=-11, sq=1.03, hr=-10, beak=0.7, wing=70, tail=12, flift=4, nlift=4, eye="happy",
                  fx=(("spark", 14, 30, 0.4),)), 2, 70),
-        (replace(N, y=0, sq=0.84, hr=6, beak=0.1, wing=36, eye="happy"), 2, 70),
+        (replace(N, y=0, sq=0.88, hx=-3, hr=6, beak=0.1, wing=36, eye="happy"), 2, 70),
         (replace(N, sq=1.03, hr=-8, wing=10, tail=6, eye="happy"), 2, 100),
         (replace(N, hr=-6, tail=4, eye="happy"), 1, 300),
     ], loop=False)
@@ -192,7 +208,7 @@ def _build_clips() -> dict[str, tuple[list[Pose], list[int]]]:
     ], loop=True)
     # Land (drag released): touchdown squash with wings out for balance, overshoot, a quick tail shake
     clips["land"] = _clip([
-        (replace(N, sq=0.82, hr=12, hy=5, wing=30, eye="closed"), 2, 50),
+        (replace(N, sq=0.88, hx=-4, hr=10, hy=5, wing=30, eye="closed"), 2, 50),
         (replace(N, sq=1.06, hr=-6, wing=12, eye="open"), 2, 70),
         (replace(N, tail=10, lean=1), 1, 60),
         (replace(N, tail=-8, lean=-1), 1, 60),
@@ -205,8 +221,8 @@ def _build_clips() -> dict[str, tuple[list[Pose], list[int]]]:
         (replace(N, lean=-6, hx=-5, hr=-12, wing=16, tail=10, x=-1.5, eye="wide", fx=(("bang", 112, 10, 1.0),)), 1, 50),
         (replace(N, lean=-6, hx=-5, hr=-12, wing=16, tail=10, x=1.5, eye="wide", fx=(("bang", 112, 10, 0.8),)), 1, 50),
         (replace(N, lean=-6, hx=-5, hr=-12, wing=14, tail=10, x=-1.0, eye="wide", fx=(("bang", 112, 10, 0.6),)), 1, 60),
-        (replace(N, sq=0.94, hr=16, hy=6, eye="worried", fx=(("sweat", 108, 34, 0.9),)), 2, 160),
-        (replace(N, sq=0.96, hr=12, hy=5, eye="worried", fx=(("sweat", 108, 38, 0.6),)), 1, 260),
+        (replace(N, sq=0.94, hx=-3, hr=16, hy=6, eye="worried", fx=(("sweat", 108, 34, 0.9),)), 2, 160),
+        (replace(N, sq=0.96, hx=-3, hr=12, hy=5, eye="worried", fx=(("sweat", 108, 38, 0.6),)), 1, 260),
     ], loop=False)
     # Shine (ambient): preens. Turns its head back to the wing, nibbles twice, looks up pleased
     preen = replace(N, hr=-62, hx=-22, hy=8, wing=14, beak=0.3, eye="half", lean=-2)
@@ -220,7 +236,7 @@ def _build_clips() -> dict[str, tuple[list[Pose], list[int]]]:
         (replace(N, eye="happy"), 1, 220),
     ], loop=False)
     # Type (the chat runs a command or edits a file): hunched over its work, wing tip tapping fast, beak set
-    desk = replace(N, eye="half", hr=10, hx=3, hy=3, lean=3, sq=0.98)
+    desk = replace(N, eye="half", hr=10, hx=-2, hy=3, lean=2, sq=0.98)
     clips["type"] = _clip([
         (replace(desk, wing=10), 1, 90),
         (replace(desk, wing=20, hy=3.6), 1, 90),
@@ -268,10 +284,15 @@ def get_durations(state: str) -> list[int]:
 # Painting
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=64)
+def _facet(pts: tuple[tuple[float, float], ...]) -> QPolygonF:
+    return QPolygonF([QPointF(x, y) for x, y in pts])
+
+
 def _poly(painter: QPainter, pts: tuple[tuple[float, float], ...], color: str, edge: QPen) -> None:
     painter.setBrush(QColor(color))
     painter.setPen(edge)
-    painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in pts]))
+    painter.drawPolygon(_facet(pts))
 
 
 def _fold(painter: QPainter, a: tuple[float, float], b: tuple[float, float], alpha: int = 70) -> None:
@@ -283,7 +304,7 @@ def _foot(painter: QPainter, bx: float, dx: float, lift: float, color: str, edge
     painter.save()
     painter.translate(bx + dx, GROUND - lift)  # negative lift: dangling below the body
     painter.rotate(18 if lift < 0 else -10 if lift > 0 else 0)
-    _poly(painter, ((-6, -10), (5, -10), (10, 0), (5, -1.5), (1, 0), (-3, -1.5), (-8, 0)), color, edge)
+    _poly(painter, ((-4, -17), (3, -17), (5, -6), (10, 0), (4, -1.5), (1, 0), (-3, -1.5), (-7, 0)), color, edge)
     painter.restore()
 
 
@@ -292,7 +313,7 @@ def _eye(painter: QPainter, style: str) -> None:
     ink = QColor(PAPER["eye"])
     painter.setPen(Qt.PenStyle.NoPen)
     if style in ("open", "wide", "worried"):
-        r = 3.1 if style == "wide" else 2.5
+        r = 3.45 if style == "wide" else 2.9
         painter.setBrush(ink)
         painter.drawEllipse(QPointF(ex, ey), r, r * 1.1)
         painter.setBrush(QColor(255, 255, 255, 235))
@@ -354,6 +375,8 @@ def _head(painter: QPainter, pose: Pose, edge: QPen) -> None:
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(232, 102, 74, 95))  # cheek blush, the beak's red thinned out
     painter.drawEllipse(QPointF(90.5, 39.5), 3.6, 2.3)
+    _fold(painter, (75, 26.3), (95, 22.8), 175)
+    _fold(painter, (96, 30), (116, 35.5), 110)
     _eye(painter, pose.eye)
     painter.restore()
 
@@ -437,6 +460,8 @@ def paint_pose(painter: QPainter, pose: Pose, *, mirrored: bool = False, shadow:
     painter.translate(-64, -GROUND)
     _foot(painter, 54, pose.fdx, pose.flift, PAPER["foot_far"], edge)
     _foot(painter, 72, pose.ndx, pose.nlift, PAPER["foot"], edge)
+    # The gusset keeps the tail attached while the tip pivots.
+    _poly(painter, ((29, 71), (53, 66), (44, 93), (32, 84)), PAPER["tail_fold"], edge)
     # Tail: a folded point that wags around its root
     painter.save()
     painter.translate(42, 74)
@@ -453,14 +478,27 @@ def paint_pose(painter: QPainter, pose: Pose, *, mirrored: bool = False, shadow:
     _poly(painter, ((40, 94), m, (92, 96)), PAPER["under_back"], edge)
     _poly(painter, ((44, 64), m, (40, 94)), PAPER["back"], edge)
     _fold(painter, (44, 64), (94, 60), 90)
+    # Soft contact shade along the pocket under the wing.
+    pocket = QLinearGradient(58, 73, 61, 92)
+    pocket.setColorAt(0, QColor(117, 56, 7, 85))
+    pocket.setColorAt(1, QColor(117, 56, 7, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(pocket)
+    painter.drawPolygon(_facet(((41, 73), (86, 67), (78, 86), (59, 93), (41, 81))))
     # Wing: folded flap hinged at the shoulder
     painter.save()
     painter.translate(82, 68)
     painter.rotate(pose.wing)
     painter.translate(-82, -68)
     # Swept back to a point at the tail; a lit sliver along the top edge is the crease
-    _poly(painter, ((30, 70), (84, 64), (78, 80), (58, 88)), PAPER["wing"], edge)
+    flap = QLinearGradient(49, 67, 62, 88)
+    flap.setColorAt(0, QColor("#FFE781"))
+    flap.setColorAt(1, QColor(PAPER["wing"]))
+    painter.setBrush(flap)
+    painter.setPen(edge)
+    painter.drawPolygon(_facet(((30, 70), (84, 64), (78, 80), (58, 88))))
     _poly(painter, ((30, 70), (84, 64), (60, 72)), PAPER["wing_fold"], edge)
+    _fold(painter, (31, 70.3), (82, 64.8), 185)
     painter.restore()
     _head(painter, pose, edge)
     painter.restore()

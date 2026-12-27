@@ -598,6 +598,14 @@ def foreground_window() -> int:
     return int(_user32().GetForegroundWindow() or 0)
 
 
+def window_exe(hwnd: int) -> str:
+    """Resolve just the input target without enumerating the desktop."""
+    pid = wintypes.DWORD()
+    if hwnd and _user32().GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid)):
+        return process_name(pid.value)
+    return ""
+
+
 def front_state() -> tuple[str, bool]:
     """(title, is a dialog) of the front window."""
     user32 = _user32()

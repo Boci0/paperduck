@@ -12,8 +12,10 @@ killed when the app quits.
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,7 +27,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QCoreApplication, QMimeData, QObject, QRect, QStandardPaths, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QIODevice, QMimeData, QObject, QRect, QSaveFile, QStandardPaths, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPen, QTextDocument
 from PyQt6.QtWidgets import QFileDialog
 
@@ -102,7 +104,10 @@ PLAN_NOTE = (
 
 
 def plan_mode(win: Any) -> bool:
-    return bool(getattr(getattr(getattr(win, "_ai_chat", None), "_plugin", None), "plan", False))
+    chat = getattr(win, "_ai_chat", None)
+    if chat is not None and getattr(chat, "_acp_active", lambda: False)():
+        return bool(getattr(chat, "_acp_in_plan_mode", lambda: False)())
+    return bool(getattr(getattr(chat, "_plugin", None), "plan", False))
 
 
 _CODE_EXTS = frozenset({
@@ -187,7 +192,8 @@ def show_quietly(w: Any) -> None:
     w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
 
 
-def grab_screen(win: Any, done: Callable[[Any], None], primary: bool = False, window: bool = False) -> None:
+def grab_screen(win: Any, done: Callable[[Any], None], primary: bool = False, window: bool = False,
+                *, expected_hwnd: int | None = None) -> None:
     """Grab the screen under the cursor (or the primary one, with the front app's handle; or with `window`,
     just the front app's window) on the Qt thread, with the pet `win` and its chat left out of the shot.
     They stay on screen (excluded from capture); only where Windows cannot exclude them are they hidden."""
@@ -203,6 +209,12 @@ def grab_screen(win: Any, done: Callable[[Any], None], primary: bool = False, wi
         image = None
         hwnd = 0
         try:
+            if expected_hwnd is not None:
+                # Verification must neither move focus nor fall back to unrelated monitor pixels.
+                hwnd = computer.front_app()
+                if hwnd and hwnd == expected_hwnd and not login_vault.typed_password_shown():
+                    image = _front_window_shot(hwnd)
+                return
             hwnd = computer.focus_front_app() if primary else computer.front_app()  # the app under the pet and chat
             image = _front_window_shot(hwnd) if window else None
             if image is None:
@@ -861,9 +873,50 @@ def _host_chat(host: Any) -> Any:
     return chat if chat is not None else getattr(getattr(host, "_win", None), "_ai_chat", None)
 
 
+def _antigravity_guard(host: Any, hwnd: int, name: str, args: dict[str, Any]) -> str:
+    """Check the live destination even inside an approved batch, after any window switches."""
+    if name not in {"type_text", "paste_text", "press_key", "mouse_click", "ui_action"} or not hwnd:
+        return ""
+    if (computer.window_exe(hwnd).casefold() != "antigravity.exe"
+            and computer.window_state(hwnd)[0].casefold() != "antigravity"):
+        return ""
+    # Only the current user's own words can request a new prompt, never a tool result or prior turn.
+    history = getattr(_host_chat(host), "_history", [])
+    request = next((t.get("said", "") for t in reversed(history) if t.get("role") == "user"), "")
+    if re.match(r"\s*(?:(?:can|could|would) you )?(?:please )?(?:ask antigravity\b|"
+                r"(?:start|create|open) (?:a )?new (?:antigravity (?:chat|conversation)|"
+                r"(?:chat|conversation) in antigravity)\b|send (?:a |this )?(?:message|prompt) to antigravity\b)",
+                request, re.I):
+        return ""
+    if name in {"mouse_click", "ui_action"}:
+        x, y = args.get("x", 0), args.get("y", 0)
+        labels = [args.get("name"), args.get("_label")]
+        source = getattr(host, "_item_source", None)
+        if not source or source[1] == hwnd:
+            labels.extend(label for left, top, w, h, label in getattr(host, "_items", {}).values()
+                          if left <= x < left + w and top <= y < top + h)
+        labels.extend(label for _, label in computer.uia_at(x, y))
+        if args.get("action") != "set_value" and not any(
+                re.match(r"^(?:new conversation|new chat|send|submit)(?:\s|$)", str(label).strip(), re.I)
+                for label in labels):
+            return ""
+    elif name == "press_key":
+        if args["keys"].strip().lower() in {"esc", "escape", "tab", "up", "down", "left", "right",
+                                            "home", "end", "pageup", "pagedown", "ctrl+c"}:
+            return ""
+    elif not args.get("html") and not re.search(r"[\r\n]", args["text"]) and re.fullmatch(
+            r" Focus: \[Edit\] Search Conversations(?: \(val=.*\))?\.", computer.uia_focus_note(), re.I):
+        return ""
+    return ("error: Antigravity input blocked to avoid creating a conversation. Inspect screen_map separately. "
+            "Type only in a verified Search Conversations edit field, then click an existing result. "
+            "Do not press Enter or retry via another tool. Use read-only local summaries if needed.")
+
+
 def _host_auto_mode(host: Any) -> bool:
-    """Read auto-mode flag from the resolved chat's plugin cleanly (False when unconfigured)."""
+    """Read auto-mode flag from the resolved chat's plugin cleanly (False in ACP mode or when unconfigured)."""
     chat = _host_chat(host)
+    if chat is not None and getattr(chat, "_acp_active", lambda: False)():
+        return False
     return bool(getattr(getattr(chat, "_plugin", None), "auto", False))
 
 
@@ -937,6 +990,27 @@ class VoiceCursor:
         return result
 
 
+@dataclass
+class DesktopProgress:
+    """Per-answer local state. Do not replay page titles, input text or captured pixels in reminders."""
+
+    generation: int = 0
+    hwnd: int = 0
+    dispatched: int = 0
+    outcome: str = ""
+    pending: tuple[str, ...] = ()
+
+    def summary(self) -> str:
+        parts = []
+        if self.hwnd:
+            parts.append(f"map {self.generation} window {self.hwnd}")
+        if self.outcome:
+            parts.append(f"{self.dispatched} inputs dispatched, last {self.outcome}")
+        if self.pending:
+            parts.append("check " + ", ".join(self.pending))
+        return ", ".join(parts)
+
+
 class AiToolHost(QObject):
     """The ToolHost the chat hands to ask(); `window` is the PetWindow."""
 
@@ -976,6 +1050,8 @@ class AiToolHost(QObject):
         self.mcp = mcp or McpHub()
         self.procs = BackgroundProcs()
         self.redemptions = Redemptions()
+        self.desktop = DesktopProgress()
+        self._browser_target = None
         self.cancel = threading.Event()  # the chat swaps in a fresh one per answer and sets it on Stop
         self.ran: list[tuple[str, str]] = []  # (tool note, output) this answer ran; a fresh list per answer, kept on Stop
         self.approve_s = APPROVE_TIMEOUT_S  # the chat raises it for an errand's answer
@@ -998,6 +1074,9 @@ class AiToolHost(QObject):
         return _host_auto_mode(self)
 
     def _plan_mode(self) -> bool:
+        chat = _host_chat(self)
+        if chat is not None and getattr(chat, "_acp_active", lambda: False)():
+            return bool(getattr(chat, "_acp_in_plan_mode", lambda: False)())
         return plan_mode(self._win)
 
     def _plan_allows(self, name: str) -> bool:
@@ -1091,9 +1170,41 @@ class AiToolHost(QObject):
             blocks.append(PLAN_NOTE)
         return "\n".join(blocks)
 
+    def replay_alias(self, click: dict) -> str:
+        """Compare retries only when a unique named UIA control identifies the same window target."""
+        source = self._item_source
+        if not source or not source[1] or click.get("near") or computer.front_app() != source[1]:
+            return ""
+        items = self._items
+        if "id" in click:
+            number = click["id"]
+            if type(number) is not int or number not in items or number in self._ocr_ids:
+                return ""
+            label = items[number][4]
+        elif "name" in click:
+            label = click["name"]
+        else:
+            x, y = click.get("x"), click.get("y")
+            if type(x) is not int or type(y) is not int:
+                return ""
+            hits = [i for i, (left, top, w, h, _) in items.items()
+                    if left <= x < left + w and top <= y < top + h]
+            if len(hits) != 1 or hits[0] in self._ocr_ids:
+                return ""
+            label = items[hits[0]][4]
+        folded = " ".join(label.split()).casefold()
+        matches = [i for i, item in items.items() if " ".join(item[4].split()).casefold() == folded]
+        if not folded or len(matches) != 1 or matches[0] in self._ocr_ids:
+            return ""
+        return json.dumps([source[1], folded, click["button"], click["double"]])
+
     def state_anchor(self) -> str:
         """Compact 1-line working-state reminder injected after trims or periodic rounds."""
         parts: list[str] = []
+        if (desktop := getattr(self, "desktop", None)) and desktop.summary():
+            parts.append(desktop.summary())
+        if (tab := getattr(self, "_browser_target", None)) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tab.id):
+            parts.append(f"attached tab {tab.id}")
         edited = getattr(self, "edited_code_files", ())
         if edited:
             parts.append("edited " + ", ".join(dict.fromkeys(edited[-4:])))
@@ -1126,8 +1237,12 @@ class AiToolHost(QObject):
         self.spoken_action = False
         self._cursor_scope: VoiceCursor | None = None
         self._pointer_target: int | None = None
+        self._items, self._ocr_ids = {}, set()
+        self._item_source = self._ref = self._prev_ref = None
         self.cancel = cancel
         self.redemptions = Redemptions()
+        self.desktop = DesktopProgress()
+        self._browser_target = None
         self.ran = []
         self.layout_open = ""
         self.edit_gen = 0
@@ -1138,6 +1253,7 @@ class AiToolHost(QObject):
         self._checkpoint_tried = False
         self.ledger = []
         self.last_verify_error = ""
+        self.last_tool_error = False
         self._zero_change_streak = 0
         if hasattr(self, "_guided_groups"):
             self._guided_groups.clear()
@@ -1270,6 +1386,7 @@ class AiToolHost(QObject):
         self.activity.emit(name)
         refusal = self._plan_refusal(name)
         if refusal:
+            self.last_tool_error = True
             self.ran.append((tool_note(name, args), refusal))  # still in this answer's log: the model must see it
             self.activity.emit("")
             return refusal
@@ -1278,11 +1395,27 @@ class AiToolHost(QObject):
             self._checkpoint_tried = True
             self.checkpoint = create_checkpoint(self._project())
         ran, out = self.ran, "error: did not finish"  # this answer's list: a stopped worker's late tool stays in it
+        self.last_tool_error = False
         try:
             out = self._run(name, args)
+            if name in COMPUTER_TOOLS or name in ("browser_click", "browser_type", "browser_navigate", "browser_eval"):
+                desktop = self.desktop
+                if out.startswith(("error: browser action uncertain", "error: button activation unconfirmed",
+                                   "error: UIA action failed", "error: the action did not finish")):
+                    desktop.outcome = "uncertain"
+                elif out.startswith("error"):
+                    desktop.outcome = "failed"
+                else:
+                    desktop.dispatched += 1
+                    desktop.outcome = "verified" if name == "browser_type" and not args.get("submit") else "dispatched"
+                    desktop.pending = ()
             if out.startswith("error: no screen grab") and time.monotonic() - login_vault.blocked_at < 10:
                 out = login_vault.BLOCK_NOTE
+            self.last_tool_error = out.startswith(("error:", "stopped after"))
             return out
+        except Exception:
+            self.last_tool_error = True
+            raise
         finally:
             note = tool_note(name, args)
             ran.append((note, out))
@@ -1571,9 +1704,31 @@ class AiToolHost(QObject):
             try:
                 if name == "browser_tabs":
                     return browser_cdp.format_tabs(port=port)
+                prior = getattr(self, "_browser_target", None)
                 if name == "browser_read":
                     self.outside = True
-                    return browser_cdp.read_tab(tab_id=tab_id, port=port)
+                    if not tab_id.strip() and prior and port in (None, prior.port):
+                        selected = browser_cdp.resolve_tab(prior.id, prior.port)
+                        if (selected.id, selected.ws_url) != (prior.id, prior.ws_url):
+                            return "error: attached tab changed. Select the intended tab explicitly."
+                    else:
+                        selected = browser_cdp.resolve_tab(tab_id, port)
+                    result = browser_cdp.read_tab(tab_id=selected)
+                    if not result.startswith("error"):
+                        self._browser_target = selected
+                    return result
+                if not tab_id.strip() and prior is None:
+                    return "error: read the intended browser tab or specify its tab_id before acting."
+                if prior and not tab_id.strip() and port not in (None, prior.port):
+                    return "error: browser port changed. Read the intended tab again."
+                selected = browser_cdp.resolve_tab(tab_id.strip() or prior, port)
+                if prior and (selected.id, selected.port) == (prior.id, prior.port) and (
+                        selected.ws_url != prior.ws_url or selected.url != prior.url):
+                    return "error: the attached page changed. Read the intended tab again."
+                if err := browser_cdp._check_tab_allowed(selected.title, selected.url):
+                    return err
+                self._browser_target = selected
+                tab_id = selected
                 if name == "browser_navigate":
                     url = str(args.get("url") or "").strip()
                     if not url.startswith(("https://", "http://")):
@@ -1589,14 +1744,16 @@ class AiToolHost(QObject):
                     if not self._allowed("browser_cdp", f"Click in the attached browser tab:\n\n{desc[:400]}", "browser control"):
                         return "error: the user declined this browser action"
                     self.outside = True
-                    return browser_cdp.click_in_tab(selector=sel, text=txt, tab_id=tab_id, port=port)
+                    return browser_cdp.click_in_tab(selector=sel, text=txt, tab_id=tab_id, port=port,
+                                                    stopped=self.cancel.is_set)
                 if name == "browser_type":
                     sel = str(args.get("selector") or "")
                     txt = str(args.get("text") or "")
                     if not self._allowed("browser_cdp", f"Type into {sel!r} in the attached browser tab:\n\n{txt[:400]}", "browser control"):
                         return "error: the user declined this browser action"
                     self.outside = True
-                    return browser_cdp.type_in_tab(sel, txt, clear=bool(args.get("clear")), submit=bool(args.get("submit")), tab_id=tab_id, port=port)
+                    return browser_cdp.type_in_tab(sel, txt, clear=bool(args.get("clear")), submit=bool(args.get("submit")),
+                                                   tab_id=tab_id, port=port, stopped=self.cancel.is_set)
                 expr = str(args.get("expression") or "")
                 if not self._allowed("browser_cdp", f"Run JavaScript in the attached browser tab:\n\n{expr[:1000]}", "browser control"):
                     return "error: the user declined this browser action"
@@ -1718,15 +1875,29 @@ class AiToolHost(QObject):
         if name == "read_screen":
             image = self._on_gui(self._grab_screen)
             return self._ocr(image) if isinstance(image, QImage) and not image.isNull() else "error: no screen grab"
-        if name == "screen_map":
+        if name in ("screen_map", "peek_region"):
             got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
             if not isinstance(got, tuple) or not isinstance(got[0], QImage) or got[0].isNull():
                 return "error: no screen grab"
             reg = args.get("region")
-            if reg is None and args.get("window") is True and got[1]:
-                if win_info := computer.window_on_monitor(got[1]):
-                    l, t, r, b = win_info[1]
+            if args.get("window") is True and not getattr(self, "_cursor_scope", None):
+                from src.tools.desktop_probes import is_private_title
+
+                win_info = computer.window_on_monitor(got[1]) if got[1] else None
+                if (not win_info or computer.front_app() != got[1] or is_private_title(computer.window_state(got[1])[0])
+                        or win_info[0] != self._on_gui(lambda done: done(QGuiApplication.primaryScreen().name()))):
+                    return "error: foreground window changed, private or outside primary screen. No image shared."
+                l, t, r, b = win_info[1]
+                bounds = QRect(l, t, r - l, b - t)
+                if reg is not None:
+                    if (not isinstance(reg, list) or len(reg) != 4 or any(type(x) is not int for x in reg)
+                            or not bounds.contains(QRect(*reg))):
+                        return "error: requested region outside the foreground window"
+                else:
                     reg = [l, t, r - l, b - t]
+            if name == "peek_region":
+                return self._peek_region(*got, region=reg, grid=args.get("grid") is True,
+                                         grayscale=args.get("grayscale") is True, diff=args.get("diff") is True)
             annotate = (
                 args.get("annotate") is True
                 if "annotate" in args and args.get("annotate") is not None
@@ -1735,17 +1906,6 @@ class AiToolHost(QObject):
             return self._map(*got, region=reg, annotate=annotate,
                              grid=args.get("grid") is True, query=args.get("query"),
                              control_types=args.get("control_types"))
-        if name == "peek_region":
-            got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
-            if not isinstance(got, tuple) or not isinstance(got[0], QImage) or got[0].isNull():
-                return "error: no screen grab"
-            reg = args.get("region")
-            if reg is None and args.get("window") is True and got[1]:
-                if win_info := computer.window_on_monitor(got[1]):
-                    l, t, r, b = win_info[1]
-                    reg = [l, t, r - l, b - t]
-            return self._peek_region(*got, region=reg, grid=args.get("grid") is True,
-                                     grayscale=args.get("grayscale") is True, diff=args.get("diff") is True)
         if name == "sample_colors":
             got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
             if not isinstance(got, tuple) or not isinstance(got[0], QImage) or got[0].isNull():
@@ -1802,8 +1962,7 @@ class AiToolHost(QObject):
                 file_name, content = save_args(args)
             except ValueError as exc:
                 return f"error: {exc}"
-            out = self._on_gui(lambda done: done(self._save_file(file_name, content)), SAVE_TIMEOUT_S)
-            return out if isinstance(out, str) else "error: the user did not answer the Save dialog in time"
+            return self._save_file(file_name, content)
         if name == "laptop_chat":
             return self._laptop_chat_tool(args)
         out = self._on_gui(lambda done: done(self._pet_tool(name, args)))
@@ -2255,6 +2414,7 @@ class AiToolHost(QObject):
         scope = getattr(self, "_cursor_scope", None)
         if target is not None and (not target or computer.front_app() != target):
             return "error: the interview edit target changed. Ask the user to refocus the original app."
+        original_map = getattr(self, "_item_source", None)
         raw_id = args.get("id")
         items = getattr(self, "_items", {})
         batch_label = getattr(self, "_batch_label", "")
@@ -2272,6 +2432,15 @@ class AiToolHost(QObject):
         if not approved and not self._allowed("computer", f"The model wants to control your computer:\n\n{shown_what}",
                                               "computer control", risk):
             return "error: the user declined this action"
+        mapped = "target" in args or "_mapped_end" in args
+        mapped_source = getattr(self, "_item_source", None) if mapped else None
+        if mapped and original_map is not mapped_source:
+            return "error: map changed during approval. Get a fresh screen_map."
+        if mapped_source and (not mapped_source[1] or computer.front_app() != mapped_source[1]):
+            self._items, self._item_source = {}, None
+            if desktop := getattr(self, "desktop", None):
+                desktop.hwnd = 0
+            return "error: mapped window changed. Get a fresh screen_map."
         note = ""
         if name == "mouse_click":
             if args.get("name") is not None:
@@ -2303,7 +2472,13 @@ class AiToolHost(QObject):
             if (nx, ny) != (ox, oy):
                 dx, dy = nx - ox, ny - oy
                 args = {**args, "points": [[p[0] + dx, p[1] + dy] for p in args["points"]]}
+        if mapped_source:
+            args = {**args, "_mapped_hwnd": mapped_source[1]}
+
         def dispatch(done):
+            if mapped_source and getattr(self, "_item_source", None) is not mapped_source:
+                done("error: map changed. Get a fresh screen_map.")
+                return
             if scope and (scope.cancel.is_set() or self._cursor_scope is not scope):
                 done("error: cursor task stopped")
                 return
@@ -2407,6 +2582,9 @@ class AiToolHost(QObject):
             self._prev_ref = self._ref
         self._ref = image
         self._item_source = (image, hwnd) if self._items else None
+        if desktop := getattr(self, "desktop", None):
+            desktop.generation += 1
+            desktop.hwnd = hwnd if self._items else 0
         if hasattr(self, "_zero_change_streak"):
             self._zero_change_streak = 0
         return out
@@ -2599,6 +2777,8 @@ class AiToolHost(QObject):
                 and any(kind == "button" and fold(n) == fold(label) for kind, n in chain)):
             if self.cancel.is_set() or not hwnd or computer.foreground_window() != hwnd:
                 return "error: stopped or target window changed before button press"
+            if refusal := _antigravity_guard(self, hwnd, "mouse_click", {"x": x, "y": y, "name": label}):
+                return refusal
             status = computer.invoke_control(hwnd, x, y, label)
             if status == "invoked":
                 return f'pressed "{label}" through Windows UI Automation'
@@ -2639,7 +2819,7 @@ class AiToolHost(QObject):
                 "thing. The screen now (a fresh screen_map, no need to call it): find your target again and click its "
                 "new position.\n\n" + self._map(*got), x, y)
 
-    def _wait_for_ui(self, args: dict[str, Any]) -> str:
+    def _wait_for_ui(self, args: dict[str, Any], *, expected_hwnd: int | None = None) -> str:
         """Wait until all requested conditions hold in the same poll."""
         if not _valid_wait(args):
             return "error: invalid UI conditions or wait options"
@@ -2652,6 +2832,7 @@ class AiToolHost(QObject):
         started = time.monotonic()
         deadline = started + timeout_s
         prev_img: QImage | None = None
+        previous_target = None
         settled_since = started
         need_settle_s = min(5000, settle_ms) / 1000 if has_settle else 0
         while not self.cancel.is_set():
@@ -2659,6 +2840,8 @@ class AiToolHost(QObject):
             # successes from different polls or different foreground apps.
             matched, missing = [], []
             hwnd = computer.front_app() if ctrl_q or text_q or gone_q or has_settle else 0
+            if expected_hwnd is not None and hwnd != expected_hwnd:
+                return "error: foreground changed while awaiting the new control"
             initial = computer.front_state() if title_q or hwnd else None
             if title_q:
                 if title_q.casefold() in initial[0].casefold():
@@ -2674,8 +2857,8 @@ class AiToolHost(QObject):
                 else:
                     missing.append("control")
             if not missing and (text_q or gone_q or has_settle):
-                got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
-                img = got[0] if isinstance(got, tuple) else got
+                got = self._on_gui(lambda done: self._grab_screen(done, primary=True, expected_hwnd=hwnd))
+                img = got[0] if hwnd and isinstance(got, tuple) and got[1] == hwnd else None
                 if not isinstance(img, QImage) or img.isNull():
                     missing.append("screen capture")
                 else:
@@ -2695,8 +2878,10 @@ class AiToolHost(QObject):
                             else:
                                 missing.append("gone_text")
                     if has_settle and not missing:
-                        if prev_img is None or changed_region(prev_img, img) != (0, 0, 0, 0, 0):
+                        if (prev_img is None or previous_target != (hwnd, initial)
+                                or changed_region(prev_img, img) != (0, 0, 0, 0, 0)):
                             settled_since = time.monotonic()
+                        previous_target = (hwnd, initial)
                         prev_img = img
                         if time.monotonic() - settled_since >= need_settle_s:
                             matched.append("screen settled")
@@ -2705,6 +2890,8 @@ class AiToolHost(QObject):
             if hwnd and not missing and initial != computer.front_state():
                 missing.append("stable window title")
             if hwnd and hwnd != computer.front_app():
+                if expected_hwnd is not None:
+                    return "error: foreground changed during the control probe"
                 missing.append("stable foreground window")
             if any(reason != "settle_ms" for reason in missing):
                 prev_img = None
@@ -2752,6 +2939,14 @@ class AiToolHost(QObject):
         `_computer`, stopping at the first error or Stop."""
         if not isinstance(steps, list) or not steps or len(steps) > MAX_BATCH_STEPS:
             return f"error: give 1 to {MAX_BATCH_STEPS} steps"
+        desktop = getattr(self, "desktop", None)
+        original_map = getattr(self, "_item_source", None)
+        fresh = isinstance(expect, dict) and "new_control" in expect
+        if fresh:
+            if expect.keys() - {"new_control", "window_title", "timeout_s"}:
+                return "error: expect.new_control only supports window_title and timeout_s"
+            expect = dict(expect)
+            expect["exact_control"] = expect.pop("new_control")
         tracking = isinstance(expect, dict) and "redemption" in expect
         if tracking:
             if (expect["redemption"] not in ("uia", "ocr") or "window_title" not in expect
@@ -2808,10 +3003,24 @@ class AiToolHost(QObject):
             if not book:
                 return "error: tracking unavailable"
         if expect:
-            plan.append("Check result: " + json.dumps(expect, ensure_ascii=False))
+            plan.append(("Check for a new control: " if fresh else "Check result: ") + json.dumps(expect, ensure_ascii=False))
         if not self._allowed("computer", "The model wants to control your computer in these steps:\n\n" + "\n".join(plan),
                              "computer control", ", ".join(risks)):
             return "error: the user declined these actions"
+        if fresh:
+            # A receipt that predates the input cannot verify that it ran.
+            original_hwnd = computer.front_app()
+            previous_target = getattr(self, "_pointer_target", None)
+            if previous_target is not None and previous_target != original_hwnd:
+                return "error: receipt window differs from the approved target. No input sent."
+            if not original_hwnd or login_vault.typed_password_shown():
+                return "error: receipt window unavailable. No input sent."
+            raw = computer.ui_elements(original_hwnd, timeout_s=min(3, expect.get("timeout_s", 8)))
+            labels = [cols[2] for row in raw.splitlines() if len(cols := row.split("\t")) >= 3 and cols[2].strip()]
+            wanted = " ".join(expect["exact_control"].split()).casefold()
+            if (not labels or any(" ".join(label.split()).casefold() == wanted for label in labels)
+                    or original_hwnd != computer.front_app()):
+                return "error: expected control already visible or window unreadable. No input sent."
         if tracking:
             previous_target = getattr(self, "_pointer_target", None)
             target = computer.foreground_window(), computer.front_state()
@@ -2823,12 +3032,20 @@ class AiToolHost(QObject):
         cancel, lines = self.cancel, []
 
         def stopped(index: int) -> str:
+            if desktop and desktop.outcome != "uncertain":
+                desktop.outcome = "failed"
+                desktop.pending = ()
             return "\n".join(["error: inspect current state before continuing. Do not replay completed steps.",
                               *lines, f"error: stopped at step {index} of {len(steps)}"])
 
+        if desktop:
+            desktop.pending = tuple(k for k in (expect or {}) if k not in ("timeout_s", "settle_ms"))
+            desktop.outcome = "pending"
         self._batch_acted = False
         if tracking:
             self._pointer_target = target[0]
+        elif fresh:
+            self._pointer_target = original_hwnd
         try:
             for i, entry in enumerate(todo, 1):
                 tool, args = entry[0], entry[1]
@@ -2837,6 +3054,9 @@ class AiToolHost(QObject):
                     if not lines:
                         return "error: stopped by the user"
                     return "\n".join(["error: batch interrupted", *lines, "error: stopped by the user"])
+                if fresh and original_hwnd != computer.front_app():
+                    lines.append("error: foreground changed during receipt check")
+                    return stopped(i)
                 if tracking and target != (computer.foreground_window(), computer.front_state()):
                     lines.append("error: redemption window changed")
                     return stopped(i)
@@ -2857,8 +3077,18 @@ class AiToolHost(QObject):
                         return stopped(i)
                     continue
                 self._in_batch = i < len(todo) or bool(expect) or verify in ("peek", "diff", "map")
+                if ("target" in args or "_mapped_end" in args) and original_map is not getattr(self, "_item_source", None):
+                    lines.append("error: map changed. Get a fresh screen_map.")
+                    return stopped(i)
                 self._batch_label = step_label
                 out = self._computer(tool, args, approved=True)
+                if desktop:
+                    if out.startswith("error"):
+                        desktop.outcome = "uncertain" if out.startswith(("error: button activation unconfirmed",
+                            "error: UIA action failed", "error: the action did not finish")) else "failed"
+                    else:
+                        desktop.dispatched += 1
+                        desktop.outcome = "dispatched"
                 self._batch_acted = True
                 lines.append(f"{i}. {out}")
                 if out.startswith("error"):
@@ -2880,15 +3110,20 @@ class AiToolHost(QObject):
                 book.items[item] = status
                 if status == "uncertain":
                     return "error: submission uncertain. Stop without retrying. " + book.report()
+                if desktop:
+                    desktop.outcome, desktop.pending = "verified", ()
                 lines.append(f"Verified: item {len(book.items)} {status}. " + book.report())
             elif expect:
-                observed = self._wait_for_ui(expect)
+                observed = (self._wait_for_ui(expect, expected_hwnd=original_hwnd) if fresh
+                            else self._wait_for_ui(expect))
                 if cancel.is_set():
                     return "error: stopped by the user"
                 if observed.startswith(("timeout", "error")):
                     return ("error: steps ran but the expected result was not confirmed. "
                             "Inspect the current state before continuing. Do not replay completed steps.\n"
                             + "\n".join([*lines, observed]))
+                if desktop:
+                    desktop.outcome, desktop.pending = "verified", ()
                 lines.append("Verified: " + observed)
             if verify in ("peek", "diff", "map"):
                 got = self._on_gui(lambda done: self._grab_screen(done, primary=True))
@@ -2899,9 +3134,13 @@ class AiToolHost(QObject):
                     return "error: steps ran but verification capture failed. Inspect before retrying.\n" + "\n".join(lines)
             return "\n".join(lines)
         finally:
+            if desktop and desktop.outcome == "pending":
+                desktop.outcome, desktop.pending = "failed", ()
+            if desktop and desktop.pending and desktop.outcome == "dispatched":
+                desktop.outcome = "uncertain"
             self._in_batch = False
             self._batch_acted = False
-            if tracking:
+            if tracking or fresh:
                 self._pointer_target = previous_target
             if restore_focus:
                 computer.restore_cursor_and_window(saved_fg, saved_pos)
@@ -2943,6 +3182,8 @@ class AiToolHost(QObject):
                     return "error: stopped"
                 # Do not give the foreground away to an unrelated app before an explicit switch.
                 focused = computer.front_app() if name == "focus_window" else computer.focus_front_app()
+                if args.get("_mapped_hwnd") and focused != args["_mapped_hwnd"]:
+                    return "error: mapped window changed before input. Get a fresh screen_map."
                 if target is not None and (not target or focused != target or computer.foreground_window() != target):
                     return "error: interview edit paused because the target app lost focus"
                 if scope is not None:
@@ -2953,12 +3194,14 @@ class AiToolHost(QObject):
                             return "error: drag must stay in the selected window"
                         if not computer.glide(args["x"], args["y"], focused, cancel):
                             return "error: cursor interrupted or target covered"
+                if refusal := _antigravity_guard(self, focused, name, args):
+                    return refusal
                 before[0] = computer.front_state()
                 if cancel.is_set():
                     return "error: stopped"
                 if name == "mouse_click":
                     computer.click(args["x"], args["y"], args.get("button") or "left", bool(args.get("double")),
-                                   cancel, target or 0)
+                                   cancel, target or args.get("_mapped_hwnd") or 0)
                     result = "clicked"
                 elif name == "mouse_hover":
                     wait_ms = int(args["wait_ms"]) if args.get("wait_ms") is not None else 500
@@ -2991,6 +3234,8 @@ class AiToolHost(QObject):
                     )
                 elif name == "ui_action":
                     hwnd_now = computer.front_app()
+                    if hwnd_now != focused:
+                        return "error: focus changed before UI action"
                     ok_ui, detail_ui = computer.uia_action(
                         hwnd_now, args.get("x", 0), args.get("y", 0),
                         args.get("_label") or args.get("name") or "",
@@ -3460,29 +3705,74 @@ class AiToolHost(QObject):
 
     # ------------------------------------------------------------------ Qt-thread tools
 
-    def _grab_screen(self, done: Callable[[Any], None], primary: bool = False) -> None:
+    def _grab_screen(self, done: Callable[[Any], None], primary: bool = False,
+                     *, expected_hwnd: int | None = None) -> None:
         """Every screen read of a chat comes here; one that shows a browser, reader or chat app arms `outside`."""
         def got(result: Any) -> None:
             if result is not None and computer.visible_apps() & OUTSIDE_APPS:
                 self.outside = True  # the page or message on screen could carry instructions, like a fetched page
             done(result)
 
-        grab_screen(self._win, got, primary)
+        if expected_hwnd is None:
+            grab_screen(self._win, got, primary)
+        else:
+            grab_screen(self._win, got, primary, expected_hwnd=expected_hwnd)
 
-    def _save_file(self, file_name: str, content: str) -> str:
-        """Nothing is written unless the user picks a path; the dialog itself confirms overwrites."""
+    def _pick_save_path(self, file_name: str) -> Path | None:
+        """Qt thread only. Returning a path never writes anything, even after a timeout."""
         downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
         chat = _host_chat(self)
         parent = self._win if getattr(chat, "_remote_only", False) else chat
         path, _filter = QFileDialog.getSaveFileName(parent, "Save file from Paperduck AI",
                                                     str(Path(downloads) / file_name))
-        if not path:
+        return Path(path) if path else None
+
+    def _save_file(self, file_name: str, content: str) -> str:
+        """The requesting worker owns the write. Publish the chosen file only after exact readback."""
+        cancel = self.cancel
+        deadline = time.monotonic() + SAVE_TIMEOUT_S
+
+        def expired() -> bool:
+            return cancel.is_set() or self.cancel is not cancel or time.monotonic() >= deadline
+
+        def choose(done):
+            path = None if expired() else self._pick_save_path(file_name)
+            done((path,))
+
+        if cancel.is_set():
+            return "error: stopped before save"
+        choice = self._on_gui(choose, SAVE_TIMEOUT_S)
+        if cancel.is_set() or self.cancel is not cancel:
+            return "error: stopped before save"
+        if choice is None or time.monotonic() >= deadline:
+            return "error: the user did not answer the Save dialog in time"
+        if not isinstance(choice, tuple):
+            return "error: could not open the Save dialog"
+        path = choice[0]
+        if path is None:
             return "the user cancelled the save"
         try:
-            Path(path).write_text(content, encoding="utf-8", newline="")
-        except OSError as exc:
-            return f"error: could not save ({exc.strerror or 'write failed'})"
-        self.saved.append(Path(path))
+            data = content.encode("utf-8")
+        except UnicodeEncodeError:
+            return "error: file content is not valid UTF-8 text"
+        output = QSaveFile(str(path))
+        output.setDirectWriteFallback(False)
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            return f"error: could not save ({output.errorString()})"
+        written = output.write(data)
+        if written != len(data) or expired():
+            output.cancelWriting()
+            return "error: incomplete write" if written != len(data) else "error: stopped before save"
+        if not output.commit():
+            return f"error: could not save ({output.errorString()})"
+        try:
+            with path.open("rb") as saved:
+                verified = saved.read(len(data) + 1) == data
+        except OSError:
+            verified = False
+        if not verified:
+            return "error: save committed but verification failed. Inspect the file before saving again."
+        self.saved.append(path)
         return f"saved to {path}"
 
     def _pet_tool(self, name: str, args: dict[str, Any]) -> str:

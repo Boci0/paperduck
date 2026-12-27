@@ -118,6 +118,7 @@ class BridgeHandlers:
     delete_session: Callable[[str], tuple[bool, str]] | None = None
     stop_proc: Callable[[str], tuple[bool, str]] | None = None
     grab_screen_opts: Callable[[int, int, str, int], tuple[bytes | None, str, str]] | None = None
+    send_targeted: Callable[[str, list[RemoteAttachment], str], tuple[bool, str]] | None = None
     resolve_login: Callable[[str, str | None, str | None], bool] | None = None
 
 
@@ -429,7 +430,7 @@ header {{
   min-width: 0;
 }}
 .btn.target-btn {{
-  min-block-size: 38px;
+  min-block-size: var(--target);
   padding: 0 .68rem;
   font-size: .82rem;
   border: none;
@@ -438,8 +439,8 @@ header {{
   color: var(--dim);
 }}
 .btn.target-btn.active {{
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--yolk);
+  color: var(--on-yolk);
   box-shadow: 0 1px 3px #0002;
 }}
 .top-actions .btn {{
@@ -537,7 +538,7 @@ header {{
   font-size: 0.76rem;
 }}
 .btn.xs {{
-  min-block-size: 38px;
+  min-block-size: var(--target);
   padding: 0 0.42rem;
   font-size: 0.72rem;
 }}
@@ -715,7 +716,7 @@ main > * {{
   display: grid;
   justify-items: center;
   gap: .55rem;
-  max-width: 26ch;
+  width: min(100%, 22rem);
   line-height: 1.5;
   text-align: center;
   color: var(--dim);
@@ -1040,6 +1041,7 @@ main > * {{
   gap: 0.12rem;
 }}
 .session-title {{
+  max-width: 100%;
   font-size: 0.85rem;
   font-weight: 600;
   overflow: hidden;
@@ -1069,7 +1071,7 @@ main > * {{
   padding: 0.16rem 0.2rem;
   cursor: pointer;
   text-decoration: none;
-  min-block-size: 36px;
+  min-block-size: var(--target);
 }}
 .copy-link:hover {{ color: var(--ink); }}
 .stream-status {{
@@ -1203,8 +1205,7 @@ main > * {{
 .composer-wrap {{
   flex: none;
   z-index: 20;
-  background: var(--paper);
-  border-top: 1px solid var(--line);
+  background: var(--bg);
   padding: 0.5rem max(0.85rem, env(safe-area-inset-right, 0px)) max(0.58rem, env(safe-area-inset-bottom, 0px)) max(0.85rem, env(safe-area-inset-left, 0px));
 }}
 .attach-strip {{
@@ -1263,8 +1264,8 @@ main > * {{
   color: var(--dim);
   font-weight: 700;
   font-size: 0.9rem;
-  min-inline-size: 36px;
-  min-block-size: 36px;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
   cursor: pointer;
   border-radius: 4px;
 }}
@@ -1275,12 +1276,13 @@ main > * {{
   gap: .25rem;
   padding: 4px;
   border: 1px solid var(--line);
-  background: var(--raised);
-  border-radius: 17px;
+  background: var(--paper);
+  border-radius: 26px;
+  box-shadow: 0 2px 9px #0001;
 }}
-.composer:focus-within {{ border-color: var(--accent); }}
-.composer .icon-btn {{ border: 0; color: var(--dim); }}
-.composer .primary {{ border-radius: 12px; padding: 0 .85rem; }}
+.composer:focus-within {{ border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }}
+.composer .icon-btn {{ border: 0; border-radius: 50%; color: var(--ink); }}
+.composer .primary {{ border-radius: 24px; min-width: 4rem; padding: 0 .85rem; }}
 textarea {{
   flex: 1;
   min-width: 0;
@@ -1288,7 +1290,7 @@ textarea {{
   border: none;
   background: transparent;
   color: var(--ink);
-  padding: 11px 0;
+  padding: 11px .4rem;
   font: inherit;
   font-size: max(16px, 1rem);
   line-height: 1.38;
@@ -1395,6 +1397,54 @@ dialog.screen-modal.fs-live .toggle-label {{
 }}
 dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
   display: none;
+}}
+.top-actions #newBtn {{ background: var(--raised); border-radius: 14px; }}
+.top-actions #stopBtn {{ background: var(--danger); color: var(--paper); }}
+.btn:active:not(:disabled) {{ transform: scale(.97); }}
+main:has(.empty-note:not([hidden])) {{ padding-block: .6rem; gap: 0; }}
+#thread:empty, #approvals:empty {{ display: none; }}
+@media (max-height: 610px) {{
+  .empty-note .duck-mark {{ width: 48px; margin-bottom: 0; }}
+  .quick-actions .btn {{ padding-block: 8px; }}
+}}
+.settings-stack {{ gap: .8rem; }}
+.settings-top {{ justify-content: space-between; }}
+.settings-top .scope-pill {{ background: transparent; border: 0; font: inherit; font-weight: 600; padding: 0; }}
+.settings-top #logoutBtn {{ border: 0; color: var(--danger); }}
+.settings-foot .toggle-label {{ flex: auto; justify-content: center; }}
+#chatsBtn {{ background: var(--raised); }}
+.empty-note strong {{ font-size: 1.5rem; }}
+.empty-note > span {{ max-width: 30ch; font-size: .95rem; }}
+.quick-actions {{ display: grid; width: 100%; gap: .5rem; margin-top: .85rem; }}
+.quick-actions .btn {{ justify-content: start; gap: .85rem; font-size: .93rem; border-radius: 16px; padding: 12px 16px; }}
+.quick-actions svg {{ color: var(--accent); flex: none; }}
+.quick-actions .btn::after {{ content: '›'; margin-left: auto; color: var(--dim); font-size: 1.25rem; }}
+#chatsModal {{ width: min(95vw, 30rem); padding: 1rem; border-radius: 20px; }}
+#chatFilter {{ width: 100%; margin: .65rem 0; font: inherit; padding: .65rem; }}
+#chatsModal[open] {{ display: flex; flex-direction: column; max-height: calc(var(--app-h, 100dvh) - 24px); }}
+#chatsModal .modal-head, #chatFilter {{ flex-shrink: 0; }}
+.session-pick {{ min-height: var(--target); justify-content: center; }}
+.session-row {{ flex-shrink: 0; }}
+.copy-link {{ min-width: var(--target); }}
+.msg-wrap.user .msg {{ border: 1px solid var(--line); }}
+.msg-wrap.assistant .msg {{ line-height: 1.6; }}
+.msg-wrap.user .msg-foot {{ justify-content: flex-end; }}
+.jump-btn {{ border-radius: 24px; box-shadow: 0 3px 14px #0002; }}
+@media (max-height: 440px) and (min-width: 640px) {{
+  .empty-note {{ width: 100%; }}
+  .quick-actions {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+  .quick-actions .btn {{ text-align: left; }}
+  .quick-actions .btn::after {{ display: none; }}
+}}
+@media (max-height: 440px) {{
+  header {{ padding-block: max(2px, env(safe-area-inset-top, 0px)) 2px; }}
+  .meta-line, .empty-note .duck-mark, .empty-note > span {{ display: none; }}
+  .empty-note {{ gap: .2rem; }}
+  .quick-actions {{ margin-top: .2rem; }}
+  .quick-actions .btn {{ padding-block: 6px; }}
+  .composer-wrap {{ padding-top: 2px; }}
+  textarea {{ max-height: max(44px, calc(var(--app-h, 100dvh) * .23)); }}
+  .top-dock {{ max-height: calc(var(--app-h, 100dvh) - 90px); }}
 }}
 </style>
 </head>
@@ -1506,10 +1556,15 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
 
 <div class="pane-wrap">
   <main id="chatPane">
-    <p id="emptyNote" class="empty-note" hidden>
+    <section id="emptyNote" class="empty-note" hidden>
       {_MARK}<strong>Paperduck</strong>
-      <span>Send a request or tap + to share a file or screenshot.</span>
-    </p>
+      <span>Ask a question or pick up work on your computer.</span>
+      <div class="quick-actions">
+        <button class="btn" id="quickChats" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v12H9l-5 4zM8 9h8m-8 4h5"/></svg>Continue a saved chat</button>
+        <button class="btn" id="quickFile" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h6"/></svg>Share a photo or file</button>
+        <button class="btn" id="quickScreen" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>View computer screen</button>
+      </div>
+    </section>
 
     <section id="agentsBox" class="strip" hidden>
       <div class="strip-title">Sub-Agents</div>
@@ -1531,7 +1586,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     <div id="approvals"></div>
   </main>
 
-  <button type="button" class="btn sm jump-btn" id="jumpBtn" hidden>Bottom</button>
+  <button type="button" class="btn sm jump-btn" id="jumpBtn" hidden>↓ Latest</button>
 </div>
 <div id="toast" class="toast" role="status" hidden></div>
 
@@ -1564,6 +1619,8 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     <h2 id="chatsModalTitle" class="modal-title">Saved Chats</h2>
     <button type="button" class="btn sm" id="closeChatsBtn">Close</button>
   </div>
+  <input type="search" id="chatFilter" class="select-sm" placeholder="Search saved chats" aria-label="Search saved chats">
+  <p id="noMatches" hidden>No matching chats</p>
   <div id="chatsList" class="session-list"></div>
 </dialog>
 
@@ -1573,7 +1630,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
       <span id="queueLabel" class="mono"></span>
       <div class="queue-actions">
         <button type="button" class="btn xs" id="queueRetryBtn">Retry</button>
-        <button type="button" class="btn xs" id="queueCancelBtn">Cancel</button>
+        <button type="button" class="btn xs" id="queueCancelBtn">Edit</button>
       </div>
     </div>
     <div id="attachStrip" class="attach-strip" hidden></div>
@@ -1709,10 +1766,24 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
   alertsChk.checked = alertsEnabled;
   const openAgents = new Set();
 
+  const drafts = new Map();
+  function switchDraft(target) {{
+    if (lastTarget) drafts.set(lastTarget, {{ text: draft.value, files: staged }});
+    const saved = drafts.get(target);
+    let text = '';
+    try {{ text = sessionStorage.getItem('pd_draft_' + target) || ''; }} catch (_e) {{}}
+    if (lastTarget || !draft.value) draft.value = saved ? saved.text : text;
+    staged = saved ? saved.files : [];
+    draft.placeholder = target === 'laptop' ? 'Message laptop chat' : 'Message phone chat';
+    fitDraft(true);
+    renderChips();
+  }}
+
   function saveDraft() {{
+    if (!lastTarget) return;
     try {{
-      if (draft.value) sessionStorage.setItem('pd_draft', draft.value);
-      else sessionStorage.removeItem('pd_draft');
+      if (draft.value) sessionStorage.setItem('pd_draft_' + lastTarget, draft.value);
+      else sessionStorage.removeItem('pd_draft_' + lastTarget);
     }} catch (_e) {{}}
   }}
 
@@ -2154,7 +2225,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     const detailsList = (item.tool_details && item.tool_details.length)
       ? item.tool_details
       : (item.tools || []).map((name) => ({{ name, summary: '' }}));
-    if (detailsList.length || (role === 'assistant' && item.text)) {{
+    if (detailsList.length || (['assistant', 'user'].includes(role) && item.text)) {{
       const foot = document.createElement('div');
       foot.className = 'msg-foot';
       if (detailsList.length) {{
@@ -2183,6 +2254,19 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
         det.append(sum, tl);
         foot.appendChild(det);
       }}
+      if (role === 'user' && item.text) {{
+        const reuse = document.createElement('button');
+        reuse.type = 'button';
+        reuse.className = 'copy-link';
+        reuse.textContent = 'Reuse text';
+        reuse.addEventListener('click', () => {{
+          draft.setRangeText(item.text, draft.selectionStart, draft.selectionEnd, 'end');
+          fitDraft(true);
+          saveDraft();
+          draft.focus();
+        }});
+        foot.appendChild(reuse);
+      }}
       if (role === 'assistant' && item.text) {{
         const cp = document.createElement('button');
         cp.type = 'button';
@@ -2206,7 +2290,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     if (!s) return;
     const curTarget = s.target === 'laptop' ? 'laptop' : 'phone';
     if (pendingTarget && curTarget !== pendingTarget) return;
-    const atBottom = isNearBottom();
+    const atBottom = curTarget !== lastTarget || isNearBottom();
     let shouldScroll = false;
     isBusy = !!s.busy;
     if (disconnectTimer) {{ clearTimeout(disconnectTimer); disconnectTimer = null; }}
@@ -2224,7 +2308,12 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
       prevApprovalsCount = (s.approvals || []).length;
       resetNewConfirm();
     }}
-    lastTarget = curTarget;
+    if (curTarget !== lastTarget) {{
+      if (chatsModal.open) chatsModal.close();
+      switchDraft(curTarget);
+      lastTarget = curTarget;
+      syncQueueBar();
+    }}
 
     const targets = s.targets || {{}};
     for (const [key, btn, badge] of [['phone', targetPhoneBtn, phoneBadge], ['laptop', targetLaptopBtn, laptopBadge]]) {{
@@ -2653,7 +2742,10 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
       }}
     }}
 
-    if (!userTouching && atBottom && shouldScroll) {{
+    if (!emptyNote.hidden) {{
+      chatPane.scrollTop = 0;
+      syncJumpButton();
+    }} else if (!userTouching && atBottom && shouldScroll) {{
       chatPane.scrollTop = chatPane.scrollHeight;
       requestAnimationFrame(() => {{
         if (!userTouching) chatPane.scrollTop = chatPane.scrollHeight;
@@ -2666,12 +2758,14 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
 
   async function refreshState() {{
     try {{
+      const requestedTarget = lastTarget;
       const res = await fetch('/api/state', {{ credentials: 'same-origin' }});
       if (res.status === 401) {{ handleUnauthorized(); return; }}
       if (res.ok) {{
         sessionExpired = false;
         repairBanner.hidden = true;
-        renderState(await res.json());
+        const state = await res.json();
+        if (requestedTarget === lastTarget) renderState(state);
       }}
     }} catch (_e) {{}}
   }}
@@ -2807,7 +2901,23 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     refreshState();
   }}
 
+  const chatFilter = document.getElementById('chatFilter');
+  const noMatches = document.getElementById('noMatches');
+  function filterChats() {{
+    const query = chatFilter.value.trim().toLowerCase();
+    const rows = chatsList.querySelectorAll('.session-row');
+    let matches = 0;
+    for (const row of rows) {{
+      row.hidden = !row.querySelector('.session-title').textContent.toLowerCase().includes(query);
+      if (!row.hidden) matches++;
+    }}
+    noMatches.textContent = 'No matching chats';
+    noMatches.hidden = !rows.length || matches > 0;
+  }}
+  chatFilter.addEventListener('input', filterChats);
+
   async function loadSessionsList() {{
+    noMatches.hidden = true;
     chatsList.textContent = 'Loading...';
     try {{
       const res = await fetch('/api/sessions', {{ credentials: 'same-origin' }});
@@ -2837,6 +2947,11 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
         pick.append(ttl, meta);
         pick.addEventListener('click', async () => {{
           if (sess.active) {{ chatsModal.close(); return; }}
+          if (pendingQueue.length || sending) {{
+            noMatches.textContent = 'Finish sending or edit queued messages first.';
+            noMatches.hidden = false;
+            return;
+          }}
           pick.disabled = true;
           const out = await apiPost('/api/sessions/resume', {{ id: sess.id }});
           if (out && out.ok) {{
@@ -2881,6 +2996,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
         row.append(pick, del);
         chatsList.appendChild(row);
       }}
+      filterChats();
     }} catch (_e) {{
       chatsList.textContent = 'Failed to load chats.';
     }}
@@ -2907,7 +3023,8 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
   }}
 
   async function switchTarget(target) {{
-    if (target === lastTarget || pendingTarget === target) return;
+    if (sending || flushingQueue) return showToast('Wait for the send to finish');
+    if (target === lastTarget || pendingTarget) return;
     pendingTarget = target;
     targetPhoneBtn.disabled = true;
     targetLaptopBtn.disabled = true;
@@ -2962,15 +3079,22 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     setTimeout(() => {{ refreshModelsBtn.disabled = false; }}, 1200);
   }});
   logoutBtn.addEventListener('click', async () => {{
+    try {{
+      for (const key of ['pd_draft', 'pd_draft_phone', 'pd_draft_laptop']) sessionStorage.removeItem(key);
+    }} catch (_e) {{}}
     await apiPost('/api/logout', {{}});
     window.location.reload();
   }});
 
   chatsBtn.addEventListener('click', () => {{
     setSettingsOpen(false);
+    chatFilter.value = '';
     chatsModal.showModal();
     loadSessionsList();
   }});
+  for (const [id, control] of [['quickChats', chatsBtn], ['quickFile', attachBtn], ['quickScreen', screenBtn]]) {{
+    document.getElementById(id).addEventListener('click', () => control.click());
+  }}
   closeChatsBtn.addEventListener('click', () => chatsModal.close());
 
   screenBtn.addEventListener('click', () => setScreenOpen(!screenOpen));
@@ -3048,6 +3172,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     showToast((out && out.ok) ? 'Stopped' : ((out && (out.message || out.error)) || 'Stop failed'));
   }});
   newBtn.addEventListener('click', async () => {{
+    if (pendingQueue.length || sending) return showToast('Finish sending or edit queued messages first');
     if (hasHistory && !newConfirmArmed) {{
       newConfirmArmed = true;
       newBtn.textContent = 'Sure?';
@@ -3108,13 +3233,6 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     fitDraft();
     saveDraft();
   }});
-  try {{
-    const savedDraft = sessionStorage.getItem('pd_draft');
-    if (savedDraft && !draft.value) {{
-      draft.value = savedDraft;
-      fitDraft();
-    }}
-  }} catch (_e) {{}}
   draft.addEventListener('keydown', (e) => {{
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {{
       e.preventDefault();
@@ -3126,9 +3244,15 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
   function syncQueueBar() {{
     queueBar.hidden = pendingQueue.length === 0;
     if (pendingQueue.length > 0) {{
+      const first = pendingQueue[0];
       const n = pendingQueue.length;
+      queueRetryBtn.disabled = queueCancelBtn.disabled = flushingQueue || first.target !== lastTarget;
+      if (first.target !== lastTarget) {{
+        queueLabel.textContent = 'Switch to ' + first.target + ' to review queued messages';
+        return;
+      }}
       queueLabel.textContent = n + (n === 1 ? ' message queued' : ' messages queued')
-        + (navigator.onLine === false ? ' (offline)' : ' (waiting to retry)');
+        + (navigator.onLine === false ? ' (offline)' : first.review ? ' · Check chat before retry' : ' · Ready to retry');
     }}
   }}
 
@@ -3139,18 +3263,21 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
         mime: f.mime,
         data_b64: await readFileBase64(f.file),
       }})));
-      return await apiPost('/api/upload', {{ text: item.text, attachments: encoded }});
+      return await apiPost('/api/upload', {{ target: item.target, text: item.text, attachments: encoded }});
     }}
-    return await apiPost('/api/send', {{ text: item.text }});
+    return await apiPost('/api/send', {{ target: item.target, text: item.text }});
   }}
 
-  async function flushQueue() {{
-    if (flushingQueue || !pendingQueue.length || sessionExpired || navigator.onLine === false) return;
+  async function flushQueue(manual = false) {{
+    if (flushingQueue || pendingTarget || !pendingQueue.length || sessionExpired || navigator.onLine === false) return;
     flushingQueue = true;
-    queueRetryBtn.disabled = true;
+    syncQueueBar();
     try {{
       while (pendingQueue.length && !sessionExpired) {{
         const item = pendingQueue[0];
+        if (item.target !== lastTarget || (item.review && !manual)) break;
+        manual = false;
+        item.review = true;
         let out = null;
         try {{
           out = await postMessageItem(item);
@@ -3165,21 +3292,8 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
           await refreshState();
           chatPane.scrollTop = chatPane.scrollHeight;
           syncJumpButton();
-        }} else if (out && out.status && out.status >= 400 && out.status < 500) {{
-          pendingQueue.shift();
-          if (out.status !== 401 && !draft.value && item.text) {{
-            draft.value = item.text;
-            fitDraft();
-            saveDraft();
-          }}
-          if (item.files && item.files.length && staged.length === 0) {{
-            staged = item.files;
-            renderChips();
-          }}
-          syncQueueBar();
-          showToast(out.message || out.error || 'Queued send rejected');
-          break;
         }} else {{
+          showToast(out?.message || out?.error || 'Check the chat before retrying');
           break;
         }}
       }}
@@ -3190,9 +3304,10 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     }}
   }}
 
-  queueRetryBtn.addEventListener('click', () => flushQueue());
+  queueRetryBtn.addEventListener('click', () => flushQueue(true));
   queueCancelBtn.addEventListener('click', () => {{
-    if (!pendingQueue.length) return;
+    if (flushingQueue || !pendingQueue.length || pendingQueue[0].target !== lastTarget) return;
+    if (staged.length + pendingQueue[0].files.length > MAX_FILES) return showToast('Remove an attachment first');
     const item = pendingQueue.shift();
     if (item && item.text) {{
       draft.value = draft.value ? (draft.value + '\\n' + item.text) : item.text;
@@ -3200,10 +3315,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
       saveDraft();
     }}
     if (item && item.files && item.files.length) {{
-      for (const f of item.files) {{
-        if (staged.length < MAX_FILES) staged.push(f);
-        else if (f.thumbUrl) URL.revokeObjectURL(f.thumbUrl);
-      }}
+      staged.push(...item.files);
       renderChips();
     }}
     syncQueueBar();
@@ -3211,23 +3323,28 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
 
   sendForm.addEventListener('submit', async (e) => {{
     e.preventDefault();
-    if (sending) return;
+    if (sending || flushingQueue || pendingTarget || !lastTarget) return showToast('Wait for the chat to connect');
+    const target = lastTarget;
     const text = draft.value.trim();
+    if (text.length > {MAX_PROMPT_CHARS}) return showToast('Shorten the message to {MAX_PROMPT_CHARS} characters');
     const files = staged.slice();
     if (!text && files.length === 0) return;
-    if (navigator.onLine === false) {{
+    if (pendingQueue.length && pendingQueue[0].target !== target) {{
+      return showToast('Review the queue in ' + pendingQueue[0].target + ' chat first');
+    }}
+    if (navigator.onLine === false || pendingQueue.length) {{
       draft.value = '';
       fitDraft();
       saveDraft();
       clearStaged({{ revoke: false }});
-      pendingQueue.push({{ text, files }});
+      pendingQueue.push({{ target, text, files }});
       syncQueueBar();
-      showToast('Offline: queued to send on reconnect');
+      showToast('Queued for ' + target + ' in this tab');
       return;
     }}
     sending = true;
     sendBtn.disabled = true;
-    sendBtn.textContent = files.length ? 'Uploading...' : '...';
+    sendBtn.textContent = files.length ? 'Upload…' : '…';
     draft.value = '';
     fitDraft();
     saveDraft();
@@ -3235,7 +3352,7 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
     let out = null;
     let netErr = false;
     try {{
-      out = await postMessageItem({{ text, files }});
+      out = await postMessageItem({{ target, text, files }});
     }} catch (_e) {{
       netErr = true;
       out = {{ ok: false, error: 'Network error' }};
@@ -3252,10 +3369,10 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
       syncJumpButton();
       return;
     }}
-    if ((netErr || (out && out.status >= 500)) && !sessionExpired) {{
-      pendingQueue.push({{ text, files }});
+    if (netErr || out?.status >= 500 || target !== lastTarget || draft.value || staged.length) {{
+      pendingQueue.push({{ target, text, files, review: true }});
       syncQueueBar();
-      showToast('Connection lost: queued for retry');
+      showToast(out?.message || 'Check chat before retrying');
       return;
     }}
     if (!draft.value && text) {{
@@ -3349,13 +3466,14 @@ dialog.screen-modal.fs-live:not(.hud-hidden) .fs-exit-fab {{
   function syncViewportHeight() {{
     const vv = window.visualViewport;
     if (!vv) return;
-    const atBottom = isNearBottom();
+    const atBottom = emptyNote.hidden && isNearBottom();
     document.documentElement.style.setProperty('--app-h', Math.round(vv.height) + 'px');
     if (draft.clientWidth && draft.clientWidth !== draftWidth) {{
       draftWidth = draft.clientWidth;
       fitDraft(true);
     }}
     if (window.scrollY) window.scrollTo(0, 0);
+    if (!emptyNote.hidden) chatPane.scrollTop = 0;
     if (atBottom && !userTouching) {{
       chatPane.scrollTop = chatPane.scrollHeight;
     }}
@@ -3854,12 +3972,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected object"})
             return
 
+        target = data.get("target", "")
+        if path in ("/api/send", "/api/upload") and "target" in data:
+            if target not in ("phone", "laptop") or bridge.handlers.send_targeted is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unsupported chat target"})
+                return
         if path == "/api/send":
             text = data.get("text")
             if not isinstance(text, str) or not text.strip():
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty message"})
                 return
-            accepted, msg = bridge.handlers.send_message(text.strip()[:MAX_PROMPT_CHARS])
+            clean_text = text.strip()[:MAX_PROMPT_CHARS]
+            if target and bridge.handlers.send_targeted:
+                accepted, msg = bridge.handlers.send_targeted(clean_text, [], target)
+            else:
+                accepted, msg = bridge.handlers.send_message(clean_text)
             self._send_json(HTTPStatus.OK if accepted else HTTPStatus.CONFLICT, {"ok": accepted, "message": msg})
             return
 
@@ -3902,10 +4029,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if not clean_text and not attachments:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty message"})
                 return
-            if bridge.handlers.send_attachments is None:
+            if target and bridge.handlers.send_targeted:
+                accepted, msg = bridge.handlers.send_targeted(clean_text, attachments, target)
+            elif bridge.handlers.send_attachments is None:
                 self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "attachments unsupported"})
                 return
-            accepted, msg = bridge.handlers.send_attachments(clean_text, attachments)
+            else:
+                accepted, msg = bridge.handlers.send_attachments(clean_text, attachments)
             self._send_json(HTTPStatus.OK if accepted else HTTPStatus.CONFLICT, {"ok": accepted, "message": msg})
             return
 

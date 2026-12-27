@@ -87,4 +87,4 @@ def test_execute_plan_button_leaves_plan_mode_and_starts() -> None:
     go = [w for w in row.findChildren(_ClickLabel) if w.text() == "Execute this plan"][0]
     go.clicked.emit()
     assert plugin.plan is False and sent == ["Proceed with the plan above."]
-    assert chat._plan_chip.text() == "\u00b7 plan"
+    assert chat._plan_chip.text() == "Plan" and not chat._plan_chip.isChecked()

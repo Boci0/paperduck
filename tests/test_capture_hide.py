@@ -70,6 +70,33 @@ def test_is_meeting_window(exe: str, title: str, expected: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_hidden_popup_deferred_until_reopened(qapp: QApplication) -> None:
+    calls = []
+    guard = CaptureGuard(apply_fn=lambda hwnd, on: calls.append((hwnd, on)) or True).install(qapp)
+    popup = QWidget(None, Qt.WindowType.Popup)
+    popup.resize(291, 192)
+    try:
+        hwnd = int(popup.winId())
+        guard.set_active(True)
+        assert (hwnd, True) not in calls
+        popup.show()
+        assert (hwnd, True) in calls
+        popup.hide()
+        calls.clear()
+        guard.set_active(False)
+        assert (hwnd, False) not in calls
+        assert popup.isHidden()
+        popup.show()
+        assert calls.count((hwnd, False)) == 1
+        popup.hide()
+        popup.show()
+        assert calls.count((hwnd, False)) == 1
+    finally:
+        guard.uninstall()
+        popup.close()
+        popup.deleteLater()
+
+
 def test_capture_guard_applies_to_existing_new_and_recreated_windows(qapp: QApplication) -> None:
     calls: list[tuple[int, bool]] = []
     guard = CaptureGuard(apply_fn=lambda hwnd, on: calls.append((hwnd, on)) or True).install(qapp)
@@ -200,13 +227,25 @@ def test_pet_window_manual_and_auto_meeting_hide(
         assert shown_balloons == ["normal alert"]
 
         # Auto-Hide in Meetings reacts when meeting starts and ends
-        win.set_auto_hide_in_meetings(True)
+        calls.clear()
+        menu = win.build_context_menu()
+        menu.auto_hide_in_meetings_action.trigger()
+        menu.auto_hide_in_meetings_action.trigger()
+        assert not win.auto_hide_in_meetings
+        assert not calls
+        menu.auto_hide_in_meetings_action.trigger()
+        menu.deleteLater()
         assert win.auto_hide_in_meetings is True
         assert win.capture_excluded is False
 
         meeting_on[0] = True
         win._poll_meeting_hide()
         assert win.capture_excluded is True
+        win.set_auto_hide_in_meetings(False)
+        assert not win.capture_excluded
+        assert (int(win.winId()), False) in calls
+        win.set_auto_hide_in_meetings(True)
+        assert win.capture_excluded
 
         meeting_on[0] = False
         win._poll_meeting_hide()

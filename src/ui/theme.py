@@ -11,9 +11,9 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
-from PyQt6.QtWidgets import QComboBox, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QStyle, QStyleOptionButton, QWidget
 
 from src.graphics.palette import DARK, LIGHT, ON_YOLK, YOLK
 
@@ -174,6 +174,26 @@ def install_panel_frame(widget: QWidget) -> None:
     widget.installEventFilter(_PanelFrame(widget))  # owned by the widget: a shared filter dies with its QApplication
 
 
+class PaperCheckBox(QCheckBox):
+    """Paint a check on the theme's solid indicator without depending on icon files."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        box = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.isChecked():
+            painter.setPen(QPen(QColor(ON_ACCENT_HEX), 1.7, cap=Qt.PenCapStyle.RoundCap))
+            x, y = box.center().x(), box.center().y()
+            painter.drawPolyline(QPolygonF([QPointF(x - 3, y), QPointF(x, y + 3), QPointF(x + 4, y - 2)]))
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(ACCENT_HEX), 1))
+            painter.drawRoundedRect(box.adjusted(-1, -1, 1, 1), 3, 3)
+        painter.end()
+
+
 class PaperCombo(QComboBox):
     """Native picker behavior with a small ink chevron on the paper surface."""
 
@@ -186,6 +206,22 @@ class PaperCombo(QComboBox):
         painter.drawPolyline(QPolygonF([QPointF(x - 3.5, y - 1.5), QPointF(x, y + 2), QPointF(x + 3.5, y - 1.5)]))
         painter.end()
 
+
+DIALOG_CONTROLS = f"""
+QComboBox::drop-down {{ width: 22px; border: none; }}
+QComboBox::down-arrow {{ image: none; }}
+QPushButton:focus, QComboBox:focus, QSpinBox:focus, QListWidget:focus {{ border-color: {ACCENT_HEX}; }}
+QPushButton:disabled {{ color: {TEXT_DIM_HEX}; }}
+QPushButton#done {{ background: {YOLK}; color: {ON_YOLK}; padding: 7px 22px;
+    border: 2px solid transparent; border-radius: 8px; font-weight: 600; }}
+QPushButton#done:hover {{ background: #FFDA80; }}
+QPushButton#done:focus {{ border-color: {TEXT_HEX}; }}
+QPushButton#done:pressed {{ background: #EDB33C; }}
+QLabel#dialogTitle {{ font-size: 19px; font-weight: 600; padding: 2px 0; }}
+QLabel#hint {{ color: {TEXT_DIM_HEX}; }}
+QListWidget::item {{ padding: 5px 8px; border-radius: 5px; }}
+QListWidget::item:selected {{ background: {rgba_css(HOVER_RGBA)}; color: {ACCENT_HEX}; }}
+"""
 
 TAB_STYLESHEET = f"""
 QTabWidget::pane {{ border: none; border-top: 1px solid {rgba_css(OUTLINE_RGBA)}; padding: 6px 0; }}

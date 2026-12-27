@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
 from PyQt6.QtGui import QCursor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QWidget
 
+from src.ui.chat_widgets import IconButton
+from src.ui.pet_helpers import build_app_icon
 from src.ui.theme import (
     ACCENT_HEX,
     HOVER_RGBA,
-    SHADOW,
+    GLASS_RAISED_RGBA,
     TEXT_DIM_HEX,
+    SHADOW,
     TEXT_HEX,
     paint_panel,
     rgba_css,
@@ -38,7 +41,12 @@ class QuickCommandBar(QWidget):
         layout.setContentsMargins(SHADOW + 12, SHADOW // 2 + 8, SHADOW + 10, SHADOW * 3 // 2 + 8)
         layout.setSpacing(8)
 
+        mark = QLabel(self)
+        mark.setPixmap(build_app_icon().pixmap(28, 28))
+        mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(mark)
         self._ctx = QLabel("", self)
+        self._ctx.setTextFormat(Qt.TextFormat.PlainText)
         self._ctx.setFont(ui_font(8.5, bold=True))
         self._ctx.setFixedHeight(24)
         self._ctx.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -58,19 +66,27 @@ class QuickCommandBar(QWidget):
             f"QLineEdit {{ border: none; background: transparent; color: {TEXT_HEX}; padding: 0; }}"
         )
         self._input.returnPressed.connect(self._on_submit)
+        self._input.setAccessibleName("Ask Paperduck")
         layout.addWidget(self._input, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self._close = QPushButton("×", self)
-        self._close.setFont(ui_font(11, bold=True))
-        self._close.setFixedSize(24, 24)
-        self._close.setToolTip("Close (Esc)")
-        self._close.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._close.setStyleSheet(
-            f"QPushButton {{ border: none; border-radius: 6px; color: {TEXT_DIM_HEX}; background: transparent; padding: 0; }}"
-            f"QPushButton:hover {{ color: {TEXT_HEX}; background: {rgba_css(HOVER_RGBA)}; }}"
-        )
+        self._submit = IconButton("send", "Send (Enter)", size=28)
+        self._submit.clicked.connect(self._on_submit)
+        self._hint = QLabel("Enter")
+        self._hint.setFont(ui_font(8.5))
+        self._hint.setStyleSheet(f"color: {TEXT_DIM_HEX}; background: {rgba_css(GLASS_RAISED_RGBA)};"
+                                 "padding: 3px 7px; border-radius: 5px;")
+        layout.addWidget(self._hint)
+        self._submit.hide()
+        layout.addWidget(self._submit)
+        self._input.textChanged.connect(self._sync_actions)
+
+        self._close = IconButton("close", "Close (Esc)", size=28)
         self._close.clicked.connect(self.hide)
         layout.addWidget(self._close, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def _sync_actions(self, text: str) -> None:
+        self._hint.setVisible(not text.strip())
+        self._submit.setVisible(bool(text.strip()))
 
     def set_always_on_top(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -129,9 +145,10 @@ class QuickCommandBar(QWidget):
         super().changeEvent(event)
 
     def open_at_cursor(self, context_label: str = "") -> None:
-        clean = " ".join((context_label or "").split())[:26]
+        clean = " ".join((context_label or "").split())
         if clean:
-            self._ctx.setText(clean)
+            self._ctx.setText(self._ctx.fontMetrics().elidedText(clean, Qt.TextElideMode.ElideMiddle, 100))
+            self._ctx.setToolTip(clean)
             self._ctx.show()
         else:
             self._ctx.clear()

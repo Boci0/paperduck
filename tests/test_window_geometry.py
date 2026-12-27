@@ -733,3 +733,135 @@ def test_agent_sheet_drag_uses_system_move_and_moves_deck(qapp: QApplication, mo
     finally:
         chat._sheets.close_all()
         chat.close()
+
+
+def test_ambient_feedback_and_hidden_timers(qapp, monkeypatch):
+    from PyQt6.QtGui import QColor
+    from src.ui import pet_window
+
+    win = PetWindow(state_machine=PetStateMachine())
+    try:
+        win._anim.set_state("idle")
+        win.enterEvent(None)
+        win._notice_hover()
+        assert win._anim.active_clip_name == "notice"
+        monkeypatch.setattr(pet_window.random, "random", lambda: 0.3)
+        win._on_ambient_tick()
+        assert win._anim.active_clip_name == "notice"
+        win.leaveEvent(None)
+        win.enterEvent(None)
+        assert not win._notice_timer.isActive()
+        win.set_hidden_to_tray(True)
+        win._pin_hud()
+        win._show_toast("Hidden", QColor("white"))
+        win._schedule_next_anim_tick()
+        assert not win.has_active_timers()
+        win.set_hidden_to_tray(False)
+        assert win._anim_timer.isActive() and not win._toast_steps and not win._hud_pinned_until_ticks
+    finally:
+        win.shutdown()
+        win.close()
+
+
+def test_walk_uses_pose_clock_and_stops_at_edge(qapp, monkeypatch):
+    from src.ui import pet_window
+
+    win = PetWindow(state_machine=PetStateMachine())
+    try:
+        monkeypatch.setattr(pet_window.random, "random", lambda: .6)
+        monkeypatch.setattr(pet_window.random, "choice", lambda choices: 1)
+        win.move(100, 100)
+        win._on_ambient_tick()
+        assert win._anim.active_clip_name == "walk"
+        assert not win._overlay_timer.isActive()
+        win._anim_clock.invalidate()
+        win._on_animation_tick()
+        assert win.x() == 102
+        monkeypatch.setattr(win, "move_clamped", lambda *_: None)
+        win._advance_walk()
+        assert not win._walk_steps_remaining and win._anim.base_state != "walk"
+    finally:
+        win.shutdown()
+        win.close()
+
+
+def test_hud_and_sprite_cache_scale_changes(qapp, monkeypatch):
+    from PyQt6.QtGui import QPainter
+    from src.engine.models import HudData
+
+    win = PetWindow(state_machine=PetStateMachine())
+    try:
+        win.pet_scale = 4
+        win._layout_sprite()
+        monkeypatch.setattr(win, "devicePixelRatioF", lambda: 1.)
+        assert win._current_qimage().deviceIndependentSize().width() == 128
+        canvas = QImage(356, 444, QImage.Format.Format_ARGB32_Premultiplied)
+        with QPainter(canvas) as painter:
+            win._paint_hud(painter)
+            first = win._hud_image
+            win._paint_hud(painter)
+            assert first is win._hud_image
+            monkeypatch.setattr(win._state_machine, "get_hud_data", lambda: HudData("Tool", "Ready"))
+            win._paint_hud(painter)
+            assert win._hud_image is not first
+            monkeypatch.setattr(win, "devicePixelRatioF", lambda: 2.)
+            win.pet_scale = 2
+            win._layout_sprite()
+            win._paint_hud(painter)
+            assert win._hud_image.width() == win._hud_rect.width() * 2
+            assert win._current_qimage().deviceIndependentSize().width() == 64
+    finally:
+        win.shutdown()
+        win.close()
+
+
+def test_quick_bar_focus_loss_and_send_action(qapp, monkeypatch):
+    from src.ui.quick_bar import QuickCommandBar
+
+    bar = QuickCommandBar(always_on_top=False)
+    sent = []
+    bar.submitted.connect(sent.append)
+    try:
+        bar.open_at_cursor("W" * 60)
+        assert bar._ctx.text() != bar._ctx.toolTip()
+        bar._input.setText("  ")
+        assert bar._submit.isHidden()
+        bar._input.setText("check notes")
+        assert not bar._submit.isHidden()
+        bar._submit.click()
+        assert sent == ["check notes"]
+        bar.open_at_cursor()
+        monkeypatch.setattr(bar, "isActiveWindow", lambda: False)
+        bar.changeEvent(QEvent(QEvent.Type.ActivationChange))
+        assert bar.isHidden()
+    finally:
+        bar.close()
+
+
+def test_chat_reflows_existing_draft_without_losing_text(qapp):
+    from src.tools.ai_assist import AiAssistPlugin
+    from src.ui.gallery import _SampleChat
+
+    plugin = AiAssistPlugin()
+    plugin.model = "model-with-a-long-name-" * 12
+    chat = _SampleChat(plugin, always_on_top=False)
+    chat.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    chat.show()
+    try:
+        qapp.processEvents()
+        draft = chat._draft
+        word = "notes "
+        text = word * round(3 * draft.width() / draft.fontMetrics().horizontalAdvance(word))
+        draft.setPlainText(text)
+        qapp.processEvents()
+        narrow = draft.height()
+        assert chat._gear.mapTo(chat, chat._gear.rect().topRight()).x() < chat.width()
+        chat.toggle_width()
+        qapp.processEvents()
+        assert draft.height() < narrow
+        chat.toggle_width()
+        qapp.processEvents()
+        assert draft.height() == narrow and draft.toPlainText() == text
+    finally:
+        chat.hide()
+        chat.deleteLater()

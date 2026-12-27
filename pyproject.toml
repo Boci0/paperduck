@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "paperduck"
 dynamic = ["version"]
-description = "Frosted paperclip desktop companion for Windows with dev tools"
+description = "Lightweight floating origami rubber duck desktop companion for Windows"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

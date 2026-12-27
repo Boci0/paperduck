@@ -105,7 +105,8 @@ _FIELD_CSS = (
 )
 _BUTTON_CSS = (
     f"QPushButton {{ color: {TEXT_HEX}; background: transparent; border: 1px solid {rgba_css(OUTLINE_RGBA)};"
-    " border-radius: 6px; padding: 5px 14px; }"
+    " border-radius: 7px; padding: 6px 10px; }"
+    f" QPushButton:focus {{ border-color: {TEXT_HEX}; }}"
     f" QPushButton:hover {{ background: {rgba_css(HOVER_RGBA)}; color: {ACCENT_HEX}; }}"
 )
 _ALLOW_CSS = _BUTTON_CSS.replace(f"border: 1px solid {rgba_css(OUTLINE_RGBA)}", f"border: 1px solid {ACCENT_HEX}")
@@ -251,7 +252,8 @@ class _Frosted(QFrame):
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         if self._raised:
-            paint_panel(painter, self.rect(), qcolor(GLASS_RAISED_RGBA), radius=8, fold=False)
+            border = QColor(ACCENT_HEX) if self.focusProxy() is not None and self.focusProxy().hasFocus() else None
+            paint_panel(painter, self.rect(), qcolor(GLASS_RAISED_RGBA), border, radius=14, fold=False)
         else:
             paint_panel(painter, self.rect(), qcolor(GLASS_RGBA), shadow=SHADOW)
         painter.end()
@@ -267,7 +269,7 @@ class IconButton(QAbstractButton):
         self.setToolTip(tip)
         self.setAccessibleName(tip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self.update()
@@ -287,11 +289,15 @@ class IconButton(QAbstractButton):
             painter.setPen(Qt.PenStyle.NoPen)
             fill = QColor(YOLK if self.kind == "send" else DANGER_HEX)
             painter.setBrush(fill.darker(110) if self.isDown() else fill.lighter(108) if self.underMouse() else fill)
-            painter.drawRoundedRect(QRectF(1, 1, 30, 30), 9, 9)
-        elif self.underMouse() and self.isEnabled():
+            painter.drawRoundedRect(QRectF(1, 1, 30, 30), 11, 11)
+        elif (self.underMouse() or self.hasFocus()) and self.isEnabled():
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(qcolor(HOVER_RGBA))
             painter.drawRoundedRect(QRectF(3, 3, 26, 26), 7, 7)
+        if self.hasFocus():
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(TEXT_HEX if primary else ACCENT_HEX), 1.5))
+            painter.drawRoundedRect(QRectF(1, 1, 30, 30), 11 if primary else 8, 11 if primary else 8)
         color = QColor((ACCENT_HEX if self.underMouse() else TEXT_HEX) if self.isEnabled() else TEXT_DIM_HEX)
         if primary:
             color = QColor(ON_YOLK if self.kind == "send" else "#ffffff" if fill.lightness() < 128 else "#231715")
@@ -460,6 +466,21 @@ class _Draft(QPlainTextEdit):
         self.textChanged.connect(self._fit)
         self._fit()
 
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        if self.parentWidget() is not None:
+            self.parentWidget().update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        if self.parentWidget() is not None:
+            self.parentWidget().update()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._fit()
+
     def keyPressEvent(self, event: QKeyEvent | None) -> None:
         if (event is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
@@ -479,7 +500,9 @@ class _Draft(QPlainTextEdit):
     def _fit(self) -> None:
         line = self.fontMetrics().lineSpacing()
         lines = max(1, min(self.MAX_LINES, int(self.document().size().height())))
-        self.setFixedHeight(lines * line + 10)
+        height = lines * line + 10
+        if self.minimumHeight() != height:
+            self.setFixedHeight(height)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if lines >= self.MAX_LINES
                                         else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
@@ -511,14 +534,18 @@ class ChatText(QTextBrowser):
     _MD = QTextDocument.MarkdownFeature(QTextDocument.MarkdownFeature.MarkdownDialectGitHub.value
                                         | QTextDocument.MarkdownFeature.MarkdownNoHTML.value)
 
-    def __init__(self, text: str = "", *, markdown: bool = False, color: str = TEXT_HEX, pt: float = 10.0) -> None:
+    def __init__(self, text: str = "", *, markdown: bool = False, color: str = TEXT_HEX, pt: float = 10.0,
+                 on_local_link: Callable[[QUrl], None] | None = None) -> None:
         super().__init__()
+        self._on_local_link = on_local_link
+        self._last_content: tuple[str, bool] | None = None
+        self._explicit_resize = False
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.setOpenLinks(False)  # anchorClicked opens http(s) only; file: or app links in a reply are ignored
-        self.anchorClicked.connect(lambda url: QDesktopServices.openUrl(url) if url.scheme() in ("http", "https") else None)
+        self.setOpenLinks(False)  # anchorClicked opens http(s) only, or delegates verified ACP brain links
+        self.anchorClicked.connect(self._open_anchor)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
                                      | Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.setFont(ui_font(pt))
@@ -533,7 +560,17 @@ class ChatText(QTextBrowser):
         self.setSizePolicy(policy)
         self.set_text(text, markdown=markdown)
 
+    def _open_anchor(self, url: QUrl) -> None:
+        if url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
+        elif url.scheme() == "file" and self._on_local_link is not None:
+            self._on_local_link(url)
+
     def set_text(self, text: str, *, markdown: bool = False) -> None:
+        sig = (text, markdown)
+        if self._last_content == sig:
+            return
+        self._last_content = sig
         if markdown:
             self.document().setMarkdown(text, self._MD)
         else:
@@ -579,7 +616,7 @@ class ChatText(QTextBrowser):
             cursor.mergeCharFormat(style)
         self.moveCursor(QTextCursor.MoveOperation.Start)
         self.horizontalScrollBar().setValue(0)
-        if self.width() > 1:  # new text keeps no stale height (an approval's Allowed line was cut off)
+        if (self.parentWidget() is not None or self._explicit_resize or self.size() != QSize(640, 480)) and self.width() > 1:
             self.setFixedHeight(self.heightForWidth(self.width()))
         self.updateGeometry()
 
@@ -607,7 +644,15 @@ class ChatText(QTextBrowser):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        self.setFixedHeight(self.heightForWidth(self.width()))
+        self._explicit_resize = True
+        new_h = self.heightForWidth(self.width())
+        if self.minimumHeight() != new_h or self.maximumHeight() != new_h:
+            self.setFixedHeight(new_h)
+            self.updateGeometry()
+            parent = self.parentWidget()
+            if parent is not None and parent.layout() is not None:
+                parent.layout().invalidate()
+                parent.layout().activate()
         self.horizontalScrollBar().setValue(0)
 
     def wheelEvent(self, event) -> None:  # type: ignore[override]
@@ -641,11 +686,11 @@ class _Card(QFrame):
         self._color = QColor(color)
         self._head = QLabel()
         self._head.setTextFormat(Qt.TextFormat.PlainText)
-        self._head.setFont(ui_font(8))
+        self._head.setFont(ui_font(9.5, bold=True))
         self._head.setWordWrap(True)
         self._head.setContentsMargins(12, 0, 0, 0)  # room for the marker
         self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(8, 7, 8, 8)
+        self.body.setContentsMargins(10, 10, 10, 10)
         self.body.setSpacing(6)
         self.body.addWidget(self._head)
         self.set_header(title, color)
@@ -653,7 +698,8 @@ class _Card(QFrame):
     def set_header(self, title: str, color: str) -> None:
         self._color = QColor(color)
         self._head.setText(title)
-        self._head.setStyleSheet(f"color: {TEXT_DIM_HEX};")
+        self._head.setStyleSheet(f"color: {color};")
+        self.setAccessibleName(title)
         self.update()
 
     def paintEvent(self, _event) -> None:  # type: ignore[override]
@@ -665,16 +711,60 @@ class _Card(QFrame):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._color)
-        painter.drawEllipse(QPointF(13, head.center().y() + 0.5), 3, 3)
+        painter.drawEllipse(QPointF(15, head.center().y() + 0.5), 3, 3)
         painter.end()
 
 
 class _ClickLabel(QLabel):
     clicked = pyqtSignal()
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            if not event.isAutoRepeat():
+                self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if not self.hasFocus():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setPen(QColor(ACCENT_HEX))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+        painter.end()
+
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
+
+
+class _ModelLabel(_ClickLabel):
+    """Keep the menu arrow and mode visible without pushing the header buttons off a compact card."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, self.fontMetrics().height())
+
+    def sizeHint(self) -> QSize:
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance(self.text()) + 1, metrics.height())
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setPen(QColor(ACCENT_HEX if self.underMouse() or self.hasFocus() else TEXT_DIM_HEX))
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideMiddle, self.width())
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.end()
 
 
 class _HoverRow(QWidget):

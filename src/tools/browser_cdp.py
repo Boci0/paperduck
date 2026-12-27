@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from src.tools.ai_sessions import _clean as _clean_secrets
 from src.tools.desktop_probes import is_private_title
@@ -136,7 +136,14 @@ def list_tabs(port: int | None = None, timeout_s: float = 1.5) -> tuple[int, lis
     raise ValueError(cdp_setup_hint())
 
 
-def resolve_tab(tab_id: str = "", port: int | None = None) -> CdpTab:
+def resolve_tab(tab_id: str | CdpTab = "", port: int | None = None) -> CdpTab:
+    """Revalidate a bound target by identity even if list order or a same-title sibling changes."""
+    if isinstance(tab_id, CdpTab):
+        _, tabs = list_tabs(port=tab_id.port)
+        for tab in tabs:
+            if (tab.id, tab.ws_url, tab.url) == (tab_id.id, tab_id.ws_url, tab_id.url):
+                return tab
+        raise ValueError("the attached tab changed or closed. Read the intended tab again.")
     _p, tabs = list_tabs(port=port)
     if not tabs:
         raise ValueError("no open browser page tabs found")
@@ -341,7 +348,25 @@ _READ_TAB_JS = """(() => {
 })()"""
 
 
-def read_tab(tab_id: str = "", port: int | None = None) -> str:
+def visible_text(target: CdpTab) -> str:
+    """Bounded read-only context for a single matched voice question."""
+    tab = resolve_tab(target)
+    if _check_tab_allowed(tab.title, tab.url) or is_private_title(tab.url):
+        return ""
+    expression = """(() => {
+        if (!document.body || document.querySelector('input[type=password]')) return null;
+        return {url:location.href,title:document.title,text:document.body.innerText.slice(0,5000)};
+    })()"""
+    with _CdpSocket(tab.ws_url, timeout_s=1.5) as ws:
+        res = ws.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    val = (res.get("result") or {}).get("value")
+    if (not isinstance(val, dict) or val.get("url") != target.url or val.get("title") != target.title
+            or resolve_tab(target) != target):
+        return ""
+    return _clean_secrets(str(val.get("text", "")))[:5000]
+
+
+def read_tab(tab_id: str | CdpTab = "", port: int | None = None) -> str:
     tab = resolve_tab(tab_id=tab_id, port=port)
     if err := _check_tab_allowed(tab.title, tab.url):
         return err
@@ -366,7 +391,7 @@ def read_tab(tab_id: str = "", port: int | None = None) -> str:
     return "\n".join(out)
 
 
-def navigate_tab(url: str, tab_id: str = "", port: int | None = None) -> str:
+def navigate_tab(url: str, tab_id: str | CdpTab = "", port: int | None = None) -> str:
     clean_url = (url or "").strip()
     if not clean_url.startswith(("https://", "http://")):
         return "error: only http:// or https:// URLs are allowed"
@@ -382,31 +407,53 @@ def navigate_tab(url: str, tab_id: str = "", port: int | None = None) -> str:
     return f"navigated [{tab.id}] to {val.get('url', clean_url)} ({val.get('title', '')})"
 
 
-def click_in_tab(selector: str = "", text: str = "", tab_id: str = "", port: int | None = None) -> str:
+def click_in_tab(selector: str = "", text: str = "", tab_id: str | CdpTab = "", port: int | None = None,
+                 *, stopped: Callable[[], bool] | None = None) -> str:
     if not (selector or "").strip() and not (text or "").strip():
         return "error: give selector or text to click"
     tab = resolve_tab(tab_id=tab_id, port=port)
     if err := _check_tab_allowed(tab.title, tab.url):
         return err
-    js = (
-        f"(() => {{ const sel = {json.dumps(selector.strip())}; const txt = {json.dumps(text.strip().lower())}; "
-        "let el = sel ? document.querySelector(sel) : null; "
-        "if (!el && txt) { for (const c of document.querySelectorAll('a,button,[role=button],[role=link],input[type=submit],input[type=button],label')) { "
-        "const t = (c.innerText || c.value || c.getAttribute('aria-label') || '').trim().toLowerCase(); "
-        "if (t === txt || t.includes(txt)) { el = c; break; } } } "
-        "if (!el) return null; el.scrollIntoView({block:'center', inline:'center'}); "
-        "const r = el.getBoundingClientRect(); "
-        "return {x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName.toLowerCase(), label: (el.innerText || el.value || '').trim().slice(0, 60)}; })()"
-    )
+    js = """
+    ((sel, txt, scroll) => {
+        const norm = s => s.trim().replace(/\\s+/g, ' ').toLowerCase();
+        const label = e => e.innerText || e.value || e.getAttribute('aria-label') || '';
+        const all = [...document.querySelectorAll(sel || 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label')];
+        let hits = all.filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+        if (!sel) {
+            const exact = hits.filter(e => norm(label(e)) === norm(txt));
+            hits = exact.length ? exact : hits.filter(e => norm(label(e)).includes(norm(txt)));
+        }
+        if (hits.length !== 1) return {err: hits.length ? 'ambiguous target' : 'target not found'};
+        const el = hits[0];
+        if (el.matches(':disabled,[aria-disabled=true]')) return {err:'disabled target'};
+        if (scroll) el.scrollIntoView({block:'center', inline:'center', behavior:'instant'});
+        const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        if (!el.contains(document.elementFromPoint(x,y))) return {err:'target covered or outside view'};
+        return {x,y,tag:el.tagName.toLowerCase(), label:label(el).trim().slice(0,60)};
+    })
+    """
     with _CdpSocket(tab.ws_url) as ws:
-        res = ws.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
-        val = ((res.get("result") or {}).get("value")) if isinstance(res, dict) else None
-        if not isinstance(val, dict):
-            return "error: matching element not found"
+        def locate(scroll: bool) -> dict:
+            expression = f"{js}({json.dumps(selector.strip())},{json.dumps(text.strip())},{json.dumps(scroll)})"
+            res = ws.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+            result = (res.get("result") or {}).get("value")
+            return result if isinstance(result, dict) else {"err": "matching element not found"}
+
+        val = locate(True)
+        if "err" in val:
+            return f"error: {val['err']}. Read the tab before continuing."
         x, y = float(val["x"]), float(val["y"])
         ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-        ws.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
-        ws.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+        if locate(False) != val:
+            return "error: target changed after hover. Read the tab before continuing."
+        if stopped and stopped():
+            return "error: stopped before click"
+        try:
+            ws.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
+            ws.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+        except (OSError, RuntimeError, ValueError):
+            return "error: browser action uncertain. Inspect the result without repeating the click."
     return f"clicked <{val.get('tag', 'el')}> {val.get('label', '')}".strip()
 
 
@@ -416,39 +463,74 @@ def type_in_tab(
     *,
     clear: bool = False,
     submit: bool = False,
-    tab_id: str = "",
+    tab_id: str | CdpTab = "",
     port: int | None = None,
+    stopped: Callable[[], bool] | None = None,
 ) -> str:
     if not (selector or "").strip():
         return "error: give a CSS selector"
     tab = resolve_tab(tab_id=tab_id, port=port)
     if err := _check_tab_allowed(tab.title, tab.url):
         return err
-    prep_js = (
-        f"(() => {{ const el = document.querySelector({json.dumps(selector.strip())}); "
-        "if (!el) return {err: 'element not found'}; "
-        "const tag = el.tagName.toLowerCase(); const type = (el.getAttribute('type') || '').toLowerCase(); "
-        "if (tag === 'input' && type === 'password') return {err: 'password'}; "
-        f"el.focus(); if ({json.dumps(bool(clear))} && 'value' in el) el.value = ''; "
-        "return {ok: true, tag}; })()"
-    )
+    sel = json.dumps(selector.strip())
+    prep_js = """
+    ((selector, clear) => {
+        const hits = document.querySelectorAll(selector);
+        if (hits.length !== 1) return {err: 'expected one editable field'};
+        const el = hits[0], type = el.type;
+        if (type === 'password') return {err:'password'};
+        if (el.matches(':disabled,[readonly]') || !el.matches('input,textarea'))
+            return {err:'field not editable'};
+        el.focus();
+        if (document.activeElement !== el || !el.isConnected) return {err:'field lost focus'};
+        if (clear) {
+            if (typeof el.select !== 'function') return {err:'cannot clear this field safely'};
+            el.select();
+        }
+        const start = el.selectionStart, end = el.selectionEnd;
+        if (!Number.isInteger(start) || !Number.isInteger(end)) return {err:'cannot verify field selection'};
+        return {ok:true, start, suffix:el.value.length-end};
+    })
+    """ + f"({sel},{json.dumps(bool(clear))})"
     with _CdpSocket(tab.ws_url) as ws:
         res = ws.call("Runtime.evaluate", {"expression": prep_js, "returnByValue": True})
-        val = ((res.get("result") or {}).get("value")) if isinstance(res, dict) else None
+        val = (res.get("result") or {}).get("value")
         if not isinstance(val, dict):
             return "error: element not found"
         if val.get("err") == "password":
             return "error: refusing to type into a password field via browser_type; use type_login instead"
-        if "err" in val:
-            return f"error: {val['err']}"
-        ws.call("Input.insertText", {"text": text})
-        if submit:
-            ws.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-            ws.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-    return f"typed {len(text)} chars into {selector}"
+        if val.get("ok") is not True:
+            return f"error: {val.get('err', 'field unavailable')}"
+        # Compare in the page. No existing field contents are returned to Paperduck.
+        start, suffix = val.get("start"), val.get("suffix")
+        if type(start) is not int or type(suffix) is not int or min(start, suffix) < 0:
+            return "error: cannot verify field selection"
+        check = """
+        ((selector, expected, start, suffix) => {
+            const hits = document.querySelectorAll(selector), el = document.activeElement;
+            if (hits.length !== 1 || hits[0] !== el || el.type === 'password') return false;
+            const actual = el.value;
+            return actual.length === start + expected.length + suffix && actual.startsWith(expected, start);
+        })
+        """ + f"({sel},{json.dumps(text)},{start},{suffix})"
+        if stopped and stopped():
+            return "error: stopped before typing"
+        try:
+            ws.call("Input.insertText", {"text": text})
+            observed = ws.call("Runtime.evaluate", {"expression": check, "returnByValue": True})
+            if (observed.get("result") or {}).get("value") is not True:
+                return "error: browser action uncertain. Field contents or focus changed. Enter was not sent."
+            if submit:
+                if stopped and stopped():
+                    return "error: stopped after typing. Enter was not sent."
+                for kind in ("keyDown", "keyUp"):
+                    ws.call("Input.dispatchKeyEvent", {"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        except (OSError, RuntimeError, ValueError):
+            return "error: browser action uncertain. Inspect the result without repeating input."
+    return f"typed {len(text)} chars into {selector}" + ("; Enter sent, check the outcome" if submit else "; field verified")
 
 
-def eval_in_tab(expression: str, tab_id: str = "", port: int | None = None) -> str:
+def eval_in_tab(expression: str, tab_id: str | CdpTab = "", port: int | None = None) -> str:
     if not isinstance(expression, str) or not expression.strip():
         return "error: give a JavaScript expression"
     tab = resolve_tab(tab_id=tab_id, port=port)
